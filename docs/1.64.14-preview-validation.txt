@@ -1,0 +1,11 @@
+ZIP CRC: PASS; entries: 925 ; original resources: 915 identical
+manifest ID/API/side/capabilities/memory: PASS; version: 1.64.14-preview
+WASM SHA-512: PASS 8b8b74c653ba47724a66c04a1b498fc571b2c0ff58dc663e382a9ae2507bd0459e535223ac5cf77a2b8e48774a7cfd82e3adbd5421dc2b64555f2e4bd5e60d37
+WASM bytes: 19366118
+WASM toolchain: 1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67
+HMOD SHA-256: ac4244513de687e9182b2f9cf55c453ea10701ede2c27634001e809a1bbef096
+WebAssembly.validate: PASS; required exports: PASS; shared env memory: PASS; imports 2316 exports 13644
+import modules: [ 'env', 'horizon', 'GOT.func', 'GOT.mem' ]
+
+Official check:
+{"ok":true,"report":{"api":"0.2","capabilities":["registries"],"game":null,"id":"wither_storm","kind":"mod","requires":[],"sha256":"ac4244513de687e9182b2f9cf55c453ea10701ede2c27634001e809a1bbef096","side":"both","signed":false,"size":16159666,"version":"1.64.14-preview","wasm":true}}

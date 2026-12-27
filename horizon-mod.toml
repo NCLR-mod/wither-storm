@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.13-preview"
-description = "凋零风暴移植 v1.64.13-preview：保留原有模型、资源及玩法，修复存档标签、原版展示实体保护、多风暴吞噬任务、腹腔战斗与返回位置、最终炸弹维度及作用范围；补充拆解恢复流程和客户端状态清理。"
+version = "1.64.14-preview"
+description = "凋零风暴移植 v1.64.14-preview：最终炸弹点火引信、可恢复炸弹实体、阶段 5.5 进度门槛、拆解恢复与标签保存修复。保留已有资源和模组 ID。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "b0ee344d8ab5ae4b9a0bf2141a703838c134f4aad9c6ad3ae0f019bc149b5e89c2506ca678b8de435b9e770cfd3b6bc1a7820d4232973b26d9841c4f4223693b"
+sha512 = "8b8b74c653ba47724a66c04a1b498fc571b2c0ff58dc663e382a9ae2507bd0459e535223ac5cf77a2b8e48774a7cfd82e3adbd5421dc2b64555f2e4bd5e60d37"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

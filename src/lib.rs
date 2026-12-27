@@ -1946,6 +1946,13 @@ fn column_top_solid(host: &mut dyn ServerHost, level: LevelRef, cx: i32, y_start
 }
 /// 被点燃的超级 TNT / 最终炸弹队列：([x,y,z], 是否最终炸弹)。
 static PENDING_BLASTS: LazyLock<Mutex<Vec<(String, [i32; 3], bool)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+/// A primed bomb is a tagged block display, separate from the placed block and from debris.
+/// Remaining fuse is checkpointed on the entity so chunk unload / restart can resume it.
+static PRIMED_BOMBS: LazyLock<Mutex<HashMap<u32, logic::BombFuse>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+const BOMB_TAG: &str = "ws_bomb_fuse";
+const BOMB_TIME_PREFIX: &str = "ws_bomb_ticks_";
+const BOMB_FORMIDI_TAG: &str = "ws_bomb_formidi";
+const MAX_PRIMED_BOMBS: usize = 64;
 /// 祭坛召唤时落点那个骷髅（事件触发时方块还没写入，下一 tick 再清掉，顺带消耗手里的头颅）。
 static PENDING_ALTAR_CLEAR: LazyLock<Mutex<Vec<(String, [i32; 3])>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 /// 超级信标/辅助信标的剩余冷却 tick，按方块坐标记录。
@@ -3453,10 +3460,13 @@ fn stage_tag(stage: u8) -> String {
     format!("ws_stage_{}", stage.min(STAGE_COUNT - 1))
 }
 
-fn set_stage_tag(host: &mut dyn ServerHost, ent: EntityRef, old: u8, new: u8) {
-    if old == new { return; }
-    let _ = ent.remove_tag(host, &stage_tag(old));
-    let _ = ent.add_tag(host, &stage_tag(new));
+fn set_stage_tag(host: &mut dyn ServerHost, ent: EntityRef, _old: u8, new: u8) {
+    let tag = stage_tag(new);
+    let Some(tags) = ent.tags(host) else { return };
+    if !tags.iter().any(|t| t == &tag) && !ent.add_tag(host, &tag) { return; }
+    for t in tags {
+        if t.starts_with("ws_stage_") && t != tag { let _ = ent.remove_tag(host, &t); }
+    }
 }
 
 // Add the new value first so a failed write cannot erase the previous save.
@@ -4014,6 +4024,11 @@ impl Hooks for WitherStormMod {
                 save_recovery_tag(host, ent, recovery);
             }
         }
+        let bombs: Vec<_> = lock(&PRIMED_BOMBS).drain().collect();
+        for (id, fuse) in bombs {
+            if let Some(ent) = host.entity(id) { save_bomb_fuse(host, ent, fuse.remaining); }
+        }
+        lock(&PENDING_BLASTS).clear();
     }
 
     fn client_disconnecting(&self, _host: &dyn ClientHost, _event: &mut ClientDisconnectingEvent) {
@@ -4573,12 +4588,10 @@ impl Hooks for WitherStormMod {
         let p = [event.pos.x, event.pos.y, event.pos.z];
         if let Some(state) = level.block_state(p) {
             let name = level.state_block(state).unwrap_or("").to_string();
-            if name == "wither_storm:super_tnt" {
-                lock(&PENDING_BLASTS).push((event.dimension.key().id().to_string(), p, false));
-                return Flow::Cancel;
-            }
-            if name == "wither_storm:formidibomb" {
-                lock(&PENDING_BLASTS).push((event.dimension.key().id().to_string(), p, true));
+            if name == "wither_storm:super_tnt" || name == "wither_storm:formidibomb" {
+                let request = (event.dimension.key().id().to_string(), p, name == "wither_storm:formidibomb");
+                let mut pending = lock(&PENDING_BLASTS);
+                if !pending.contains(&request) && pending.len() < MAX_PRIMED_BOMBS { pending.push(request); }
                 return Flow::Cancel;
             }
         }
@@ -4794,7 +4807,6 @@ impl Hooks for WitherStormMod {
         { let mut d = lock(&DIAG); if d.first_server_tick.is_none() { d.first_server_tick = Some(now); } }
         if now % 4 == 0 && !lock(&STORMS).is_empty() { refresh_held_items(host); }
         process_altar_cleanup(host);
-        process_blasts(host);
         bowels_ensure(host);
         if now % 20 == 0 {
             if let Some(tok) = lock(&SICKNESS_TOKEN).clone() {
@@ -4837,7 +4849,9 @@ impl Hooks for WitherStormMod {
         if !has_player { ADOPT_PLAYER_SEEN.store(false, std::sync::atomic::Ordering::Relaxed); }
         if first_player_tick || now % 20 == 0 {
             adopt_storms(host);
+            adopt_primed_bombs(host);
         }
+        process_blasts(host);
         // 风暴已消散/被移除时，清掉它残留的方块簇展示实体与删块任务。
         if now % 20 == 0 {
             let alive_ids: Vec<u32> = lock(&STORMS).keys().copied().collect();
@@ -5047,10 +5061,18 @@ impl Hooks for WitherStormMod {
             // Formidibomb temporarily disables the existing dismantled form.
             let recovery = { lock(&STORMS).get(&id).map(|st| st.recovery_ticks).unwrap_or(0) };
             if recovery > 0 {
-                let near = if let (Some(lv), Some(ep)) = (level, pos) {
-                    lv.online_players(host).unwrap_or_default().iter().any(|p| {
-                        p.entity().position(host).map(|pp| (pp[0]-ep[0]).powi(2)+(pp[1]-ep[1]).powi(2)+(pp[2]-ep[2]).powi(2) <= 24.0*24.0).unwrap_or(false)
-                    })
+                let near = if let (Some(lv), Some(mut ep)) = (level, pos) {
+                    let cell = [ep[0].floor() as i32, ep[1].floor() as i32, ep[2].floor() as i32];
+                    let ground = if lv.is_loaded(host, cell) {
+                        column_top_solid(host, lv, cell[0], cell[1], cell[2], false)
+                    } else { -64 };
+                    let y = logic::dismantled_descent(ep[1], ground);
+                    if y < ep[1] && ent.teleport_to(host, [ep[0], y, ep[2]], None) { ep[1] = y; }
+                    // The player proximity shortcut requires the body to have reached solid ground.
+                    ground > -64 && ep[1] <= ground as f64 + 2.25 &&
+                        lv.online_players(host).unwrap_or_default().iter().any(|p| {
+                            p.entity().position(host).map(|pp| logic::in_range(ep, pp, 24.0)).unwrap_or(false)
+                        })
                 } else { false };
                 // Leave a short grace period even if someone is already nearby.
                 let rem = logic::recovery_step(recovery, near);
@@ -5061,16 +5083,25 @@ impl Hooks for WitherStormMod {
                     if rem == 0 {
                         let old = st.stage;
                         st.stage = 14;
-                        st.consumed = st.consumed.max(STAGE_REQ[14]);
+                        st.final_torn = false;
+                        st.consumed = STAGE_REQ[14];
                         st.evolve_anim = 34;
                         Some((old, st.consumed))
                     } else { None }
                 };
+                // Dismantled form must not retain velocity from its pre-blast flight.
+                let _ = ent.set_velocity(host, [0.0, 0.0, 0.0]);
                 if rem % 100 == 0 { save_recovery_tag(host, ent, rem); }
                 if let Some((old, consumed)) = old {
                     set_stage_tag(host, ent, old, 14);
                     save_consumed_tag(host, ent, consumed);
-                    if let Some(lv) = level { sync_state(host, id, 14, 0.0, 0.0, lv); }
+                    if let Some(lv) = level {
+                        sync_state(host, id, 14, 0.0, 0.0, lv);
+                        if let Some(p) = pos {
+                            play_sound(host, lv, "wither_storm:wither_storm_splits", p, 6.0, 0.65);
+                            send_particles(host, lv, 0, p, [4.0, 4.0, 4.0], 0.4, 40);
+                        }
+                    }
                 } else if let Some(lv) = level { if rem % 2 == 0 { sync_state(host, id, 13, 0.0, 0.0, lv); } }
                 continue;
             }
@@ -5639,12 +5670,13 @@ impl Hooks for WitherStormMod {
             {
                 let mut map = lock(&STORMS);
                 if let Some(st) = map.get_mut(&id) {
-                    if st.stage + 1 < STAGE_COUNT && st.consumed >= STAGE_REQ[(st.stage + 1) as usize] {
+                    if st.stage == 12 { st.consumed = st.consumed.min(STAGE_REQ[13] - 1); }
+                    if logic::can_evolve(st.stage, STAGE_COUNT, st.recovery_ticks) && st.consumed >= STAGE_REQ[(st.stage + 1) as usize] {
                         st.stage += 1;
                         st.evolve_anim = 34;
                         evolve = true;
                     }
-                    if !st.final_torn && st.consumed >= FINAL_REQ {
+                    if !st.final_torn && st.stage >= 15 && st.consumed >= FINAL_REQ {
                         st.final_torn = true;
                         just_torn = true;
                     }
@@ -7532,63 +7564,161 @@ fn clear_area(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], r: i32)
     }
 }
 
-fn process_blasts(host: &mut dyn ServerHost) {
-    let list: Vec<(String, [i32; 3], bool)> = {
-        let mut q = lock(&PENDING_BLASTS);
-        if q.is_empty() { return; }
-        std::mem::take(&mut *q)
-    };
-    for (dim, pos, formidi) in list {
-        let Some(level) = host.level(&dim) else {
-            lock(&PENDING_BLASTS).push((dim, pos, formidi));
-            continue;
-        };
-        if !level.is_loaded(host, pos) {
-            lock(&PENDING_BLASTS).push((dim, pos, formidi));
-            continue;
+fn bomb_block(formidi: bool) -> &'static str {
+    if formidi { "wither_storm:formidibomb" } else { "wither_storm:super_tnt" }
+}
+
+fn save_bomb_fuse(host: &mut dyn ServerHost, ent: EntityRef, remaining: u32) {
+    let tag = format!("{BOMB_TIME_PREFIX}{remaining}");
+    let Some(old) = ent.tags(host) else { return };
+    if !old.iter().any(|t| t == &tag) && !ent.add_tag(host, &tag) { return; }
+    for t in old {
+        if t.starts_with(BOMB_TIME_PREFIX) && t != tag { let _ = ent.remove_tag(host, &t); }
+    }
+}
+
+fn adopt_primed_bombs(host: &mut dyn ServerHost) {
+    for lv in online_levels(host) {
+        let Some(ents) = lv.all_entities(host) else { continue };
+        for ent in ents {
+            if lock(&PRIMED_BOMBS).contains_key(&ent.id()) { continue; }
+            if !ent.kind(host).map(|k| k.id(host) == "minecraft:block_display").unwrap_or(false) { continue; }
+            let Some(tags) = ent.tags(host) else { continue };
+            if !tags.iter().any(|t| t == BOMB_TAG) { continue; }
+            let formidi = tags.iter().any(|t| t == BOMB_FORMIDI_TAG);
+            let remaining = tags.iter().filter_map(|t| t.strip_prefix(BOMB_TIME_PREFIX)?.parse::<u32>().ok()).min();
+            let Some(remaining) = remaining else { continue };
+            lock(&PRIMED_BOMBS).insert(ent.id(), logic::BombFuse::restore(formidi, remaining));
         }
-        let expected = if formidi { "wither_storm:formidibomb" } else { "wither_storm:super_tnt" };
-        if !level.block(host, pos).map(|k| k.id(host) == expected).unwrap_or(false) { continue; }
-        if !level.remove_block(host, pos, true) { continue; }
-        let c = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
-        let radius = if formidi { 22.0 } else { 14.0 };
-        let _ = level.explode(host, None, c, radius, true, ExplosionInteraction::Tnt, ExplosionSettings::default());
-        if formidi {
-            if let Some(ents) = level.all_entities(host) {
-                for ent in ents {
-                    if ent.tags(host).map(|t| t.iter().any(|x| x == "wither_storm")).unwrap_or(false) {
-                        if let Some(ep) = ent.position(host) {
-                            if logic::in_blast_range(c, ep) {
-                                let id = ent.id();
-                                let transition = {
-                                    let mut states = lock(&STORMS);
-                                    if let Some(st) = states.get_mut(&id) {
-                                        if st.stage == 12 && !st.dying && st.recovery_ticks == 0 {
-                                            st.stage = 13;
-                                            st.consumed = st.consumed.max(STAGE_REQ[13]);
-                                            st.recovery_ticks = 36000;
-                                            st.last_target_pos = None;
-                                            st.vx = 0.0; st.vy = 0.0; st.vz = 0.0;
-                                            Some(st.consumed)
-                                        } else { None }
-                                    } else { None }
-                                };
-                                if let Some(consumed) = transition {
-                                    set_stage_tag(host, ent, 12, 13);
-                                    save_consumed_tag(host, ent, consumed);
-                                    save_recovery_tag(host, ent, 36000);
-                                    sync_state(host, id, 13, 0.0, 0.0, level);
-                                } else {
-                                    let _ = ent.hurt(host, "minecraft:explosion", 2500.0, None, None);
-                                }
-                            }
+    }
+}
+
+fn prime_bomb(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], formidi: bool) {
+    if lock(&PRIMED_BOMBS).len() >= MAX_PRIMED_BOMBS { return; }
+    let name = bomb_block(formidi);
+    if !level.block(host, pos).map(|k| k.id(host) == name).unwrap_or(false) { return; }
+    let fuse = logic::BombFuse::new(formidi);
+    let mut nbt = Compound::new();
+    let mut state = Compound::new();
+    state.insert("Name".into(), Tag::String(name.into()));
+    state.insert("Properties".into(), Tag::Compound(Compound::new()));
+    nbt.insert("block_state".into(), Tag::Compound(state));
+    let tag = format!("{BOMB_TIME_PREFIX}{}", fuse.remaining);
+    let mut tags = vec![Tag::String(BOMB_TAG.into()), Tag::String(tag.as_str().into())];
+    if formidi { tags.push(Tag::String(BOMB_FORMIDI_TAG.into())); }
+    nbt.insert("Tags".into(), Tag::List(tags));
+    nbt.insert("teleport_duration".into(), Tag::Int(1));
+    let p = [pos[0] as f64, pos[1] as f64, pos[2] as f64];
+    let Some(id) = host.summon(level.dimension_id(), "minecraft:block_display", p, nbt) else { return };
+    let Some(ent) = host.entity(id) else { return };
+    if !level.remove_block(host, pos, true) { let _ = ent.discard(host); return; }
+    lock(&PRIMED_BOMBS).insert(id, fuse);
+    let c = [p[0]+0.5, p[1]+0.5, p[2]+0.5];
+    play_block_sound(host, level, "wither_storm:super_tnt_fuse", c, 2.0, 1.0);
+}
+
+fn process_blasts(host: &mut dyn ServerHost) {
+    let requests = std::mem::take(&mut *lock(&PENDING_BLASTS));
+    for (dim, pos, formidi) in requests {
+        // Ignition is transient: never detonate a different future block at this coordinate.
+        let Some(level) = host.level(&dim) else { continue };
+        if level.is_loaded(host, pos) { prime_bomb(host, level, pos, formidi); }
+    }
+    let bombs: Vec<_> = lock(&PRIMED_BOMBS).iter().map(|(&id, &fuse)| (id, fuse)).collect();
+    for (id, mut fuse) in bombs {
+        let Some(ent) = host.entity(id) else { lock(&PRIMED_BOMBS).remove(&id); continue };
+        if !ent.tags(host).map(|t| t.iter().any(|v| v == BOMB_TAG)).unwrap_or(false) {
+            lock(&PRIMED_BOMBS).remove(&id); continue;
+        }
+        let (Some(level), Some(mut p)) = (ent.level(host), ent.position(host)) else { continue };
+        let bp = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
+        if !level.is_loaded(host, bp) { continue; }
+        // Display-backed gravity: move down towards the next supporting block, never across unloaded terrain.
+        let next_y = (p[1] - 0.25).max(-64.0);
+        let below = [bp[0], next_y.floor() as i32, bp[2]];
+        if next_y < p[1] && level.is_loaded(host, below) {
+            let air = level.block(host, below).map(|k| matches!(k.id(host).as_str(), "minecraft:air"|"minecraft:cave_air"|"minecraft:void_air")).unwrap_or(false);
+            let target = if air { next_y } else { p[1].floor().max(next_y) };
+            if target < p[1] && ent.teleport_to(host, [p[0], target, p[2]], None) { p[1] = target; }
+        }
+        let c = [p[0]+0.5, p[1]+0.5, p[2]+0.5];
+        if fuse.remaining > 0 {
+            if fuse.formidi && fuse.remaining % fuse.pulse_interval() == 0 {
+                play_block_sound(host, level, "wither_storm:formidibomb_pulse_loop", c, 2.0, 1.0 + (1.0 - fuse.remaining as f32 / 600.0)*0.5);
+            }
+            if fuse.remaining % 5 == 0 {
+                send_particles(host, level, if fuse.formidi { 0 } else { 1 }, [c[0], p[1]+1.0, c[2]], [0.3,0.2,0.3], 0.04, 2);
+            }
+            if fuse.remaining % 20 == 0 {
+                if let Some(players) = level.online_players(host) {
+                    for player in players {
+                        if player.entity().position(host).map(|pp| logic::in_range(c, pp, 48.0)).unwrap_or(false) {
+                            let name = if fuse.formidi { "最终炸弹" } else { "超级 TNT" };
+                            let _ = player.action_bar(host, Text::literal(format!("{name}：{} 秒", fuse.seconds_left())));
                         }
                     }
                 }
             }
-            play_sound(host, level, "wither_storm:formidibomb_explosion", c, 8.0, 0.6);
-            if let Some(players) = level.online_players(host) {
-                for p in players { let _ = p.action_bar(host, Text::literal("最终炸弹引爆！风暴受到重创")); }
+            fuse.tick();
+            if fuse.remaining % 20 == 0 { save_bomb_fuse(host, ent, fuse.remaining); }
+            lock(&PRIMED_BOMBS).insert(id, fuse);
+        }
+        if fuse.remaining == 0 {
+            // Commit removal before the one-shot effect; retry safely if the host refuses.
+            if ent.discard(host) {
+                lock(&PRIMED_BOMBS).remove(&id);
+                detonate_bomb(host, level, c, fuse.formidi);
+            }
+        }
+    }
+}
+
+fn detonate_bomb(host: &mut dyn ServerHost, level: LevelRef, c: [f64; 3], formidi: bool) {
+    let radius = if formidi { 22.0 } else { 14.0 };
+    // Resolve the progression hit only on the eligible form; normal later forms stay immune.
+    let mut changed = false;
+    if formidi {
+        if let Some(ents) = level.all_entities(host) {
+            for ent in ents {
+                if !ent.tags(host).map(|t| t.iter().any(|x| x == "wither_storm")).unwrap_or(false) { continue; }
+                let Some(ep) = ent.position(host) else { continue };
+                if !logic::in_blast_range(c, ep) { continue; }
+                let id = ent.id();
+                let transition = {
+                    let mut states = lock(&STORMS);
+                    states.get_mut(&id).and_then(|st| {
+                        if !logic::can_dismantle(st.stage, st.dying, st.recovery_ticks) { return None; }
+                        st.stage = 13;
+                        st.consumed = STAGE_REQ[13];
+                        st.final_torn = false;
+                        st.recovery_ticks = logic::RECOVERY_TICKS;
+                        st.last_target_pos = None;
+                        st.target_id = None;
+                        st.vx = 0.0; st.vy = 0.0; st.vz = 0.0;
+                        Some(st.consumed)
+                    })
+                };
+                if let Some(consumed) = transition {
+                    changed = true;
+                    set_stage_tag(host, ent, 12, 13);
+                    save_consumed_tag(host, ent, consumed);
+                    save_recovery_tag(host, ent, logic::RECOVERY_TICKS);
+                    let _ = ent.set_velocity(host, [0.0, 0.0, 0.0]);
+                    sync_state(host, id, 13, 0.0, 0.0, level);
+                    send_particles(host, level, 0, ep, [8.0,8.0,8.0], 0.4, 60);
+                }
+            }
+        }
+    }
+    let _ = level.explode(host, None, c, radius, true, ExplosionInteraction::Tnt, ExplosionSettings::default());
+    if formidi {
+        play_block_sound(host, level, "wither_storm:formidibomb_explosion", c, 8.0, 0.6);
+        if let Some(players) = level.online_players(host) {
+            for p in players {
+                if p.entity().position(host).map(|pp| logic::in_range(c, pp, 128.0)).unwrap_or(false) {
+                    let msg = if changed { "最终炸弹引爆！风暴暂时失去活动能力" } else { "最终炸弹引爆！未击中可拆解阶段的风暴" };
+                    let _ = p.action_bar(host, Text::literal(msg));
+                }
             }
         }
     }
@@ -7616,11 +7746,10 @@ fn adopt_storms(host: &mut dyn ServerHost) {
         let id = ent.id();
         if lock(&STORMS).contains_key(&id) { continue; }
         let kind_id = ent.kind(host).map(|k| k.id(host)).unwrap_or_default();
-        let stage = tags.iter()
-            .find_map(|t| t.strip_prefix("ws_stage_"))
-            .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(0)
-            .min(STAGE_COUNT - 1);
+        let recovery_ticks = tags.iter().filter_map(|t| t.strip_prefix("ws_recover_")?.parse::<u32>().ok()).min().unwrap_or(0).min(logic::RECOVERY_TICKS);
+        let stage = if recovery_ticks > 0 { 13 } else {
+            tags.iter().filter_map(|t| t.strip_prefix("ws_stage_")?.parse::<u8>().ok()).max().unwrap_or(0).min(STAGE_COUNT - 1)
+        };
         let consumed = tags.iter()
             .filter_map(|t| t.strip_prefix("ws_c_").and_then(|s| s.parse::<u64>().ok()))
             .max()
@@ -7687,12 +7816,12 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             dimension: dimension.clone(),
             look_yaw: 0.0,
             look_pitch: 0.0,
-            consumed,
+            consumed: if stage == 12 { consumed.min(STAGE_REQ[13] - 1) } else { consumed },
             tagged_consumed: consumed,
-            final_torn: consumed >= FINAL_REQ,
+            final_torn: stage >= 15 && consumed >= FINAL_REQ,
             dying: false,
             death_ticks: 0,
-            recovery_ticks: tags.iter().filter_map(|t| t.strip_prefix("ws_recover_")?.parse::<u32>().ok()).max().unwrap_or(0).min(36000),
+            recovery_ticks,
             lethal_pending: false,
             core_id: None,
             hurt: 0,
@@ -7730,6 +7859,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
                 let _ = living.set_attribute_base(host, "minecraft:knockback_resistance", 0.6);
             }
         }
+        set_stage_tag(host, ent, stage, stage);
         sync_state(host, id, stage, 0.0, 0.0, level);
     }
 }
