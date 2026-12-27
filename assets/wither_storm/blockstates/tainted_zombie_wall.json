@@ -1,0 +1,19 @@
+{
+  "variants": {
+    "facing=east": {
+      "model": "wither_storm:block/tainted_zombie_wall",
+      "y": 90
+    },
+    "facing=north": {
+      "model": "wither_storm:block/tainted_zombie_wall"
+    },
+    "facing=south": {
+      "model": "wither_storm:block/tainted_zombie_wall",
+      "y": 180
+    },
+    "facing=west": {
+      "model": "wither_storm:block/tainted_zombie_wall",
+      "y": 270
+    }
+  }
+}

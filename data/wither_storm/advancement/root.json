@@ -1,0 +1,23 @@
+{
+  "display": {
+    "icon": {
+      "id": "wither_storm:storm_core"
+    },
+    "title": {
+      "translate": "advancements.wither_storm.root.title"
+    },
+    "description": {
+      "translate": "advancements.wither_storm.root.description"
+    },
+    "frame": "task",
+    "show_toast": true,
+    "announce_to_chat": true,
+    "hidden": false,
+    "background": "minecraft:textures/block/blackstone.png"
+  },
+  "criteria": {
+    "tick": {
+      "trigger": "minecraft:tick"
+    }
+  }
+}

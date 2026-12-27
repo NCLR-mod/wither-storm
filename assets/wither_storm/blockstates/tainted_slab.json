@@ -1,0 +1,13 @@
+{
+  "variants": {
+    "type=bottom": {
+      "model": "wither_storm:block/tainted_slab"
+    },
+    "type=double": {
+      "model": "wither_storm:block/tainted_planks"
+    },
+    "type=top": {
+      "model": "wither_storm:block/tainted_slab_top"
+    }
+  }
+}

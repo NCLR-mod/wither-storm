@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "equipment",
+  "key": {
+    "#": "minecraft:black_dye",
+    "R": "minecraft:redstone",
+    "S": "minecraft:stone_button",
+    "X": "minecraft:repeater",
+    "Z": "minecraft:spyglass"
+  },
+  "pattern": [
+    " # ",
+    "SZR",
+    " X "
+  ],
+  "result": {
+    "id": "wither_storm:phasometer"
+  }
+}

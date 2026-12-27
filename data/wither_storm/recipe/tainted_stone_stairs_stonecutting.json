@@ -1,0 +1,6 @@
+{
+  "type": "minecraft:stonecutting",
+  "count": 1,
+  "ingredient": "wither_storm:tainted_stone",
+  "result": "wither_storm:tainted_stone_stairs"
+}

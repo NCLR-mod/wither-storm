@@ -1,0 +1,30 @@
+{
+  "parent": "wither_storm:root",
+  "display": {
+    "icon": {
+      "id": "wither_storm:tainted_stone"
+    },
+    "title": {
+      "translate": "advancements.wither_storm.tainted.title"
+    },
+    "description": {
+      "translate": "advancements.wither_storm.tainted.description"
+    },
+    "frame": "task",
+    "show_toast": true,
+    "announce_to_chat": true,
+    "hidden": false
+  },
+  "criteria": {
+    "dust": {
+      "trigger": "minecraft:inventory_changed",
+      "conditions": {
+        "items": [
+          {
+            "items": "wither_storm:tainted_dust"
+          }
+        ]
+      }
+    }
+  }
+}

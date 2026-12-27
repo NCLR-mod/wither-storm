@@ -1,0 +1,6 @@
+{
+  "template": "minecraft:wooden_shovel",
+  "components": {
+    "minecraft:max_damage": 59
+  }
+}

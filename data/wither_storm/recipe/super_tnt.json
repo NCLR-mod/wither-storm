@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "#": "minecraft:tnt",
+    "A": "wither_storm:command_block_book",
+    "X": "minecraft:gunpowder"
+  },
+  "pattern": [
+    "X#X",
+    "#A#",
+    "X#X"
+  ],
+  "result": {
+    "id": "wither_storm:super_tnt"
+  }
+}

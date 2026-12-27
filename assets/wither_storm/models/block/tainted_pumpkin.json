@@ -1,0 +1,7 @@
+{
+  "parent": "minecraft:block/cube_column",
+  "textures": {
+    "end": "wither_storm:block/tainted_pumpkin_top",
+    "side": "wither_storm:block/tainted_pumpkin_side"
+  }
+}

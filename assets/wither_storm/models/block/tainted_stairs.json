@@ -1,0 +1,8 @@
+{
+  "parent": "minecraft:block/stairs",
+  "textures": {
+    "bottom": "wither_storm:block/tainted_planks",
+    "side": "wither_storm:block/tainted_planks",
+    "top": "wither_storm:block/tainted_planks"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "redstone",
+  "key": {
+    "B": "wither_storm:tainted_dust_block",
+    "C": "minecraft:chest",
+    "H": "minecraft:hopper",
+    "S": "minecraft:slime_ball",
+    "~": "wither_storm:tainted_dust"
+  },
+  "pattern": [
+    "SHS",
+    "~B~",
+    "SCS"
+  ],
+  "result": {
+    "id": "wither_storm:withered_phlegm_block"
+  }
+}

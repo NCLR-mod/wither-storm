@@ -1,0 +1,7 @@
+{
+  "parent": "minecraft:block/door_bottom_left",
+  "textures": {
+    "bottom": "wither_storm:block/tainted_door_bottom",
+    "top": "wither_storm:block/tainted_door_top"
+  }
+}

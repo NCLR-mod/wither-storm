@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " # ",
+    "DPD",
+    " # "
+  ],
+  "key": {
+    "#": "minecraft:ender_eye",
+    "P": "wither_storm:phasometer",
+    "D": "minecraft:diamond"
+  },
+  "result": {
+    "nbt": {
+      "IsUpgraded": true
+    },
+    "id": "wither_storm:phasometer"
+  }
+}

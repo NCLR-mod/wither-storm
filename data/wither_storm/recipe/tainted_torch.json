@@ -1,0 +1,15 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "1": "wither_storm:tainted_dust",
+    "~": "minecraft:stick"
+  },
+  "pattern": [
+    "1",
+    "~"
+  ],
+  "result": {
+    "id": "wither_storm:tainted_torch"
+  }
+}

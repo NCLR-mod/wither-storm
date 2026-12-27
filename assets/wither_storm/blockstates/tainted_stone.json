@@ -1,0 +1,13 @@
+{
+  "variants": {
+    "": [
+      {
+        "model": "wither_storm:block/tainted_stone"
+      },
+      {
+        "model": "wither_storm:block/tainted_stone",
+        "y": 180
+      }
+    ]
+  }
+}

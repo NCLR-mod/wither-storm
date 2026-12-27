@@ -1,0 +1,33 @@
+{
+  "variants": {
+    "": [
+      {
+        "model": "wither_storm:block/tainted_flesh_block"
+      },
+      {
+        "model": "wither_storm:block/tainted_flesh_block",
+        "x": 90
+      },
+      {
+        "model": "wither_storm:block/tainted_flesh_block",
+        "x": 180
+      },
+      {
+        "model": "wither_storm:block/tainted_flesh_block",
+        "x": 270
+      },
+      {
+        "model": "wither_storm:block/tainted_flesh_block",
+        "y": 90
+      },
+      {
+        "model": "wither_storm:block/tainted_flesh_block",
+        "y": 180
+      },
+      {
+        "model": "wither_storm:block/tainted_flesh_block",
+        "y": 270
+      }
+    ]
+  }
+}

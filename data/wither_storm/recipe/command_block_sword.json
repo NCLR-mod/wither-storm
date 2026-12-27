@@ -1,0 +1,13 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "equipment",
+  "ingredients": [
+    "wither_storm:storm_core",
+    "minecraft:netherite_sword",
+    "minecraft:wither_skeleton_skull"
+  ],
+  "result": {
+    "id": "wither_storm:command_block_sword",
+    "count": 1
+  }
+}

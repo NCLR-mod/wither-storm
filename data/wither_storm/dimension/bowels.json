@@ -1,0 +1,18 @@
+{
+  "type": "wither_storm:bowels",
+  "generator": {
+    "type": "minecraft:flat",
+    "settings": {
+      "layers": [
+        {
+          "height": 128,
+          "block": "wither_storm:hardened_flesh_block"
+        }
+      ],
+      "biome": "wither_storm:bowels",
+      "lakes": false,
+      "features": false,
+      "structure_overrides": []
+    }
+  }
+}

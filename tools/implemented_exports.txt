@@ -1,0 +1,15 @@
+EntityRenderer::submit
+BlockPart::use_without_item
+ItemPart::use_item
+Hooks::register
+Hooks::client_tick_post
+Hooks::register_runtime_sprites
+Hooks::register_entity_renderers
+Hooks::register_commands
+Hooks::run_mod_command
+Hooks::block_ignite
+Hooks::living_damage_pre
+Hooks::living_death
+Hooks::server_tick
+Hooks::entity_place
+Hooks::client_tick_pre

@@ -1,0 +1,5 @@
+{
+  "template": "minecraft:wither",
+  "fire_immune": true,
+  "allowed_in_peaceful": false
+}

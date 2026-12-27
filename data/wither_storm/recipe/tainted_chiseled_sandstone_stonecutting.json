@@ -1,0 +1,6 @@
+{
+  "type": "minecraft:stonecutting",
+  "count": 1,
+  "ingredient": "wither_storm:tainted_sandstone",
+  "result": "wither_storm:tainted_chiseled_sandstone"
+}

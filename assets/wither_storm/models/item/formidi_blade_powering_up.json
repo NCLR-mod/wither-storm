@@ -1,0 +1,6 @@
+{
+  "parent": "minecraft:item/handheld",
+  "textures": {
+    "layer0": "wither_storm:item/formidi_blade_powering_up"
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "parent": "wither_storm:root",
+  "display": {
+    "icon": {
+      "id": "wither_storm:withered_nether_star"
+    },
+    "title": {
+      "translate": "advancements.wither_storm.defeat.title"
+    },
+    "description": {
+      "translate": "advancements.wither_storm.defeat.description"
+    },
+    "frame": "challenge",
+    "show_toast": true,
+    "announce_to_chat": true,
+    "hidden": false
+  },
+  "criteria": {
+    "kill": {
+      "trigger": "minecraft:player_killed_entity",
+      "conditions": {
+        "entity": {
+          "type": "minecraft:entity_properties",
+          "entity": "this",
+          "predicate": {
+            "minecraft:entity_type": "minecraft:wither"
+          }
+        }
+      }
+    }
+  }
+}

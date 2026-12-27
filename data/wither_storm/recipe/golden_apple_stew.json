@@ -1,0 +1,13 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "food",
+  "ingredients": [
+    "minecraft:apple",
+    "minecraft:golden_apple",
+    "minecraft:bowl"
+  ],
+  "result": {
+    "id": "wither_storm:golden_apple_stew",
+    "count": 1
+  }
+}

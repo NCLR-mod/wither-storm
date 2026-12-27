@@ -1,0 +1,21 @@
+{
+  "variants": {
+    "": [
+      {
+        "model": "wither_storm:block/tainted_sand"
+      },
+      {
+        "model": "wither_storm:block/tainted_sand",
+        "y": 90
+      },
+      {
+        "model": "wither_storm:block/tainted_sand",
+        "y": 180
+      },
+      {
+        "model": "wither_storm:block/tainted_sand",
+        "y": 270
+      }
+    ]
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "parent": "minecraft:block/template_wall_post",
+  "textures": {
+    "wall": "wither_storm:block/tainted_cobblestone"
+  }
+}

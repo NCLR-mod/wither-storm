@@ -1,0 +1,9 @@
+{
+  "parent": "minecraft:block/orientable_with_bottom",
+  "textures": {
+    "bottom": "wither_storm:block/formidibomb_bottom",
+    "front": "wither_storm:block/formidibomb_front",
+    "side": "wither_storm:block/formidibomb_side",
+    "top": "wither_storm:block/formidibomb_top"
+  }
+}

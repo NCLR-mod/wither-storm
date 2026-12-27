@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "A": "wither_storm:amulet",
+    "G": "wither_storm:tainted_glass",
+    "I": "wither_storm:tainted_flesh_block",
+    "S": "wither_storm:withered_nether_star"
+  },
+  "pattern": [
+    "GGG",
+    "GSG",
+    "IAI"
+  ],
+  "result": {
+    "id": "wither_storm:super_beacon"
+  }
+}

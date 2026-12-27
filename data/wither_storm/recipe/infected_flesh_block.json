@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "building",
+  "key": {
+    "#": "wither_storm:tainted_flesh_block",
+    "A": "wither_storm:tainted_dust"
+  },
+  "pattern": [
+    "###",
+    "#A#",
+    "###"
+  ],
+  "result": {
+    "id": "wither_storm:infected_flesh_block"
+  }
+}

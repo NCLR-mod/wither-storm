@@ -1,0 +1,6 @@
+{
+  "model": {
+    "type": "minecraft:model",
+    "model": "wither_storm:item/command_block_book"
+  }
+}

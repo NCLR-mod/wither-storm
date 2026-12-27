@@ -1,0 +1,5 @@
+target/
+wither_storm.hmod
+__pycache__/
+*.pyc
+*.hmod

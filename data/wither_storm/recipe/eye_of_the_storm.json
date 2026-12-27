@@ -1,0 +1,13 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "equipment",
+  "ingredients": [
+    "wither_storm:storm_core",
+    "minecraft:netherite_sword",
+    "wither_storm:withered_nether_star"
+  ],
+  "result": {
+    "id": "wither_storm:eye_of_the_storm",
+    "count": 1
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "variants": {
+    "unstable=false": {
+      "model": "wither_storm:block/formidibomb"
+    },
+    "unstable=true": {
+      "model": "wither_storm:block/formidibomb"
+    }
+  }
+}

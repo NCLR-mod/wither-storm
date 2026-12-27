@@ -1,0 +1,36 @@
+{
+  "parent": "wither_storm:root",
+  "display": {
+    "icon": {
+      "id": "wither_storm:hardened_flesh_block"
+    },
+    "title": {
+      "translate": "advancements.wither_storm.bowels.title"
+    },
+    "description": {
+      "translate": "advancements.wither_storm.bowels.description"
+    },
+    "frame": "goal",
+    "show_toast": true,
+    "announce_to_chat": true,
+    "hidden": false
+  },
+  "criteria": {
+    "visit": {
+      "trigger": "minecraft:location",
+      "conditions": {
+        "player": [
+          {
+            "type": "minecraft:entity_properties",
+            "entity": "this",
+            "predicate": {
+              "minecraft:location": {
+                "dimension": "wither_storm:bowels"
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,7555 @@
+//! 凋零风暴（wither_storm）v1.62.0-preview：v1.56 完整玩法 + 启动卡死专项修复 + 原版光束吸方块 + 自定义实体 ID。
+//!
+//! 几何数据由 `tools/extract_cwsm_models.py` 从 CWSM 4.2.1 反编译模型源码逐盒提取：
+//! 阶段 0-3 使用原版 Hunchback 等 mass 模型；阶段 4-7 以及拆解/撕裂状态使用原版
+//! LowRes mass 模型（含 10× mass 缩放与 3× 三巨头），贴图均为原模组 PNG 运行时 sprite。
+//! 服务端按时间自动推进 18 个子阶段，定期清除风暴周围方块，维护 Boss 血条并同步阶段。
+//! v1.60：模型按需烘焙/注册（失败退避、独立缓存）、远端渲染 LOD、小屋分 tick 队列、
+//! 未加载区块保护、无风暴实体时跳过重负载逻辑、分阶段诊断（/witherstorm diag 可见）。
+
+mod models;
+mod structures;
+mod symbiont_model;
+mod tentacles;
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, OnceLock};
+
+use mod_api::prelude::*;
+use mod_api::*;
+use mod_api::{ModelPart, ModelPolygon, ModelVertex, PartPose};
+use structures::*;
+use tentacles::*;
+use symbiont_model::SYMBIONT;
+use models::{Box as MBox, Model, Part, HEAD, DISMANTLED, STAGE1, STAGE1_1, STAGE1_2, STAGE2,
+    STAGE2_1, STAGE3, STAGE3_1, STAGE3_2, STAGE4, STAGE4_5, STAGE5, STAGE5_5, STAGE6,
+    STAGE6_5, STAGE7, TORN};
+
+const SYNC_CHANNEL: &str = "wither_storm:sync";
+const SICKNESS_CHANNEL: &str = "wither_storm:sickness";
+const SICKNESS_SPRITE: &str = "wither_storm:gui/wither_sickness";
+const BODY_SPRITE: &str = "wither_storm:block/wither_storm_body";
+const EMISSIVE_SPRITE: &str = "wither_storm:block/wither_storm_emissive";
+const INVUL_SPRITE: &str = "wither_storm:block/wither_storm_invulnerable";
+const DEBRIS_RING_SPRITE: &str = "wither_storm:block/wither_storm_debris_ring";
+const BEAM_SPRITE: &str = "wither_storm:block/wither_storm_beam";
+const SYMBIONT_SPRITE: &str = "wither_storm:entity/withered_symbiont";
+const SYMBIONT_EMISSIVE_SPRITE: &str = "wither_storm:entity/withered_symbiont_emissive";
+const SYMBIONT_TEX: f32 = 96.0;
+const TEX: f32 = 160.0;
+const STAGE_COUNT: u8 = 17;
+const EVOLVE_TICKS: u64 = 80;
+const MAX_STORMS: usize = 2;
+// 原版 phase 阈值 [0:100,1:400,2:1200,3:18800,4:195000,5:351400,6:580800,7:2125000]，
+// 原版 17 个视觉模型（phase0..phase7 及各自子阶段，没有额外的 1,000,000 自造阶段）：
+// phase0:0..100；phase1:100/150/250；phase2:400/800；phase3:1200/2350/3500；
+// phase4:18800/106900；phase5:195000/273200；phase6:351400/466100；
+// phase7:580800..2125000 保持 evolvedDevourer，达到 2125000 进入 torn。
+static STAGE_REQ: [u64; 17] = [
+    0, 100, 150, 250, 400, 800, 1200, 2350, 3500, 18800,
+    106900, 195000, 273200, 351400, 466100, 580800, 2125000,
+];
+const FINAL_REQ: u64 = 2125000;
+/// 移动端实机节奏：原版阈值（最高 2,125,000）按每块 1:1 计入需要数小时；
+/// 保留方块真实删除与簇飞行表现，按阶段折算吞噬进度（每个原版 phase 约 20~60 秒）。
+fn consume_scale(phase: u8) -> u64 {
+    match phase { 0..=2 => 25, 3 => 100, 4..=6 => 300, _ => 1000 }
+}
+/// 原版 invulnerabilityTime 默认 50 秒：召唤后静止无敌、缓慢回血/进度填充，结束后爆炸苏醒。
+const STARTUP_TICKS: u64 = 1000;
+
+const BASE_HEALTH: f32 = 400.0;
+const LATE_HEALTH: f32 = 1024.0;
+
+fn max_health_for(stage: u8) -> f32 {
+    if stage >= 9 { LATE_HEALTH } else { BASE_HEALTH }
+}
+
+fn armor_for(stage: u8) -> f64 {
+    // 原版 createAttributes 基础护甲 8；setPhase phase>3 时追加 (phase+1)*2 护甲。
+    let phase = STAGE_PHASE[stage.min(16) as usize];
+    if phase > 3 { 8.0 + ((phase + 1) * 2) as f64 } else { 8.0 }
+}
+
+static SYNC_TOKEN: Mutex<Option<ToClient<String>>> = Mutex::new(None);
+static SICKNESS_TOKEN: Mutex<Option<ToClient<String>>> = Mutex::new(None);
+static CLIENT_SICKNESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// 每个玩家：靠近累计 tick（原版 requiredProximityTicks=12000）、感染延迟（14400）、
+/// 伤害节拍计数、治愈延迟（9600）。
+static SICKNESS_PROX: LazyLock<Mutex<HashMap<u32, (u32, u32, u32, u32)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// 客户端天象平滑：alpha 与 phase，对应原版 WitherStormAmbienceEffects 的 alpha/alphaO。
+static AMBIENCE: Mutex<(f32, f32, u8)> = Mutex::new((1.0, 1.0, 0));
+/// 客户端镜头震动：剩余 tick、总时长与强度。
+static SHAKE_CLIENT: Mutex<(u8, u8, f32)> = Mutex::new((0, 0, 0.0));
+static WITHER_SICKNESS_PNG: &[u8] = include_bytes!("../assets/wither_storm/textures/gui/wither_sickness.png");
+#[derive(Clone, Copy, Default)]
+struct ClientStorm {
+    stage: u8,
+    yaw: f32,
+    pitch: f32,
+    /// 受击闪红剩余 tick。
+    hurt: u8,
+    /// 位 0：成形无敌（出生前 100 tick）；位 1：拆解/撕裂死亡过场；
+    /// 位 2：咆哮张嘴；位 3：咬合；位 4：下颚断裂；位 5：正在吞噬方块；位 6：进化过场。
+    flags: u8,
+    /// 头部受伤位掩码：bit0 主头、bit1 右头、bit2 左头（受伤期间该头光束熄灭）。
+    injured: u8,
+    /// 屏幕震动剩余 tick（原版 ShakeScreenMessage）。
+    shake: u8,
+    /// 服务端同步的主目标坐标（用于客户端按同一条射线绘制紫色牵引光束）。
+    target: Option<[f32; 3]>,
+}
+static CLIENT_STORMS: LazyLock<Mutex<HashMap<u32, ClientStorm>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+struct StormAnim {
+    last_tick: f32,
+    heads: [HeadAnim; 3],
+    init: bool,
+}
+static STORM_ANIM: LazyLock<Mutex<HashMap<u32, StormAnim>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static PARTICLE_KEYS: Mutex<Option<[ParticleKey; 4]>> = Mutex::new(None);
+/// 当前这一帧风暴模型使用的整体染色（受击闪红 / 成形紫光 / 崩解灼闪）。
+static DRAW_TINT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xFFFFFF);
+static CORE_KEY: Mutex<Option<ItemKey>> = Mutex::new(None);
+static TICK_COUNTER: LazyLock<Mutex<u64>> = LazyLock::new(|| Mutex::new(0));
+static ADOPT_PLAYER_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 每 tick 缓存的在线玩家主手物品 id，用于命令方块核心的 tool tag 判定。
+static HELD_ITEMS: LazyLock<Mutex<HashMap<u32, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static BODY_PNG: &[u8] = include_bytes!("../assets/wither_storm/textures/entity/body.png");
+static EMISSIVE_PNG: &[u8] = include_bytes!("../assets/wither_storm/textures/entity/emissive_decal.png");
+static INVUL_PNG: &[u8] = include_bytes!("../assets/wither_storm/textures/entity/invulnerable.png");
+static DEBRIS_RING_PNG: &[u8] = include_bytes!("../assets/wither_storm/textures/entity/debris_ring.png");
+static BEAM_PNG: &[u8] = include_bytes!("../assets/wither_storm/textures/entity/beam.png");
+static SYMBIONT_PNG: &[u8] = include_bytes!("../assets/wither_storm/textures/entity/withered_symbiont.png");
+static SYMBIONT_EMISSIVE_PNG: &[u8] = include_bytes!("../assets/wither_storm/textures/entity/withered_symbiont_emissive.png");
+static DRAW_SPRITE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+static STAGE_PHASE: [u8; 17] = [0, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7];
+static STAGE_NAME: [&str; 17] = [
+    "命令方块", "驼背初生", "驼背成长 I", "驼背成长 II", "成长驼背 I", "成长驼背 II",
+    "孕育驼背", "孕育驼背 I", "孕育驼背 II", "毁灭者", "中间进化毁灭者", "进化毁灭者",
+    "中间吞噬者", "拆解", "中间进化吞噬者", "进化吞噬者", "撕裂的进化吞噬者",
+];
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 渲染 LOD：0=近距全细节，1=中距跳极小盒，2=远距跳小盒；近距始终保留原版全部立方体。
+static DRAW_LOD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[derive(Default)]
+struct Diag {
+    reg_start: u64,
+    reg_end: u64,
+    first_client_tick: Option<u64>,
+    first_server_tick: Option<u64>,
+    bake_first_start: Option<u64>,
+    bake_last_end: Option<u64>,
+    bake_count: u32,
+    keep_first_start: Option<u64>,
+    keep_last_end: Option<u64>,
+    keep_ok: u32,
+    keep_fail: u32,
+    hut_start_tick: Option<u64>,
+    hut_end_tick: Option<u64>,
+    hut_blocks: u32,
+    diag_broadcast: bool,
+}
+static DIAG: LazyLock<Mutex<Diag>> = LazyLock::new(|| Mutex::new(Diag::default()));
+
+fn record_diag_bake(started: u64, ended: u64) {
+    let mut d = lock(&DIAG);
+    if d.bake_first_start.is_none() { d.bake_first_start = Some(started); }
+    d.bake_last_end = Some(ended);
+    d.bake_count = d.bake_count.saturating_add(1);
+}
+
+fn record_diag_keep(_slot: usize, ok: bool, started: u64, ended: u64, _elapsed: u64) {
+    let mut d = lock(&DIAG);
+    if d.keep_first_start.is_none() { d.keep_first_start = Some(started); }
+    d.keep_last_end = Some(ended);
+    if ok { d.keep_ok = d.keep_ok.saturating_add(1); } else { d.keep_fail = d.keep_fail.saturating_add(1); }
+}
+
+fn diag_summary() -> String {
+    let d = lock(&DIAG);
+    format!(
+        "[ws diag] reg {}->{}t | first_client={:?} first_server={:?} | bake {:?}->{:?} n={} | keep {:?}->{:?} ok={} fail={} | hut {:?}->{:?} blocks={}",
+        d.reg_start, d.reg_end, d.first_client_tick, d.first_server_tick,
+        d.bake_first_start, d.bake_last_end, d.bake_count,
+        d.keep_first_start, d.keep_last_end, d.keep_ok, d.keep_fail,
+        d.hut_start_tick, d.hut_end_tick, d.hut_blocks
+    )
+}
+
+fn lod_skip_small_box(dx: f32, dy: f32, dz: f32) -> bool {
+    let lod = DRAW_LOD.load(std::sync::atomic::Ordering::Relaxed);
+    if lod == 0 { return false; }
+    let vol = (dx * dy * dz).abs();
+    (lod == 1 && vol <= 4.0) || (lod >= 2 && vol <= 16.0)
+}
+
+// ---------------------------------------------------------------------------
+// 几何渲染
+// ---------------------------------------------------------------------------
+
+fn draw_tint() -> u32 {
+    DRAW_TINT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn body_sprite() -> &'static str {
+    if DRAW_SPRITE.load(std::sync::atomic::Ordering::Relaxed) == 1 { INVUL_SPRITE } else { BODY_SPRITE }
+}
+
+fn uv_rect(tex: [f32; 2], x: f32, y: f32, w: f32, h: f32, scale: [f32; 2], mirror: bool) -> [f32; 4] {
+    let sx = scale[0].max(1e-6);
+    let sy = scale[1].max(1e-6);
+    let u0 = (tex[0] + x) * 16.0 / (TEX * sx);
+    let u1 = (tex[0] + x + w) * 16.0 / (TEX * sx);
+    let v0 = (tex[1] + y) * 16.0 / (TEX * sy);
+    let v1 = (tex[1] + y + h) * 16.0 / (TEX * sy);
+    if mirror { [u1, v0, u0, v1] } else { [u0, v0, u1, v1] }
+}
+
+/// 与 MC `ModelPart.Cube` 相同的盒面 UV 展开（down, up, north, south, west, east）。
+fn draw_box(draw: &mut dyn BlockEntityDrawContext, b: &MBox, sprite: &str, tint: u32) {
+    let [dx, dy, dz] = b.size;
+    if lod_skip_small_box(dx, dy, dz) { return; }
+    let t = b.tex;
+    let sc = b.scale;
+    let m = b.mirror;
+    let down = CubeFace::new(sprite).with_uv(uv_rect(t, dz, 0.0, dx, dz, sc, m));
+    let up = CubeFace::new(sprite).with_uv(uv_rect(t, dz + dx, 0.0, dx, dz, sc, m));
+    let north = CubeFace::new(sprite).with_uv(uv_rect(t, dz, dz, dx, dy, sc, m));
+    let south = CubeFace::new(sprite).with_uv(uv_rect(t, dz + dx + dz, dz, dx, dy, sc, m));
+    let west = CubeFace::new(sprite).with_uv(uv_rect(t, 0.0, dz, dz, dy, sc, m));
+    let east = CubeFace::new(sprite).with_uv(uv_rect(t, dz + dx, dz, dz, dy, sc, m));
+    let from = b.from;
+    let to = [from[0] + dx, from[1] + dy, from[2] + dz];
+    draw.cube(
+        from,
+        to,
+        [Some(down), Some(up), Some(north), Some(south), Some(west), Some(east)],
+        tint,
+    );
+}
+
+fn draw_box_slice(draw: &mut dyn BlockEntityDrawContext, boxes: &[MBox], sprite: &str, tint: u32) {
+    for b in boxes {
+        draw_box(draw, b, sprite, tint);
+    }
+}
+
+fn pose_of(o: [f32; 3], r: [f32; 3]) -> PartPose {
+    PartPose::offset_and_rotation(o[0], o[1], o[2], r[0], r[1], r[2])
+}
+
+/// 按 MC `ModelPart.Cube` 的烘焙规则把盒体转成四边面（UV 归一化到 0..1，含镜像/texScale）。
+fn bake_box_polys(b: &MBox) -> Vec<ModelPolygon> { bake_box_polys_tex(b, TEX) }
+
+fn bake_box_polys_tex(b: &MBox, tex: f32) -> Vec<ModelPolygon> {
+    let [w, h, d] = b.size;
+    let [mut x0, mut y0, mut z0] = b.from;
+    let (mut x1, mut y1, mut z1) = (x0 + w, y0 + h, z0 + d);
+    if b.mirror {
+        std::mem::swap(&mut x0, &mut x1);
+    }
+    let corner = [
+        [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+        [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+    ];
+    let tu = tex * b.scale[0].max(1e-6);
+    let tv = tex * b.scale[1].max(1e-6);
+    let [u, v] = b.tex;
+    let (u1, u2, u3) = (u + d, u + d + w, u + d + w + w);
+    let (u4, u5) = (u + d + w + d, u + d + w + d + w);
+    let (v1, v2) = (v + d, v + d + h);
+    let faces: [([f32; 3], [usize; 4], [f32; 4]); 6] = [
+        ([0.0, -1.0, 0.0], [5, 4, 0, 1], [u1, v, u2, v1]),
+        ([0.0, 1.0, 0.0], [2, 3, 7, 6], [u2, v1, u3, v]),
+        ([-1.0, 0.0, 0.0], [0, 4, 7, 3], [u, v1, u1, v2]),
+        ([0.0, 0.0, -1.0], [1, 0, 3, 2], [u1, v1, u2, v2]),
+        ([1.0, 0.0, 0.0], [5, 1, 2, 6], [u2, v1, u4, v2]),
+        ([0.0, 0.0, 1.0], [4, 5, 6, 7], [u4, v1, u5, v2]),
+    ];
+    let mut out = Vec::with_capacity(6);
+    for (normal, idx, [ua, va, ub, vb]) in faces {
+        let uvs = [(ub, va), (ua, va), (ua, vb), (ub, vb)];
+        let mut verts: [ModelVertex; 4] = std::array::from_fn(|k| {
+            ModelVertex::new(corner[idx[k]], uvs[k].0 / tu, uvs[k].1 / tv)
+        });
+        let mut n = normal;
+        if b.mirror {
+            verts.reverse();
+            n[0] = -n[0];
+        }
+        out.push(ModelPolygon::new(verts, n));
+    }
+    out
+}
+
+fn box_polys(boxes: &[MBox]) -> Vec<ModelPolygon> { box_polys_tex(boxes, TEX) }
+
+fn box_polys_tex(boxes: &[MBox], tex: f32) -> Vec<ModelPolygon> {
+    let mut out = Vec::new();
+    for b in boxes {
+        out.extend(bake_box_polys_tex(b, tex));
+    }
+    out
+}
+
+fn poly_part(polys: Vec<ModelPolygon>, pose: PartPose, children: Vec<(String, ModelPart)>) -> ModelPart {
+    ModelPart::new(polys, children, pose)
+}
+
+fn boxes_part(boxes: &[MBox], pose: PartPose) -> ModelPart {
+    poly_part(box_polys(boxes), pose, Vec::new())
+}
+
+fn bake_part(model: &Model, idx: usize) -> ModelPart { bake_part_tex(model, idx, TEX) }
+
+fn bake_part_tex(model: &Model, idx: usize, tex: f32) -> ModelPart {
+    let p = &model.parts[idx];
+    let children = model.parts.iter().enumerate()
+        .filter(|(_, c)| c.parent == idx as i16)
+        .map(|(ci, _)| (format!("p{ci}"), bake_part_tex(model, ci, tex)))
+        .collect();
+    poly_part(box_polys_tex(p.boxes, tex), pose_of(p.offset, p.rot), children)
+}
+
+fn bake_model(model: &Model) -> ModelPart { bake_model_tex(model, TEX) }
+
+fn bake_model_tex(model: &Model, tex: f32) -> ModelPart {
+    let roots = model.parts.iter().enumerate()
+        .filter(|(_, p)| p.parent < 0)
+        .map(|(i, _)| (format!("root{i}"), bake_part_tex(model, i, tex)))
+        .collect();
+    poly_part(Vec::new(), PartPose::ZERO, roots)
+}
+
+fn bake_base() -> ModelPart {
+    let block = boxes_part(&BLOCK_BOX, PartPose::ZERO);
+    let ext = poly_part(box_polys(&RIB_EXT_BOXES), pose_of([1.5, 9.5, -3.5], [0.0; 3]), vec![("block".into(), block)]);
+    let rib = poly_part(box_polys(&RIBCAGE_BOXES), pose_of([-2.0, 6.9, -0.5], [0.20420352, 0.0, 0.0]), vec![("ribcageExtension".into(), ext)]);
+    let shoulders = boxes_part(&SHOULDERS_BOX, PartPose::ZERO);
+    let base_rot = 0.20420352f32;
+    let tail = boxes_part(&TAIL_BOX, pose_of(
+        [-2.0, 6.9 + base_rot.cos() * 10.0, -0.5 + base_rot.sin() * 10.0],
+        [0.83252203, 0.0, 0.0],
+    ));
+    let center = boxes_part(&CENTER_HEAD_BOX, PartPose::ZERO);
+    let right = boxes_part(&SIDE_HEAD_BOX, pose_of([-8.0, 4.0, 0.0], [0.0; 3]));
+    let left = boxes_part(&SIDE_HEAD_BOX, pose_of([10.0, 4.0, 0.0], [0.0; 3]));
+    poly_part(Vec::new(), PartPose::ZERO, vec![
+        ("shoulders".into(), shoulders),
+        ("ribcage".into(), rib),
+        ("tail".into(), tail),
+        ("center_head".into(), center),
+        ("right_head".into(), right),
+        ("left_head".into(), left),
+    ])
+}
+
+static BAKED_MODELS: [&Model; 17] = [
+    &STAGE1, &STAGE1_1, &STAGE1_2, &STAGE2, &STAGE2_1, &STAGE3, &STAGE3_1, &STAGE3_2,
+    &STAGE4, &STAGE4_5, &STAGE5, &STAGE5_5, &STAGE6, &DISMANTLED,
+    &STAGE6_5, &STAGE7, &TORN,
+];
+
+/// 按子阶段拆分的模型烘焙缓存：未召唤/未用到该阶段时不烘焙，避免启动一次性生成 19 个 ModelPart。
+static BAKED_STAGE_LAZY: [OnceLock<ModelPart>; 17] = [const { OnceLock::new() }; 17];
+static BAKED_HEAD_LAZY: OnceLock<ModelPart> = OnceLock::new();
+static BAKED_BASE_LAZY: OnceLock<ModelPart> = OnceLock::new();
+
+fn baked_stage(i: usize) -> &'static ModelPart {
+    let i = i.min(16);
+    BAKED_STAGE_LAZY[i].get_or_init(|| {
+        let t0 = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
+        let m = bake_model(BAKED_MODELS[i]);
+        record_diag_bake(t0, CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed));
+        m
+    })
+}
+fn baked_head() -> &'static ModelPart {
+    BAKED_HEAD_LAZY.get_or_init(|| {
+        let t0 = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
+        let m = bake_model(&HEAD);
+        record_diag_bake(t0, CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed));
+        m
+    })
+}
+fn baked_base() -> &'static ModelPart {
+    BAKED_BASE_LAZY.get_or_init(|| {
+        let t0 = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
+        let m = bake_base();
+        record_diag_bake(t0, CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed));
+        m
+    })
+}
+static BAKED_SYMBIONT_LAZY: OnceLock<ModelPart> = OnceLock::new();
+fn baked_symbiont() -> &'static ModelPart {
+    BAKED_SYMBIONT_LAZY.get_or_init(|| bake_model_tex(&SYMBIONT, SYMBIONT_TEX))
+}
+static SYMBIONT_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SYMBIONT_KEPT: Mutex<Option<KeptModel>> = Mutex::new(None);
+static SYMBIONT_KEEP_TRIES: Mutex<(u8, u64)> = Mutex::new((0, 0));
+fn ensure_kept_symbiont(host: &mut dyn ClientHost) {
+    if lock(&SYMBIONT_KEPT).is_some() { return; }
+    let tick = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
+    {
+        let st = lock(&SYMBIONT_KEEP_TRIES);
+        if st.0 >= 3 || tick < st.1 { return; }
+    }
+    let Ok(ident) = Identifier::parse("wither_storm:symbiont/main") else { return };
+    match host.keep_model(&ident, baked_symbiont()) {
+        Ok(k) => { *lock(&SYMBIONT_KEPT) = Some(k); }
+        Err(_) => {
+            let mut st = lock(&SYMBIONT_KEEP_TRIES);
+            st.0 = st.0.saturating_add(1);
+            let backoff = (5u64 << st.0.min(5)).min(200);
+            st.1 = tick.saturating_add(backoff);
+        }
+    }
+}
+fn kept_symbiont() -> Option<KeptModel> { *lock(&SYMBIONT_KEPT) }
+
+const STAGE_CHUNK_FACES: usize = 7000;
+const STAGE_MAX_CHUNKS: usize = 5;
+const STAGE_KEPT_SLOTS: usize = 17 * STAGE_MAX_CHUNKS;
+
+#[derive(Clone, Copy)]
+struct KeptSet {
+    /// 17 个阶段，每个阶段最多拆成 5 个 kept_model 分块（单块超过引擎 8192 面上限会被拒绝）。
+    models: [Option<KeptModel>; STAGE_KEPT_SLOTS],
+    head: Option<KeptModel>,
+    base: Option<KeptModel>,
+    debris: [Option<KeptModel>; 18],
+    rings: [Option<KeptModel>; 6],
+    pieces: [Option<KeptModel>; 2],
+    tentacles: [Option<KeptModel>; TENTACLE_SHAPE_COUNT],
+}
+impl KeptSet {
+    const fn empty() -> Self {
+        Self { models: [None; STAGE_KEPT_SLOTS], head: None, base: None, debris: [None; 18], rings: [None; 6], pieces: [None; 2], tentacles: [None; TENTACLE_SHAPE_COUNT] }
+    }
+}
+
+struct BakedIdx {
+    ribcage: u32,
+    rib_ext: u32,
+    tail: u32,
+    center: u32,
+    right: u32,
+    left: u32,
+    lower_jaw: u32,
+    head_root: u32,
+}
+
+static BAKED_IDX: OnceLock<BakedIdx> = OnceLock::new();
+fn baked_idx() -> &'static BakedIdx {
+    BAKED_IDX.get_or_init(|| BakedIdx {
+        ribcage: baked_base().part_index("ribcage").unwrap(),
+        rib_ext: baked_base().part_index("ribcage/ribcageExtension").unwrap(),
+        tail: baked_base().part_index("tail").unwrap(),
+        center: baked_base().part_index("center_head").unwrap(),
+        right: baked_base().part_index("right_head").unwrap(),
+        left: baked_base().part_index("left_head").unwrap(),
+        lower_jaw: baked_head().part_index("root2").unwrap(),
+        head_root: baked_head().part_index("root0").unwrap_or(0),
+    })
+}
+
+static KEPT: LazyLock<Mutex<KeptSet>> = LazyLock::new(|| Mutex::new(KeptSet::empty()));
+/// 111 个注册槽位：0..84 阶段质量体分块，85 头，86 骨架，87..104 后期碎片云，105..110 烘焙碎片环。
+const KEPT_HEAD_SLOT: usize = STAGE_KEPT_SLOTS;
+const KEPT_BASE_SLOT: usize = KEPT_HEAD_SLOT + 1;
+const KEPT_DEBRIS_SLOT: usize = KEPT_BASE_SLOT + 1;
+const KEPT_RING_SLOT: usize = KEPT_DEBRIS_SLOT + 18;
+const KEPT_PIECE_SLOT: usize = KEPT_RING_SLOT + 6;
+const KEPT_TENTACLE_SLOT: usize = KEPT_PIECE_SLOT + 2;
+const TENTACLE_SHAPE_COUNT: usize = 17;
+const KEPT_SLOT_COUNT: usize = KEPT_TENTACLE_SLOT + TENTACLE_SHAPE_COUNT;
+static KEPT_TRIES: LazyLock<Mutex<[u8; KEPT_SLOT_COUNT]>> = LazyLock::new(|| Mutex::new([0; KEPT_SLOT_COUNT]));
+static KEPT_NEXT_RETRY: LazyLock<Mutex<[u64; KEPT_SLOT_COUNT]>> = LazyLock::new(|| Mutex::new([0; KEPT_SLOT_COUNT]));
+static CLIENT_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn kept_stage_chunk(i: usize, c: usize) -> Option<KeptModel> {
+    lock(&KEPT).models.get(i.min(16) * STAGE_MAX_CHUNKS + c).and_then(|m| *m)
+}
+fn poly_count_recursive(part: &ModelPart) -> usize {
+    part.polygons.len() + part.children().map(|(_, c)| poly_count_recursive(c)).sum::<usize>()
+}
+fn stage_chunk_count(i: usize) -> usize {
+    let total = poly_count_recursive(baked_stage(i));
+    ((total + STAGE_CHUNK_FACES - 1) / STAGE_CHUNK_FACES).max(1).min(STAGE_MAX_CHUNKS)
+}
+/// 超限的后期阶段（STAGE5_5 起，均为单 root0 部件）按面数拆成多个 kept_model 分块。
+fn stage_chunk_part(i: usize, c: usize) -> ModelPart {
+    let full = baked_stage(i);
+    if poly_count_recursive(full) <= STAGE_CHUNK_FACES {
+        return full.clone();
+    }
+    let root = full.get_child("root0").expect("large stage model has root0");
+    let pose = root.store_pose();
+    let start = c * STAGE_CHUNK_FACES;
+    let end = (start + STAGE_CHUNK_FACES).min(root.polygons.len());
+    let polys = if start < end { root.polygons[start..end].to_vec() } else { Vec::new() };
+    let child = poly_part(polys, pose, Vec::new());
+    poly_part(Vec::new(), PartPose::ZERO, vec![("root0".into(), child)])
+}
+
+static PIECE_MODELS: [OnceLock<ModelPart>; 2] = [const { OnceLock::new() }; 2];
+fn baked_debris_piece(glow: bool) -> &'static ModelPart {
+    PIECE_MODELS[glow as usize].get_or_init(|| {
+        let uv = if glow { GLOW_UV } else { DEBRIS_UV };
+        let mut polys = Vec::new();
+        push_cube_polys(&mut polys, [0.0; 3], 16.0, uv);
+        poly_part(polys, PartPose::ZERO, Vec::new())
+    })
+}
+fn kept_piece(glow: bool) -> Option<KeptModel> {
+    lock(&KEPT).pieces[glow as usize]
+}
+
+const TENTACLE_SHAPES: [[f32; 6]; TENTACLE_SHAPE_COUNT] = [
+    [18.0,24.0,24.0,24.0,24.0,32.0],
+    [23.0,28.0,28.0,28.0,32.0,32.0],
+    [12.0,18.0,20.0,23.0,22.0,25.0],
+    [12.0,19.0,22.0,24.0,28.0,22.0],
+    [12.0,17.0,23.0,22.0,28.0,24.0],
+    [12.0,14.0,19.0,20.0,20.0,22.0],
+    [12.0,14.0,20.0,21.0,23.0,24.0],
+    [12.0,18.0,22.0,23.0,24.0,22.0],
+    [18.0,24.0,24.0,28.0,28.0,32.0],
+    [18.0,24.0,24.0,24.0,28.0,38.0],
+    [18.0,24.0,24.0,28.0,32.0,28.0],
+    [18.0,18.0,24.0,24.0,24.0,28.0],
+    [18.0,18.0,24.0,28.0,32.0,32.0],
+    [18.0,20.0,26.0,28.0,32.0,28.0],
+    [18.0,20.0,26.0,28.0,28.0,24.0],
+    [16.0,20.0,24.0,28.0,32.0,28.0],
+    [20.0,20.0,24.0,24.0,28.0,32.0],
+];
+fn tentacle_shape_index(len: [f32; 6]) -> Option<usize> {
+    TENTACLE_SHAPES.iter().position(|l| *l == len)
+}
+static TENTACLE_MODELS: [OnceLock<ModelPart>; TENTACLE_SHAPE_COUNT] = [const { OnceLock::new() }; TENTACLE_SHAPE_COUNT];
+fn tentacle_box_spec(idx: usize, l: f32) -> (f32, [f32; 2]) {
+    match idx {
+        0 => (6.0, [36.0 + (24.0 - l), 14.0 + (24.0 - l)]),
+        1 => (5.0, [76.0 + (32.0 - l), 32.0 + (32.0 - l)]),
+        2 => (4.0, [76.0 + (32.0 - l), 33.0 + (32.0 - l)]),
+        3 => (3.0, [77.0 + (32.0 - l), 34.0 + (32.0 - l)]),
+        4 => (2.0, [76.0 + (34.0 - l), 36.0 + (34.0 - l)]),
+        _ => (1.0, [77.0 + (34.0 - l), 38.0 + (34.0 - l)]),
+    }
+}
+/// 把 6 节触手按嵌套骨架烘焙成单棵 kept_model：每节盒子固定，运行时只传 6 个 PartOverride 姿态。
+fn baked_tentacle_shape(si: usize) -> &'static ModelPart {
+    TENTACLE_MODELS[si].get_or_init(|| {
+        let len = TENTACLE_SHAPES[si];
+        let mut child: Option<ModelPart> = None;
+        for idx in (0..6).rev() {
+            let (half, tex) = tentacle_box_spec(idx, len[idx]);
+            let b = MBox { tex, from: [-half, -half, -len[idx]], size: [half * 2.0, half * 2.0, len[idx]], scale: [1.0, 1.0], mirror: false };
+            let children = match child.take() {
+                Some(c) => vec![(format!("seg{}", idx + 1), c)],
+                None => Vec::new(),
+            };
+            child = Some(poly_part(box_polys(&[b]), PartPose::ZERO, children));
+        }
+        poly_part(Vec::new(), PartPose::ZERO, vec![("seg0".into(), child.unwrap())])
+    })
+}
+fn kept_tentacle_shape(si: usize) -> Option<KeptModel> {
+    lock(&KEPT).tentacles.get(si).and_then(|m| *m)
+}
+
+fn ensure_kept_for_stages(host: &mut dyn ClientHost) {
+    let tick = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
+    // 只注册当前客户端真实存在的风暴阶段，不预烘焙/预注册全部阶段。
+    let stages: Vec<usize> = {
+        let map = lock(&CLIENT_STORMS);
+        let mut v: Vec<usize> = map.values().map(|st| st.stage.min(16) as usize).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    if stages.is_empty() { return; }
+
+    // 阶段切换后释放旧阶段占用的 kept_model，避免累计面数超过引擎每模组 65536 面预算。
+    for old in 0..17usize {
+        if stages.contains(&old) { continue; }
+        let has = { let k = lock(&KEPT); (0..STAGE_MAX_CHUNKS).any(|c| k.models[old * STAGE_MAX_CHUNKS + c].is_some()) };
+        if !has { continue; }
+        for c in 0..STAGE_MAX_CHUNKS {
+            if let Ok(ident) = Identifier::parse(&format!("wither_storm:storm/stage_{old}_{c}")) {
+                let _ = host.free_model(&ident);
+            }
+        }
+        {
+            let mut k = lock(&KEPT);
+            for c in 0..STAGE_MAX_CHUNKS { k.models[old * STAGE_MAX_CHUNKS + c] = None; }
+        }
+        {
+            let mut tries = lock(&KEPT_TRIES);
+            for c in 0..STAGE_MAX_CHUNKS { tries[old * STAGE_MAX_CHUNKS + c] = 0; }
+        }
+        {
+            let mut next = lock(&KEPT_NEXT_RETRY);
+            for c in 0..STAGE_MAX_CHUNKS { next[old * STAGE_MAX_CHUNKS + c] = 0; }
+        }
+    }
+
+    let late = stages.iter().any(|&i| i >= 9);
+    let mut slots: Vec<usize> = Vec::new();
+    for &i in &stages {
+        for c in 0..stage_chunk_count(i) { slots.push(i * STAGE_MAX_CHUNKS + c); }
+    }
+    slots.push(KEPT_HEAD_SLOT);
+    slots.push(KEPT_BASE_SLOT);
+    // 碎块（普通/发光）与触手骨架全阶段通用。
+    slots.push(KEPT_PIECE_SLOT);
+    slots.push(KEPT_PIECE_SLOT + 1);
+    if stages.iter().any(|&i| tentacles_for(i as u8).is_some()) {
+        for i in 0..TENTACLE_SHAPE_COUNT { slots.push(KEPT_TENTACLE_SLOT + i); }
+    }
+    // 后期（phase>=4）的 100 簇碎片云按 3 个累计阶段×6 个角速度档烘焙为 kept_model，
+    // 每帧只需 6 次带旋转的 kept_model 调用；碎片环按整环烘焙（整环同速，与原版逐段计算完全等价）。
+    if late {
+        for i in 0..18 { slots.push(KEPT_DEBRIS_SLOT + i); }
+    }
+    // 旧的整环 kept_model 已停用（不透明顶点 alpha 会变成黑色大圆盘），释放其占用。
+    {
+        let mut k = lock(&KEPT);
+        for i in 0..6 {
+            if k.rings[i].is_some() {
+                if let Ok(ident) = Identifier::parse(&format!("wither_storm:storm/debris_ring_{i}")) {
+                    let _ = host.free_model(&ident);
+                }
+                k.rings[i] = None;
+            }
+        }
+    }
+    let mut extra_started = 0u32;
+    for slot in slots {
+        let already = {
+            let k = lock(&KEPT);
+            if slot < STAGE_KEPT_SLOTS { k.models[slot].is_some() }
+            else if slot == KEPT_HEAD_SLOT { k.head.is_some() }
+            else if slot == KEPT_BASE_SLOT { k.base.is_some() }
+            else if slot >= KEPT_TENTACLE_SLOT { k.tentacles[slot - KEPT_TENTACLE_SLOT].is_some() }
+            else if slot >= KEPT_PIECE_SLOT { k.pieces[slot - KEPT_PIECE_SLOT].is_some() }
+            else if slot >= KEPT_RING_SLOT { k.rings[slot - KEPT_RING_SLOT].is_some() }
+            else { k.debris[slot - KEPT_DEBRIS_SLOT].is_some() }
+        };
+        if already { continue; }
+        {
+            let tries = lock(&KEPT_TRIES)[slot];
+            if tries >= 3 { continue; }
+            let next = lock(&KEPT_NEXT_RETRY)[slot];
+            if tick < next { continue; }
+        }
+        // 碎片/环模型每 tick 最多处理 3 个，避免进入后期一帧内连续烘焙过多模型造成卡顿。
+        // 阶段大模型的所有分块必须同一 tick 注册完毕，否则会回退到逐帧即时 model_part 绘制。
+        if slot >= KEPT_DEBRIS_SLOT && slot < KEPT_PIECE_SLOT {
+            if extra_started >= 3 { continue; }
+            extra_started += 1;
+        }
+        let id = if slot < STAGE_KEPT_SLOTS {
+            format!("wither_storm:storm/stage_{}_{}", slot / STAGE_MAX_CHUNKS, slot % STAGE_MAX_CHUNKS)
+        } else if slot == KEPT_HEAD_SLOT {
+            "wither_storm:storm/head".to_string()
+        } else if slot == KEPT_BASE_SLOT {
+            "wither_storm:storm/base".to_string()
+        } else if slot >= KEPT_TENTACLE_SLOT {
+            format!("wither_storm:storm/tentacle_{}", slot - KEPT_TENTACLE_SLOT)
+        } else if slot >= KEPT_PIECE_SLOT {
+            format!("wither_storm:storm/piece_{}", slot - KEPT_PIECE_SLOT)
+        } else if slot >= KEPT_RING_SLOT {
+            format!("wither_storm:storm/debris_ring_{}", slot - KEPT_RING_SLOT)
+        } else {
+            format!("wither_storm:storm/debris_{}", slot - KEPT_DEBRIS_SLOT)
+        };
+        let Ok(ident) = Identifier::parse(&id) else { continue };
+        let owned = if slot < STAGE_KEPT_SLOTS {
+            Some(stage_chunk_part(slot / STAGE_MAX_CHUNKS, slot % STAGE_MAX_CHUNKS))
+        } else { None };
+        let part: &ModelPart = if let Some(p) = owned.as_ref() {
+            p
+        } else if slot == KEPT_HEAD_SLOT {
+            baked_head()
+        } else if slot == KEPT_BASE_SLOT {
+            baked_base()
+        } else if slot >= KEPT_TENTACLE_SLOT {
+            baked_tentacle_shape(slot - KEPT_TENTACLE_SLOT)
+        } else if slot >= KEPT_PIECE_SLOT {
+            baked_debris_piece(slot - KEPT_PIECE_SLOT == 1)
+        } else if slot >= KEPT_RING_SLOT {
+            baked_ring(slot - KEPT_RING_SLOT)
+        } else {
+            baked_debris_group(3 + slot - KEPT_DEBRIS_SLOT)
+        };
+        let started = tick;
+        let res = host.keep_model(&ident, part);
+        let elapsed = tick.saturating_sub(started);
+        if let Ok(k) = res {
+            let mut g = lock(&KEPT);
+            if slot < STAGE_KEPT_SLOTS { g.models[slot] = Some(k); }
+            else if slot == KEPT_HEAD_SLOT { g.head = Some(k); }
+            else if slot == KEPT_BASE_SLOT { g.base = Some(k); }
+            else if slot >= KEPT_TENTACLE_SLOT { g.tentacles[slot - KEPT_TENTACLE_SLOT] = Some(k); }
+            else if slot >= KEPT_PIECE_SLOT { g.pieces[slot - KEPT_PIECE_SLOT] = Some(k); }
+            else if slot >= KEPT_RING_SLOT { g.rings[slot - KEPT_RING_SLOT] = Some(k); }
+            else { g.debris[slot - KEPT_DEBRIS_SLOT] = Some(k); }
+            drop(g);
+            record_diag_keep(slot, true, started, tick, elapsed);
+        } else {
+            let mut tries = lock(&KEPT_TRIES);
+            let t = tries[slot].saturating_add(1);
+            tries[slot] = t;
+            drop(tries);
+            let backoff = (5u64 << t.min(5)).min(200);
+            lock(&KEPT_NEXT_RETRY)[slot] = tick.saturating_add(backoff);
+            record_diag_keep(slot, false, started, tick, elapsed);
+        }
+    }
+}
+
+fn kept_head() -> Option<KeptModel> { lock(&KEPT).head }
+fn kept_base() -> Option<KeptModel> { lock(&KEPT).base }
+fn kept_debris(slot: usize) -> Option<KeptModel> { lock(&KEPT).debris.get(slot).and_then(|m| *m) }
+fn kept_ring(slot: usize) -> Option<KeptModel> { lock(&KEPT).rings.get(slot).and_then(|m| *m) }
+
+// 原版 WitherStormCommandBlockModel.createBaseMesh 的盒数据。
+static SHOULDERS_BOX: [MBox; 1] = [MBox { tex: [0.0, 16.0], from: [-10.0, 3.9, -0.5], size: [20.0, 3.0, 3.0], scale: [1.0, 1.0], mirror: false }];
+static RIBCAGE_BOXES: [MBox; 4] = [
+    MBox { tex: [0.0, 22.0], from: [0.0, 0.0, 0.0], size: [3.0, 10.0, 3.0], scale: [1.0, 1.0], mirror: false },
+    MBox { tex: [24.0, 22.0], from: [-4.0, 1.5, 0.5], size: [11.0, 2.0, 2.0], scale: [1.0, 1.0], mirror: false },
+    MBox { tex: [24.0, 22.0], from: [-4.0, 4.5, 0.5], size: [11.0, 2.0, 2.0], scale: [1.0, 1.0], mirror: false },
+    MBox { tex: [24.0, 22.0], from: [-4.0, 7.5, 0.5], size: [11.0, 2.0, 2.0], scale: [1.0, 1.0], mirror: false },
+];
+static RIB_EXT_BOXES: [MBox; 12] = [
+    MBox { tex: [128.0, 40.0], from: [-5.5, -2.0, -4.0], size: [2.0, 2.0, 8.0], scale: [1.0, 1.0], mirror: false },
+    MBox { tex: [128.0, 40.0], from: [-5.5, -5.0, -4.0], size: [2.0, 2.0, 8.0], scale: [1.0, 1.0], mirror: false },
+    MBox { tex: [128.0, 40.0], from: [-5.5, -8.0, -4.0], size: [2.0, 2.0, 8.0], scale: [1.0, 1.0], mirror: false },
+    MBox { tex: [128.0, 40.0], from: [3.5, -8.0, -4.0], size: [2.0, 2.0, 8.0], scale: [1.0, 1.0], mirror: false },
+    MBox { tex: [128.0, 40.0], from: [3.5, -5.0, -4.0], size: [2.0, 2.0, 8.0], scale: [1.0, 1.0], mirror: false },
+    MBox { tex: [128.0, 40.0], from: [3.5, -2.0, -4.0], size: [2.0, 2.0, 8.0], scale: [1.0, 1.0], mirror: false },
+    MBox { tex: [140.0, 44.0], from: [-3.5, -8.0, -4.0], size: [1.0, 2.0, 2.0], scale: [1.0, 1.0], mirror: false },
+    MBox { tex: [140.0, 44.0], from: [-3.5, -5.0, -4.0], size: [1.0, 2.0, 2.0], scale: [1.0, 1.0], mirror: false },
+    MBox { tex: [140.0, 44.0], from: [-3.5, -2.0, -4.0], size: [1.0, 2.0, 2.0], scale: [1.0, 1.0], mirror: false },
+    MBox { tex: [140.0, 44.0], from: [2.5, -2.0, -4.0], size: [1.0, 2.0, 2.0], scale: [1.0, 1.0], mirror: false },
+    MBox { tex: [140.0, 44.0], from: [2.5, -5.0, -4.0], size: [1.0, 2.0, 2.0], scale: [1.0, 1.0], mirror: false },
+    MBox { tex: [140.0, 44.0], from: [2.5, -8.0, -4.0], size: [1.0, 2.0, 2.0], scale: [1.0, 1.0], mirror: false },
+];
+static BLOCK_BOX: [MBox; 1] = [MBox { tex: [48.0, 0.0], from: [-4.0, -8.0, -3.0], size: [8.0, 8.0, 8.0], scale: [0.5, 0.5], mirror: false }];
+static TAIL_BOX: [MBox; 1] = [MBox { tex: [12.0, 22.0], from: [0.0, 0.0, 0.0], size: [3.0, 6.0, 3.0], scale: [1.0, 1.0], mirror: false }];
+static CENTER_HEAD_BOX: [MBox; 1] = [MBox { tex: [0.0, 0.0], from: [-4.0, -4.0, -4.0], size: [8.0, 8.0, 8.0], scale: [1.0, 1.0], mirror: false }];
+static SIDE_HEAD_BOX: [MBox; 1] = [MBox { tex: [32.0, 0.0], from: [-4.0, -4.0, -4.0], size: [6.0, 6.0, 6.0], scale: [1.0, 1.0], mirror: false }];
+
+/// 头部运行时动画状态（客户端按原版 CWSM HeadModel / setupAnimations 公式推进）。
+#[derive(Clone, Copy, Default)]
+struct HeadAnim {
+    /// 相对身体偏航（弧度）
+    yaw: f32,
+    /// MC 惯例俯仰（弧度，正 = 朝下）
+    pitch: f32,
+    /// 原版 mouthAnim（0..2.0）
+    mouth: f32,
+    /// 原版 jawBrokenAnimation（0..1.5，拆解/撕裂时下颚垂落）
+    broken: f32,
+    /// 原版 headShakeAnim 相位（0..2.0）
+    shake: f32,
+}
+
+impl HeadAnim {
+    /// 原版 WitherStormHead.getRollAngle：sin(clamp*PI)*sin(clamp*PI*12)*0.05*PI。
+    fn roll(&self) -> f32 {
+        let c = self.shake.clamp(0.0, 1.0);
+        (c * std::f32::consts::PI).sin() * (c * std::f32::consts::PI * 12.0).sin() * 0.05 * std::f32::consts::PI
+    }
+}
+
+/// 绘制 `createBaseMesh` 骨架（原版 witherBase：肩、肋、肋延伸、尾、三头），用原版 setupAnimations 姿态。
+fn base_overrides(tick: f32, heads: &[HeadAnim; 3], center_head: bool, right_head: bool, left_head: bool, rib_ext: bool, tail: bool) -> Vec<PartOverride> {
+    let f = (tick * 0.1).cos();
+    let rib = (0.065 + 0.05 * f) * std::f32::consts::PI;
+    let idx = baked_idx();
+    let mut out = Vec::with_capacity(6);
+    let rib_pose = pose_of([-2.0, 6.9, -0.5], [rib, 0.0, 0.0]);
+    out.push(PartOverride::new(idx.ribcage, rib_pose, true));
+    out.push(PartOverride::new(idx.rib_ext, baked_base().get_child("ribcage").and_then(|r| r.get_child("ribcageExtension")).map(|p| p.store_pose()).unwrap_or_default(), rib_ext));
+    let tail_pose = pose_of(
+        [-2.0, 6.9 + rib.cos() * 10.0, -0.5 + rib.sin() * 10.0],
+        [(0.265 + 0.1 * f) * std::f32::consts::PI, 0.0, 0.0],
+    );
+    out.push(PartOverride::new(idx.tail, tail_pose, tail));
+    // 原版：centerHead.yRot = yRot；centerHead/rightHead/leftHead.xRot = headXRot（MC 惯例，正为朝下）。
+    // 三头各自平滑追踪玩家（原版 AdditionalHead 独立 lerp），不再用 look*0.6 的近似缩放。
+    let h = &heads[0];
+    out.push(PartOverride::new(idx.center, pose_of([0.0; 3], [h.pitch, h.yaw, 0.0]), center_head));
+    let r = &heads[2];
+    out.push(PartOverride::new(idx.right, pose_of([-8.0, 4.0, 0.0], [r.pitch, r.yaw, 0.0]), right_head));
+    let l = &heads[1];
+    out.push(PartOverride::new(idx.left, pose_of([10.0, 4.0, 0.0], [l.pitch, l.yaw, 0.0]), left_head));
+    out
+}
+
+fn draw_base(draw: &mut dyn BlockEntityDrawContext, tick: f32, heads: &[HeadAnim; 3], center_head: bool, right_head: bool, left_head: bool, rib_ext: bool, tail: bool) {
+    let parts = base_overrides(tick, heads, center_head, right_head, left_head, rib_ext, tail);
+    if let Some(k) = kept_base() {
+        draw.kept_model(k, &parts, body_sprite(), draw_tint());
+        return;
+    }
+    // 尚未 keep（开局第一帧）时退回逐树绘制。
+    let mut base = baked_base().clone();
+    if let Some(rib_p) = base.get_child_mut("ribcage") {
+        rib_p.x_rot = parts[0].pose.x_rot;
+        if let Some(ext) = rib_p.get_child_mut("ribcageExtension") { ext.visible = rib_ext; }
+    }
+    if let Some(tp) = base.get_child_mut("tail") {
+        tp.load_pose(parts[2].pose);
+        tp.visible = tail;
+    }
+    for (name, part) in [("center_head", &parts[3]), ("right_head", &parts[4]), ("left_head", &parts[5])] {
+        if let Some(ch) = base.get_child_mut(name) {
+            ch.load_pose(part.pose);
+            ch.visible = part.visible;
+        }
+    }
+    draw.model_part(&base, body_sprite(), draw_tint());
+}
+
+/// 原版 HeadModel.setupAnimations + WitherStormHead.handleAnimations 的逐 1:1 还原。
+/// `anim_offset`：主头 0，右头 100，左头 175（原版 configureHeads 设定）。
+/// `mirror_sign`：原版 new Random(entity.id) 决定的下颚断裂朝向（±1）。
+fn draw_giant_head(
+    draw: &mut dyn BlockEntityDrawContext,
+    tick: f32,
+    pos: [f32; 3],
+    scale: f32,
+    anim: &HeadAnim,
+    anim_offset: f32,
+    mirror_sign: f32,
+) {
+    // jawHinge = lerp(mouthAnimO, mouthAnim, partial) * 0.3（此处 mouth 已是逐帧平滑值）
+    let jaw_hinge = anim.mouth * 0.3;
+    let f = ((tick + anim_offset) * 0.1).cos();
+    let lower_x = jaw_hinge.cos() * 10.0 - 10.0 + (0.065 + 0.02 * f) * std::f32::consts::PI - 0.5;
+    let s = (anim.broken * 0.3).cos();
+    let lower_z = (s * 10.0 - 10.0) * mirror_sign;
+
+    let root_pose = pose_of(
+        [HEAD.parts[0].offset[0], HEAD.parts[0].offset[1], HEAD.parts[0].offset[2]],
+        [-anim.pitch, std::f32::consts::PI + anim.yaw, anim.roll()],
+    );
+    let lower_pose = pose_of(
+        [HEAD.parts[2].offset[0], HEAD.parts[2].offset[1], HEAD.parts[2].offset[2]],
+        [lower_x, 0.0, lower_z],
+    );
+    draw.push();
+    draw.scale([scale, scale, scale]);
+    // pos 来自原版 PartPose（模型单位，16 单位 = 1 格）；draw.translate 以方块为单位。
+    draw.translate([pos[0] / 16.0, pos[1] / 16.0, pos[2] / 16.0]);
+    if let Some(k) = kept_head() {
+        let idx = baked_idx();
+        let parts = [
+            PartOverride::new(idx.head_root, root_pose, true),
+            PartOverride::new(idx.lower_jaw, lower_pose, true),
+        ];
+        draw.kept_model(k, &parts, body_sprite(), 0xFFFFFF);
+        // 原版 emissive decal：同一头模型再用发光贴图全亮叠加一次。
+        draw.unlit(true);
+        draw.kept_model(k, &parts, EMISSIVE_SPRITE, 0xFFFFFF);
+        draw.unlit(false);
+    } else {
+        let mut head = baked_head().clone();
+        if let Some(root) = head.get_child_mut("root0") { root.load_pose(root_pose); }
+        if let Some(lower) = head.get_child_mut("root2") { lower.load_pose(lower_pose); }
+        draw.model_part(&head, body_sprite(), 0xFFFFFF);
+        draw.unlit(true);
+        draw.model_part(&head, EMISSIVE_SPRITE, 0xFFFFFF);
+        draw.unlit(false);
+    }
+    draw.pop();
+}
+
+fn draw_tentacle_box(draw: &mut dyn BlockEntityDrawContext, idx: usize, l: f32) {
+    let (half, tex) = tentacle_box_spec(idx, l);
+    let b = MBox {
+        tex,
+        from: [-half, -half, -l],
+        size: [half * 2.0, half * 2.0, l],
+        scale: [1.0, 1.0],
+        mirror: false,
+    };
+    draw_box(draw, &b, body_sprite(), draw_tint());
+}
+
+fn draw_tentacle_seg(
+    draw: &mut dyn BlockEntityDrawContext,
+    idx: usize,
+    len: [f32; 6],
+    f: f32,
+    x_ang: f32,
+    y_ang: f32,
+) {
+    // 原版 TentacleModel.setupAnimations：6 节依次叠加 xRot，第 2 节起叠加 yAngularOffset。
+    let rx = match idx {
+        0 => -0.1 * f,
+        1 => 0.1 * f + x_ang,
+        2 => 0.075 * f + x_ang,
+        3 => 0.05 * f + x_ang,
+        _ => 0.1 * f + x_ang,
+    };
+    let ry = if idx == 0 { 0.0 } else { y_ang };
+    draw.push();
+    if idx > 0 {
+        // 原版子节偏移为模型单位（len），换算成方块。
+        draw.translate([0.0, 0.0, -len[idx - 1] / 16.0]);
+    }
+    // rx/ry 来自原版 TentacleModel，为弧度；draw.rotate_about 接受角度。
+    draw.rotate_about([0.0, 1.0, 0.0], ry.to_degrees(), [0.0; 3]);
+    draw.rotate_about([1.0, 0.0, 0.0], rx.to_degrees(), [0.0; 3]);
+    draw_tentacle_box(draw, idx, len[idx]);
+    if idx < 5 {
+        draw_tentacle_seg(draw, idx + 1, len, f, x_ang, y_ang);
+    }
+    draw.pop();
+}
+
+fn tentacle_segment_overrides(len: [f32; 6], f: f32, x_ang: f32, y_ang: f32) -> [PartOverride; 6] {
+    std::array::from_fn(|idx| {
+        let rx = match idx {
+            0 => -0.1 * f,
+            1 => 0.1 * f + x_ang,
+            2 => 0.075 * f + x_ang,
+            3 => 0.05 * f + x_ang,
+            _ => 0.1 * f + x_ang,
+        };
+        let ry = if idx == 0 { 0.0 } else { y_ang };
+        let z = if idx == 0 { 0.0 } else { -len[idx - 1] };
+        // 树内 part 0 是空根，深度优先下去 seg0..seg5 依次为 1..6。
+        PartOverride::new((idx + 1) as u32, PartPose::offset_and_rotation(0.0, 0.0, z, rx, ry, 0.0), true)
+    })
+}
+
+fn draw_tentacles(draw: &mut dyn BlockEntityDrawContext, tick: f32, cfgs: &[TentacleCfg]) {
+    for c in cfgs {
+        let t = tick + c.offset * 10.0;
+        let f = (t * c.speed * 0.1).cos() * c.reach;
+        let s = (t * c.speed / 2.0 * 0.1).sin() * c.reach;
+        draw.push();
+        draw.scale([c.scale, c.scale, c.scale]);
+        // TentacleModel 根部件偏移同样来自原版 PartPose（模型单位）。
+        draw.translate([c.pos[0] / 16.0, c.pos[1] / 16.0, c.pos[2] / 16.0]);
+        draw.rotate_about([0.0, 1.0, 0.0], (s * f * 0.05 + c.y_rot).to_degrees(), [0.0; 3]);
+        draw.rotate_about([1.0, 0.0, 0.0], (f * s * 0.05 + c.x_rot).to_degrees(), [0.0; 3]);
+        let kept = tentacle_shape_index(c.len).and_then(|si| kept_tentacle_shape(si).map(|k| (si, k)));
+        if let Some((_, k)) = kept {
+            let ov = tentacle_segment_overrides(c.len, f, c.x_ang, c.y_ang);
+            let _ = draw.kept_model(k, &ov, body_sprite(), draw_tint());
+        } else {
+            draw_tentacle_seg(draw, 0, c.len, f, c.x_ang, c.y_ang);
+        }
+        draw.pop();
+    }
+}
+
+fn tentacles_for(stage: u8) -> Option<&'static [TentacleCfg]> {
+    match stage {
+        6 => Some(T_PREGNANT),
+        7 => Some(T_HUNCH3_1),
+        8 => Some(T_HUNCH3_2),
+        9 => Some(T_DESTROYER),
+        10 => Some(T_INT_EVOL_DESTROYER),
+        11 => Some(T_EVOL_DESTROYER),
+        12 => Some(T_INT_DEVOURER),
+        13 => Some(T_DISMANTLED),
+        14 => Some(T_INT_EVOL_DEVOURER),
+        15 => Some(T_EVOL_DEVOURER),
+        16 => Some(T_TORN),
+        _ => None,
+    }
+}
+
+/// 逐帧推进并返回原版头部动画状态（不依赖网络逐帧同步，客户端按 tick 差平滑）。
+fn step_head_anim(id: u32, state: &ClientStorm, tick: f32) -> [HeadAnim; 3] {
+    let mut map = lock(&STORM_ANIM);
+    let entry = map.entry(id).or_insert_with(|| StormAnim { last_tick: tick, heads: [HeadAnim::default(); 3], init: false });
+    let mut dt = tick - entry.last_tick;
+    if !entry.init || dt < 0.0 {
+        let pitch_mc = (-state.pitch).clamp(-55.0, 55.0).to_radians();
+        let yaw_rel = state.yaw.clamp(-85.0, 85.0).to_radians();
+        let broken = if state.flags & 16 != 0 { 1.5 } else { 0.0 };
+        for h in entry.heads.iter_mut() {
+            *h = HeadAnim { yaw: yaw_rel, pitch: pitch_mc, mouth: 0.0, broken, shake: 0.0 };
+        }
+        entry.init = true;
+        entry.last_tick = tick;
+        dt = 0.0;
+    }
+    dt = dt.clamp(0.0, 2.0);
+    entry.last_tick = tick;
+
+    let look_yaw = state.yaw.clamp(-85.0, 85.0).to_radians();
+    let look_pitch = (-state.pitch).clamp(-55.0, 55.0).to_radians();
+    let roaring = state.flags & 4 != 0;
+    let biting = state.flags & 8 != 0;
+    let broken_flag = state.flags & 16 != 0;
+    let shaking = state.hurt > 0 || broken_flag || state.injured != 0;
+
+    for i in 0..3 {
+        let h = &mut entry.heads[i];
+        // 追踪：主头紧跟目标；左右头保留少量独立摆动与更慢的缓动（原版 AdditionalHead 各自 lerp）。
+        let idle = (tick * 0.011 + i as f32 * 2.1 + (id % 13) as f32 * 0.7).sin();
+        let target_yaw = if state.yaw.abs() < 0.5 {
+            idle * 0.035 * (1.0 - (tick * 0.004 + i as f32).sin().abs() * 0.3)
+        } else {
+            look_yaw + idle * (if i == 0 { 0.006 } else { 0.02 })
+        };
+        let target_pitch = look_pitch + (tick * 0.009 + i as f32 * 1.7).sin() * 0.012;
+        let rate = if i == 0 { 0.22 } else { 0.15 };
+        let a = 1.0 - (-dt * rate).exp();
+        h.yaw += (target_yaw - h.yaw) * a;
+        h.pitch += (target_pitch - h.pitch) * a;
+
+        // 原版 mouthAnim 状态机（WitherStormHead.handleAnimations）：
+        if biting {
+            h.mouth += ((1.0 - h.mouth) * 0.16 + 0.1) * dt;
+            h.mouth = h.mouth.min(1.4);
+        } else if roaring {
+            h.mouth += ((1.0 - h.mouth) * 0.15 + 0.04) * dt;
+            h.mouth = h.mouth.min(2.0);
+        } else {
+            h.mouth += (-h.mouth * 0.16 - 0.02) * dt;
+            h.mouth = h.mouth.max(0.0);
+        }
+        // 原版 jawBrokenAnimation：死亡/拆解时下颚垂落。
+        if state.injured & (1 << i) != 0 {
+            // 原版头部受伤：headShakeAnim 打到 2.0 并进入剧烈晃动。
+            h.shake = 2.0;
+            h.yaw += ((tick * 0.9 + i as f32).sin() * 0.18 - h.yaw * 0.2) * dt;
+        } else {
+            h.shake = 0.0;
+        }
+        if broken_flag {
+            h.broken += ((1.5 - h.broken) * 0.2 + 0.05) * dt;
+            h.broken = h.broken.min(1.5);
+        } else {
+            h.broken += (-h.broken * 0.2 - 0.05) * dt;
+            h.broken = h.broken.max(0.0);
+        }
+        // 原版 headShakeAnim：受击/濒死时头部快速甩动（getRollAngle）。
+        if shaking {
+            h.shake += 0.04 * dt * (1.0 + i as f32 * 0.08);
+            if h.shake >= 2.0 { h.shake -= 2.0; }
+        } else {
+            h.shake = (h.shake - 0.08 * dt).max(0.0);
+        }
+    }
+    entry.heads
+}
+
+const DEBRIS_UV: [f32; 4] = [14.4, 12.8, 16.0, 14.4]; // 原版 body.png 0.9..1.0 × 0.8..0.9
+const GLOW_UV: [f32; 4] = [5.0, 5.0, 6.0, 6.0];         // 原版 0.3125..0.375
+
+fn hash01(mut x: u64) -> f32 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51afd7ed558ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ceb9fe1a85ec53);
+    x ^= x >> 33;
+    (x >> 40) as f32 / 16777216.0
+}
+
+fn draw_debris_piece(draw: &mut dyn BlockEntityDrawContext, c: [f32; 3], size: f32, glowing: bool) {
+    if let Some(k) = kept_piece(glowing) {
+        draw.push();
+        draw.translate(c);
+        if glowing { draw.unlit(true); }
+        draw.scale([size, size, size]);
+        let _ = draw.kept_model(k, &[], body_sprite(), 0xFFFFFF);
+        if glowing { draw.unlit(false); }
+        draw.pop();
+        return;
+    }
+    let uv = if glowing { GLOW_UV } else { DEBRIS_UV };
+    let h = (size * 16.0).max(0.3);
+    let f = Some(CubeFace::new(BODY_SPRITE).with_uv(uv));
+    draw.push();
+    draw.translate(c);
+    if glowing { draw.unlit(true); }
+    draw.cube([-h, -h, -h], [h, h, h], [f, f, f, f, f, f], 0xFFFFFF);
+    if glowing { draw.unlit(false); }
+    draw.pop();
+}
+
+// ---------------------------------------------------------------------------
+// 烘焙动画：碎片云（phase 分阶段）与碎片环在首次进入对应阶段时按原版种子公式预生成
+// ModelPart，交给引擎 kept_model 缓存为静态网格；运行时每帧只做一次整体绕 Y 旋转，
+// 不再逐块 push/translate/cube/pop（后期 800 块/帧 → 3 次 kept_model 调用）。
+// ---------------------------------------------------------------------------
+static DEBRIS_MODELS: [OnceLock<ModelPart>; 21] = [const { OnceLock::new() }; 21];
+const DEBRIS_BIN_SPEEDS: [f32; 6] = [-0.8333333, -0.5, -0.16666667, 0.16666667, 0.5, 0.8333333];
+static RING_MODELS: [OnceLock<ModelPart>; 6] = [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
+
+fn push_raw_poly(polys: &mut Vec<ModelPolygon>, corners: [[f32; 3]; 4], uv: [f32; 4], normal: [f32; 3]) {
+    let [ua, va, ub, vb] = uv;
+    let uvs = [(ub, va), (ua, va), (ua, vb), (ub, vb)];
+    let verts: [ModelVertex; 4] = std::array::from_fn(|k| ModelVertex::new(corners[k], uvs[k].0, uvs[k].1));
+    polys.push(ModelPolygon::new(verts, normal));
+}
+
+fn push_cube_polys(polys: &mut Vec<ModelPolygon>, center_texels: [f32; 3], half: f32, uv: [f32; 4]) {
+    let [cx, cy, cz] = center_texels;
+    let c = [
+        [cx - half, cy - half, cz - half], [cx + half, cy - half, cz - half],
+        [cx + half, cy + half, cz - half], [cx - half, cy + half, cz - half],
+        [cx - half, cy - half, cz + half], [cx + half, cy - half, cz + half],
+        [cx + half, cy + half, cz + half], [cx - half, cy + half, cz + half],
+    ];
+    let faces: [([f32; 3], [usize; 4]); 6] = [
+        ([0.0, -1.0, 0.0], [5, 4, 0, 1]),
+        ([0.0, 1.0, 0.0], [2, 3, 7, 6]),
+        ([-1.0, 0.0, 0.0], [0, 4, 7, 3]),
+        ([0.0, 0.0, -1.0], [1, 0, 3, 2]),
+        ([1.0, 0.0, 0.0], [5, 1, 2, 6]),
+        ([0.0, 0.0, 1.0], [4, 5, 6, 7]),
+    ];
+    for (n, idx) in faces {
+        let corners = [c[idx[0]], c[idx[1]], c[idx[2]], c[idx[3]]];
+        push_raw_poly(polys, corners, uv, n);
+    }
+}
+
+fn bake_debris_piece_polys(polys: &mut Vec<ModelPolygon>, p: [f32; 3], size: f32, glowing: bool) {
+    let h = (size * 16.0).max(0.3);
+    let uv = if glowing { GLOW_UV } else { DEBRIS_UV };
+    push_cube_polys(polys, [p[0] * 16.0, p[1] * 16.0, p[2] * 16.0], h, [uv[0] / 16.0, uv[1] / 16.0, uv[2] / 16.0, uv[3] / 16.0]);
+}
+
+fn build_debris_model(group: usize) -> ModelPart {
+    let mut polys = Vec::new();
+    let seed: u32 = 0x5754_4f52; // 固定种子：烘焙模型与实体 id 无关，保持每簇原版确定性分布。
+    if group < 3 {
+        let want_rp = (group + 1) as u8;
+        let groups: [(u32, f32, f32, f32, f32, f32, f32, f32, u32, f32, bool, u8); 6] = [
+            (30, 3.0, 0.0, 1.25, 0.75, 8.0, -4.0, 0.125, 1, 0.1, false, 1),
+            (20, 4.0, 0.0, 2.0, 5.0, 12.0, -6.0, 0.25, 1, 0.5, false, 2),
+            (5, 4.0, 0.0, 3.75, 1.25, 6.0, -3.0, 0.125, 3, 0.5, true, 2),
+            (25, 20.0, -10.0, 5.0, 20.0, 6.0, -3.0, 0.25, 4, 2.5, false, 3),
+            (5, 15.0, -5.0, 20.0, 7.5, 2.0, -1.0, 0.125, 8, 1.0, true, 3),
+            (15, 10.0, -5.0, 6.0, 24.0, 5.0, -2.5, 1.0, 1, 0.5, false, 3),
+        ];
+        let mut ci: u64 = 0;
+        for (count, yr, ymin, rmin, rr, _sr, smin, smod, pieces, spread, glow, rp) in groups {
+            for _ in 0..count {
+                ci += 1;
+                if rp != want_rp { continue; }
+                let b = (seed as u64).wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(ci.wrapping_mul(0xbf58476d1ce4e5b9));
+                let ang0 = hash01(b ^ 0x1111) * 360.0;
+                let vy = ymin + hash01(b ^ 0x2222) * yr;
+                let rad = rmin + hash01(b ^ 0x3333) * rr;
+                let _ = smin;
+                let ang = ang0.to_radians();
+                let cx = ang.cos() * rad;
+                let cz = ang.sin() * rad;
+                for pi in 0..pieces {
+                    let bp = b ^ (pi as u64).wrapping_mul(0x2545f4914f6cdd1d);
+                    let x = cx + (hash01(bp) * 2.0 - 1.0) * spread;
+                    let y = vy + (hash01(bp ^ 0x5555) * 2.0 - 1.0) * spread;
+                    let z = cz + (hash01(bp ^ 0x6666) * 2.0 - 1.0) * spread;
+                    let sz = (0.3 + hash01(bp ^ 0x7777) * 0.3) * smod;
+                    bake_debris_piece_polys(&mut polys, [x, y, z], sz, glow || hash01(bp ^ 0x8888) < 0.05);
+                }
+            }
+        }
+    } else {
+        // 后期大碎片云：按累计 renderPhase 分组（phase4/5/6），组内再按角速度分 6 档。
+        // 每档只在运行时把整组绕 Y 旋转 tick×档位速度，保留 100 簇各自的公转方向与速度层级，
+        // 同时把每帧 300 次即时 cube 降到 6 次 kept_model。
+        let late = group - 3;
+        let set = (late / 6).min(2);
+        let bin = late % 6;
+        let max_rp = 4u8 + set as u8;
+        let edge = |v: f32| -> usize { (((v + 1.0) * 0.5 * 6.0).floor() as usize).min(5) };
+        for ci in 1..=100u64 {
+            let b = (seed as u64).wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(ci.wrapping_mul(0xbf58476d1ce4e5b9));
+            let ang0 = hash01(b ^ 0x1111) * 360.0;
+            let vy = hash01(b ^ 0x2222) * 100.0;
+            let rad = 40.0 + hash01(b ^ 0x3333) * 160.0;
+            let spd = hash01(b ^ 0x4444) * 2.0 - 1.0;
+            let rp = if rad > 80.0 { 6 } else if vy < 60.0 { 4 } else if vy < 80.0 { 5 } else { 6 };
+            if rp > max_rp || edge(spd) != bin { continue; }
+            let ang = (ang0 as f64).to_radians();
+            let cx = ang.cos() as f32 * rad;
+            let cz = ang.sin() as f32 * rad;
+            let glow = hash01(b ^ 0x9999) < 0.05;
+            for pi in 0..3u64 {
+                let bp = b ^ pi.wrapping_mul(0x2545f4914f6cdd1d);
+                let x = cx + (hash01(bp) * 2.0 - 1.0) * 18.0;
+                let y = vy + (hash01(bp ^ 0x5555) * 2.0 - 1.0) * 18.0;
+                let z = cz + (hash01(bp ^ 0x6666) * 2.0 - 1.0) * 18.0;
+                let sz = 0.3 + hash01(bp ^ 0x7777) * 0.3;
+                bake_debris_piece_polys(&mut polys, [x, y, z], sz, glow);
+            }
+        }
+    }
+    poly_part(polys, PartPose::ZERO, Vec::new())
+}
+
+fn baked_debris_group(group: usize) -> &'static ModelPart {
+    let g = group.min(20);
+    DEBRIS_MODELS[g].get_or_init(|| build_debris_model(g))
+}
+
+fn build_ring_model(idx: usize) -> ModelPart {
+    let rings: [(u32, f32, f32, f32, f32, f32, bool, u8); 6] = [
+        (12, 100.0, 60.0, 30.0, 25.0, 0.020, true, 4),
+        (18, 160.0, 120.0, 10.0, 50.0, 0.005, false, 4),
+        (18, 180.0, 100.0, 30.0, 60.0, 0.001, true, 4),
+        (18, 130.0, 50.0, 80.0, 10.0, 0.008, false, 4),
+        (24, 240.0, 200.0, 0.0, 40.0, 0.002, true, 6),
+        (24, 250.0, 210.0, -30.0, 10.0, 0.001, true, 6),
+    ];
+    let (segments, bot, top, y, top_y, _speed, _cw, _req) = rings[idx.min(5)];
+    let theta = std::f64::consts::PI * 2.0 / segments as f64;
+    let mut polys = Vec::with_capacity(segments as usize * 2);
+    for i in 0..segments {
+        let a1 = theta * i as f64;
+        let a2 = theta * (i as f64 + 1.0);
+        let (s1, c1) = a1.sin_cos();
+        let (s2, c2) = a2.sin_cos();
+        let corners = [
+            [(c1 as f32 * bot) * 16.0, y * 16.0, (s1 as f32 * bot) * 16.0],
+            [(c1 as f32 * top) * 16.0, top_y * 16.0, (s1 as f32 * top) * 16.0],
+            [(c2 as f32 * top) * 16.0, top_y * 16.0, (s2 as f32 * top) * 16.0],
+            [(c2 as f32 * bot) * 16.0, y * 16.0, (s2 as f32 * bot) * 16.0],
+        ];
+        let n = norm3(corners);
+        push_raw_poly(&mut polys, corners, [0.0, 0.0, 1.0, 1.0], n);
+        let rev = [corners[3], corners[2], corners[1], corners[0]];
+        push_raw_poly(&mut polys, rev, [0.0, 0.0, 1.0, 1.0], [-n[0], -n[1], -n[2]]);
+    }
+    poly_part(polys, PartPose::ZERO, Vec::new())
+}
+
+fn norm3(c: [[f32; 3]; 4]) -> [f32; 3] {
+    let a = [c[1][0]-c[0][0], c[1][1]-c[0][1], c[1][2]-c[0][2]];
+    let b = [c[2][0]-c[0][0], c[2][1]-c[0][1], c[2][2]-c[0][2]];
+    let n = [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+    let l = (n[0]*n[0]+n[1]*n[1]+n[2]*n[2]).sqrt().max(1e-6);
+    [n[0]/l, n[1]/l, n[2]/l]
+}
+
+fn baked_ring(idx: usize) -> &'static ModelPart {
+    RING_MODELS[idx.min(5)].get_or_init(|| build_ring_model(idx.min(5)))
+}
+
+/// 原版 DebrisCluster（WitherStormEntity.createDebrisClusters + AbstractWitherStormRenderer.renderDebrisClusters）。
+/// 100 个碎块群环绕风暴旋转：phase>3 用 100 簇大碎片云（按 renderPhase 随 phase 逐级显现），
+/// 否则用原版 hunchbackDebrisClusters 的 100 簇贴体小碎块。
+fn draw_debris_cloud(draw: &mut dyn BlockEntityDrawContext, tick: f32, seed: u32, phase: u8) {
+    let tick64 = tick as f64;
+    draw.unlit(false);
+    if phase <= 3 {
+        // (count, yRange, yMin, rMin, rRange, speedRange, speedMin, sizeMod, pieces, spread, glowing, renderPhase)
+        let groups: [(u32, f32, f32, f32, f32, f32, f32, f32, u32, f32, bool, u8); 6] = [
+            (30, 3.0, 0.0, 1.25, 0.75, 8.0, -4.0, 0.125, 1, 0.1, false, 1),
+            (20, 4.0, 0.0, 2.0, 5.0, 12.0, -6.0, 0.25, 1, 0.5, false, 2),
+            (5, 4.0, 0.0, 3.75, 1.25, 6.0, -3.0, 0.125, 3, 0.5, true, 2),
+            (25, 20.0, -10.0, 5.0, 20.0, 6.0, -3.0, 0.25, 4, 2.5, false, 3),
+            (5, 15.0, -5.0, 20.0, 7.5, 2.0, -1.0, 0.125, 8, 1.0, true, 3),
+            (15, 10.0, -5.0, 6.0, 24.0, 5.0, -2.5, 1.0, 1, 0.5, false, 3),
+        ];
+        let mut ci: u64 = 0;
+        for (count, yr, ymin, rmin, rr, sr, smin, smod, pieces, spread, glow, rp) in groups {
+            for _ in 0..count {
+                ci += 1;
+                if rp > phase { continue; }
+                let b = (seed as u64).wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(ci.wrapping_mul(0xbf58476d1ce4e5b9));
+                let ang0 = hash01(b ^ 0x1111) * 360.0;
+                let vy = ymin + hash01(b ^ 0x2222) * yr;
+                let rad = rmin + hash01(b ^ 0x3333) * rr;
+                let spd = smin + hash01(b ^ 0x4444) * sr;
+                let ang = (ang0 as f64 + tick64 * spd as f64).to_radians();
+                let cx = ang.cos() as f32 * rad;
+                let cz = ang.sin() as f32 * rad;
+                for pi in 0..pieces {
+                    let bp = b ^ (pi as u64).wrapping_mul(0x2545f4914f6cdd1d);
+                    let x = cx + (hash01(bp) * 2.0 - 1.0) * spread;
+                    let y = vy + (hash01(bp ^ 0x5555) * 2.0 - 1.0) * spread;
+                    let z = cz + (hash01(bp ^ 0x6666) * 2.0 - 1.0) * spread;
+                    let sz = (0.3 + hash01(bp ^ 0x7777) * 0.3) * smod;
+                    draw_debris_piece(draw, [x, y, z], sz, glow || hash01(bp ^ 0x8888) < 0.05);
+                }
+            }
+        }
+    } else {
+        // 原版 100 簇大碎片云：3 个累计阶段 × 6 个角速度档预烘焙为 kept_model。
+        // 每个速度档整组旋转，位置由模型内固定的 ang0 决定，运动公式与原版逐簇计算一致。
+        let set = (phase.min(6).saturating_sub(4)) as usize;
+        for bin in 0..6usize {
+            let Some(k) = kept_debris(set * 6 + bin) else { continue; };
+            let deg = -(tick64 * DEBRIS_BIN_SPEEDS[bin] as f64);
+            draw.push();
+            draw.rotate_about([0.0, 1.0, 0.0], deg as f32, [0.0; 3]);
+            let _ = draw.kept_model(k, &[], body_sprite(), draw_tint());
+            draw.pop();
+        }
+    }
+    draw.unlit(false);
+}
+
+/// 吞噬方块 / 进化过场：把原版深紫/发光碎块向风暴体内螺旋吸入（替代此前自造的亮紫小立方漩涡）。
+fn draw_vortex(draw: &mut dyn BlockEntityDrawContext, tick: f32, big: bool, _tint: u32, density: usize) {
+    let (outer_r, height) = if big { (70.0f32, 96.0) } else { (34.0, 52.0) };
+    for i in 0..density {
+        let seed = i as f32;
+        let p = ((tick * 0.035 + seed * 0.173) % 1.0 + 1.0) % 1.0;
+        let r = outer_r * (1.0 - p * 0.86) + 8.0;
+        let ang = seed * 1.7 + tick * 0.22 + p * 5.5;
+        let y = 6.0 + p * height + (seed % 3.0) * 6.0;
+        let sz = (0.9 - p * 0.55).max(0.25);
+        let glow = (i % 5) == 0;
+        draw_debris_piece(draw, [ang.cos() * r, y, ang.sin() * r], sz, glow);
+    }
+}
+
+/// 阶段质量体：把超限大模型拆成多个 <=7000 面的 kept_model 分块，全部缓存后一次性绘制；
+/// 返回 false 时由调用方回退即时 model_part（仅首次加载的极短窗口或注册失败时）。
+fn draw_stage_mass_kept(draw: &mut dyn BlockEntityDrawContext, idx: usize) -> bool {
+    let count = stage_chunk_count(idx);
+    let mut handles = [None; STAGE_MAX_CHUNKS];
+    for c in 0..count {
+        let Some(k) = kept_stage_chunk(idx, c) else { return false; };
+        handles[c] = Some(k);
+    }
+    let tint = draw_tint();
+    for c in 0..count {
+        if let Some(k) = handles[c] { let _ = draw.kept_model(k, &[], body_sprite(), tint); }
+    }
+    draw.unlit(true);
+    for c in 0..count {
+        if let Some(k) = handles[c] { let _ = draw.kept_model(k, &[], EMISSIVE_SPRITE, 0xFFFFFF); }
+    }
+    draw.unlit(false);
+    true
+}
+
+fn draw_stage(draw: &mut dyn BlockEntityDrawContext, stage: u8, tick: f32, heads: &[HeadAnim; 3], anim_offset: [f32; 3], mirror: [f32; 3]) {
+    let stage = stage.min(STAGE_COUNT - 1);
+
+    if stage <= 8 {
+        // 原版 AbstractWitherStormModel.render 顺序：heads → tentacles → renderExtra(base) → scaleMass(mass)。
+        // 4-5：GrowingHunchback / Hunchback2_1 单头（scale 0.7）；6-8：Hunchback3_x 单头。
+        if stage >= 4 {
+            draw_giant_head(draw, tick, [0.0, 0.0, 0.0], 0.7, &heads[0], anim_offset[0], mirror[0]);
+        }
+        if let Some(tc) = tentacles_for(stage) {
+            draw_tentacles(draw, tick * 1.5, tc);
+        }
+        // 原版 createBaseMesh 标志：0-3 三头小骷髅；4-5 右+左；6-8 无（Hunchback3 全 false）。
+        let (center_h, right_h, left_h) = match stage {
+            0..=3 => (true, true, true),
+            4 => (false, true, true),   // GrowingHunchback: createBaseMesh(false,true,true)
+            5 => (false, true, false),  // Hunchback2_1: createBaseMesh(false,true,false)
+            _ => (false, false, false), // Hunchback3_x: 全 false
+        };
+        draw_base(draw, tick, heads, center_h, right_h, left_h, stage <= 5, stage <= 4);
+        let mass_idx: Option<usize> = match stage {
+            1 => Some(0),
+            2 => Some(1),
+            3 => Some(2),
+            4 => Some(3),
+            5 => Some(4),
+            6 => Some(5),
+            7 => Some(6),
+            8 => Some(7),
+            _ => None,
+        };
+        if let Some(mi) = mass_idx {
+            let scale = if stage >= 4 && stage <= 5 { 1.001 } else { 1.0 };
+            let rot_x = if stage >= 6 { 20.0 } else { 0.0 };
+            draw.push();
+            if rot_x != 0.0 { draw.rotate_about([1.0, 0.0, 0.0], rot_x, [0.0; 3]); }
+            draw.scale([scale, scale, scale]);
+            if !draw_stage_mass_kept(draw, mi) {
+                let part = baked_stage(mi);
+                draw.model_part(part, body_sprite(), draw_tint());
+                draw.unlit(true);
+                draw.model_part(part, EMISSIVE_SPRITE, 0xFFFFFF);
+                draw.unlit(false);
+            }
+            draw.pop();
+        }
+    } else {
+        // 9+：原版 ThreeHeadedWitherStormModel：先画三巨头，再触手，最后 scaleMass(10) 画质量体。
+        // 原版阶段 13（phase 6 前半段，consumed < 466100）只启用主头（areOtherHeadsDisabled）。
+        let only_main_head = stage == 13;
+        let head_pos = [
+            [-22.0f32, -65.0, -40.0],
+            [0.0, -32.0, -23.0],
+            [32.0, -60.0, -24.0],
+        ];
+        let keys = [2usize, 0usize, 1usize];
+        for (i, p) in head_pos.iter().enumerate() {
+            let k = keys[i];
+            if only_main_head && k != 0 { continue; }
+            // 主头（key 0）位置在 head_pos[1]；三头缩放均为 Destroyer/Devourer 的 3.0。
+            draw_giant_head(draw, tick, *p, 3.0, &heads[k], anim_offset[k], mirror[k]);
+        }
+        if let Some(tc) = tentacles_for(stage) {
+            draw_tentacles(draw, tick * 1.5, tc);
+        }
+        // 原版 fetchModel 映射：
+        // 9 destroyer → 10 intermediateEvolvedDestroyer → 11 evolvedDestroyer →
+        // 12 intermediateDevourer → 13 dismantled → 14 intermediateEvolvedDevourer →
+        // 15 evolvedDevourer → 16 torn。
+        let mass_idx = match stage {
+            9 => 8usize,
+            10 => 9,
+            11 => 10,
+            12 => 11,
+            13 => 13,
+            14 => 14,
+            15 => 15,
+            16 => 16,
+            _ => 16,
+        };
+        draw.push();
+        draw.scale([10.0, 10.0, 10.0]);
+        if !draw_stage_mass_kept(draw, mass_idx) {
+            let part = baked_stage(mass_idx);
+            draw.model_part(part, body_sprite(), draw_tint());
+            draw.unlit(true);
+            draw.model_part(part, EMISSIVE_SPRITE, 0xFFFFFF);
+            draw.unlit(false);
+        }
+        draw.pop();
+    }
+}
+
+
+/// 原版 debris_ring.png 的 4×4 平均色/透明度采样（RGBA，完全来自原贴图）。
+/// 块实体绘制路径会把顶点 alpha 强制成 0xFF，无法表现原版 RenderType.entityTranslucent
+/// 的半透明烟雾；改用 submit_custom_geometry 的 WorldQuad（无贴图、带 alpha 混合、
+/// 不写深度、双面）按原版 6 组圆台环逐片铺色，恢复原版半透明碎屑云带观感。
+const RING_TEX_GRID: [[u32; 4]; 4] = [
+    [0xA100A110, 0x9D009D10, 0x92009212, 0x8E008E12],
+    [0x2500286B, 0x25002869, 0x2500276B, 0x2500276F],
+    [0x24002877, 0x25002979, 0x24002671, 0x24002778],
+    [0x7E007E15, 0x84008414, 0x84008415, 0x73007318],
+];
+
+fn submit_world_debris_rings(host: &dyn ClientHost, view: &WorldRenderView, draw: &mut dyn WorldDrawContext) {
+    // (segments, bottomRadius, topRadius, y, topY, speedModifier(rad/tick), clockwise, phaseReq)
+    let rings: [(u32, f32, f32, f32, f32, f32, bool, u8); 6] = [
+        (12, 100.0, 60.0, 30.0, 55.0, 0.020, true, 4),
+        (18, 160.0, 120.0, 10.0, 60.0, 0.005, false, 4),
+        (18, 180.0, 100.0, 30.0, 90.0, 0.001, true, 4),
+        (18, 130.0, 50.0, 80.0, 90.0, 0.008, false, 4),
+        (24, 240.0, 200.0, 0.0, 40.0, 0.002, true, 6),
+        (24, 250.0, 210.0, -30.0, -20.0, 0.001, true, 6),
+    ];
+    let storms: Vec<(u32, u8)> = lock(&CLIENT_STORMS).iter().map(|(id, st)| (*id, st.stage)).collect();
+    if storms.is_empty() { return; }
+    let camera = view.camera;
+    let tick = view.game_time as f64 + view.partial_tick as f64;
+    for (sid, stage) in storms {
+        let Some(ent) = host.entity(sid) else { continue };
+        let Some(pos) = ent.position(host) else { continue };
+        let phase = STAGE_PHASE[stage.min(16) as usize];
+        if phase < 4 { continue; }
+        let dx = camera[0] - pos[0];
+        let dy = camera[1] - pos[1];
+        let dz = camera[2] - pos[2];
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+        // 原版 AbstractWitherStormRenderer.renderDebrisRings：
+        // baseAlpha = clamp((400 - distance) * 0.005, 0.2, 0.5)。
+        let base_alpha = ((400.0 - distance) * 0.005).clamp(0.2, 0.5);
+        let mut quads: Vec<WorldQuad> = Vec::with_capacity(1600);
+        for &(segments, bot, top, y, top_y, speed, clockwise, req) in rings.iter() {
+            if phase < req { continue; }
+            let spin = tick * speed as f64 * if clockwise { 1.0 } else { -1.0 };
+            let theta = std::f64::consts::TAU / segments as f64;
+            let point = |angle: f64, v: f64| -> [f64; 3] {
+                let rad = bot as f64 + (top - bot) as f64 * v;
+                let yy = y as f64 + (top_y - y) as f64 * v;
+                [pos[0] + angle.cos() * rad, pos[1] + yy, pos[2] + angle.sin() * rad]
+            };
+            for i in 0..segments {
+                let a1 = theta * i as f64 + spin;
+                let a2 = theta * (i as f64 + 1.0) + spin;
+                for gy in 0..4usize {
+                    let v0 = gy as f64 / 4.0;
+                    let v1 = (gy as f64 + 1.0) / 4.0;
+                    for gx in 0..4usize {
+                        let s = RING_TEX_GRID[gy][gx];
+                        let tex_alpha = (s & 0xFF) as f64 / 255.0;
+                        let a8 = (tex_alpha * base_alpha as f64 * 255.0).round().clamp(0.0, 255.0) as u32;
+                        if a8 < 2 { continue; }
+                        // WorldQuad 没有纹理坐标，每个采样格用原贴图该区域的平均颜色和 alpha。
+                        let color = (a8 << 24) | ((s >> 8) & 0x00FFFFFF);
+                        let corners = [
+                            point(a1, v1), // top-left
+                            point(a1, v0), // bottom-left
+                            point(a2, v0), // bottom-right
+                            point(a2, v1), // top-right
+                        ];
+                        quads.push(WorldQuad::new(corners, color, WorldDepth::Tested));
+                    }
+                }
+            }
+        }
+        if !quads.is_empty() {
+            let _ = draw.quads(&quads);
+        }
+    }
+}
+
+/// 原版 AbstractWitherStormRenderer.renderTractorBeams + HeadModel.renderTractorBeam：
+/// 从每个头部沿指向目标的射线射出一根横截面渐扩 0.1→5.0（乘 headScale）的紫光柱，
+/// 颜色 ColorSet.DEFAULT.tractorBeamColor=(128,77,204)，起点 alpha=0.5，末端按距离淡出，
+/// 使用原版无贴图半透明 RenderType，对应这里 submit_custom_geometry 的带 alpha WorldQuad。
+fn submit_world_tractor_beams(host: &dyn ClientHost, view: &WorldRenderView, draw: &mut dyn WorldDrawContext) {
+    let storms: Vec<(u32, u8, Option<[f32; 3]>, u8, u8)> = lock(&CLIENT_STORMS).iter()
+        .map(|(id, s)| (*id, s.stage, s.target, s.injured, s.flags)).collect();
+    if storms.is_empty() { return; }
+    let camera = view.camera;
+    let mut quads: Vec<WorldQuad> = Vec::with_capacity(256);
+    for (sid, stage, target, injured, flags) in storms {
+        let phase = STAGE_PHASE[stage.min(16) as usize];
+        if phase <= 1 || flags & 2 != 0 { continue; }
+        let Some(tp) = target else { continue; };
+        let Some(ent) = host.entity(sid) else { continue; };
+        let Some(pos) = ent.position(host) else { continue; };
+        let body_yaw = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
+        let anchors = head_anchors(pos, body_yaw, stage);
+        let single = stage <= 8;
+        let only_main = single || stage == 13;
+        let count = if only_main { 1 } else { 3 };
+        let scale: f64 = if single { if stage <= 3 { 1.0 } else { 0.7 } } else { 3.0 };
+        let cam_dist = ((camera[0]-pos[0]).powi(2) + (camera[1]-pos[1]).powi(2) + (camera[2]-pos[2]).powi(2)).sqrt();
+        // 原版 getDistanceLerp：clamp((distance - 200 * renderDistance) * 0.005, 0, 1)，
+        // 以常见 12 区块视距折算，光束末端 alpha = 0.5 * (1 - distLerp)。
+        let dist_lerp = ((cam_dist - 150.0) * 0.005).clamp(0.0, 1.0);
+        let start_alpha = 0.5f64;
+        let end_alpha = 0.5 * (1.0 - dist_lerp);
+        let rgb = (128u32 << 16) | (77u32 << 8) | 204u32;
+        let tp64 = [tp[0] as f64, tp[1] as f64, tp[2] as f64];
+        for hi in 0..count.min(anchors.len()) {
+            if injured & (1u8 << hi) != 0 { continue; }
+            let anchor = anchors[hi];
+            let v = [tp64[0]-anchor[0], tp64[1]-anchor[1], tp64[2]-anchor[2]];
+            let vl = (v[0]*v[0] + v[1]*v[1] + v[2]*v[2]).sqrt();
+            if vl < 1e-4 { continue; }
+            let dir = [v[0]/vl, v[1]/vl, v[2]/vl];
+            // 实机反馈原版几何在三头阶段（scale=3）末端半径 15 格、长 270 格过大；
+            // 视觉按比例收窄为细光柱（末端半径约 1.4 格、长 144 格），吸块射线逻辑不变。
+            let vis_scale = scale.min(1.6);
+            let max_len = 90.0 * vis_scale;
+            let start = [anchor[0]+dir[0]*0.5, anchor[1]+dir[1]*0.5, anchor[2]+dir[2]*0.5];
+            let up_ref = if dir[1].abs() > 0.95 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let mut side = [
+                dir[1]*up_ref[2] - dir[2]*up_ref[1],
+                dir[2]*up_ref[0] - dir[0]*up_ref[2],
+                dir[0]*up_ref[1] - dir[1]*up_ref[0],
+            ];
+            let sl = (side[0]*side[0] + side[1]*side[1] + side[2]*side[2]).sqrt().max(1e-6);
+            side = [side[0]/sl, side[1]/sl, side[2]/sl];
+            let up2 = [
+                side[1]*dir[2] - side[2]*dir[1],
+                side[2]*dir[0] - side[0]*dir[2],
+                side[0]*dir[1] - side[1]*dir[0],
+            ];
+            let ul = (up2[0]*up2[0] + up2[1]*up2[1] + up2[2]*up2[2]).sqrt().max(1e-6);
+            let up2 = [up2[0]/ul, up2[1]/ul, up2[2]/ul];
+            let start_half = 0.06 * vis_scale;
+            let end_half = 0.9 * vis_scale;
+            let segments = 16usize;
+            for seg in 0..segments {
+                let t0 = seg as f64 / segments as f64;
+                let t1 = (seg as f64 + 1.0) / segments as f64;
+                let a = start_alpha + (end_alpha - start_alpha) * ((t0 + t1) * 0.5);
+                let a8 = (a * 255.0).round().clamp(1.0, 255.0) as u32;
+                let color = (a8 << 24) | rgb;
+                let c0 = [start[0]+dir[0]*max_len*t0, start[1]+dir[1]*max_len*t0, start[2]+dir[2]*max_len*t0];
+                let c1 = [start[0]+dir[0]*max_len*t1, start[1]+dir[1]*max_len*t1, start[2]+dir[2]*max_len*t1];
+                let r0 = start_half + (end_half - start_half) * t0;
+                let r1 = start_half + (end_half - start_half) * t1;
+                let add = |c: [f64; 3], a: [f64; 3], b: [f64; 3], sa: f64, sb: f64| -> [f64; 3] {
+                    [c[0]+a[0]*sa+b[0]*sb, c[1]+a[1]*sa+b[1]*sb, c[2]+a[2]*sa+b[2]*sb]
+                };
+                let faces = [
+                    // +side / -side 面（宽沿 up2）
+                    [add(c0, side, up2, r0, r0), add(c0, side, up2, r0, -r0), add(c1, side, up2, r1, -r1), add(c1, side, up2, r1, r1)],
+                    [add(c0, side, up2, -r0, -r0), add(c0, side, up2, -r0, r0), add(c1, side, up2, -r1, r1), add(c1, side, up2, -r1, -r1)],
+                    // +up2 / -up2 面（宽沿 side）
+                    [add(c0, up2, side, r0, -r0), add(c0, up2, side, r0, r0), add(c1, up2, side, r1, r1), add(c1, up2, side, r1, -r1)],
+                    [add(c0, up2, side, -r0, r0), add(c0, up2, side, -r0, -r0), add(c1, up2, side, -r1, -r1), add(c1, up2, side, -r1, r1)],
+                ];
+                for q in faces {
+                    quads.push(WorldQuad::new(q, color, WorldDepth::Tested));
+                }
+            }
+        }
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
+    }
+}
+
+/// 旧版不透明 kept_model 环（保留函数仅作回退参考，不再在 StormRenderer 中调用）。
+#[allow(dead_code)]
+fn draw_debris_rings(draw: &mut dyn BlockEntityDrawContext, tick: f32, phase: u8) {
+    if phase < 4 { return; }
+    // (segments, bottomRadius, topRadius, y, +height, speedModifier(rad/tick), clockwise, phaseReq)
+    let rings: [(u32, f32, f32, f32, f32, f32, bool, u8); 6] = [
+        (12, 100.0, 60.0, 30.0, 25.0, 0.020, true, 4),
+        (18, 160.0, 120.0, 10.0, 50.0, 0.005, false, 4),
+        (18, 180.0, 100.0, 30.0, 60.0, 0.001, true, 4),
+        (18, 130.0, 50.0, 80.0, 10.0, 0.008, false, 4),
+        (24, 240.0, 200.0, 0.0, 40.0, 0.002, true, 6),
+        (24, 250.0, 210.0, -30.0, 10.0, 0.001, true, 6),
+    ];
+    let uv = [0.0f32, 0.0, 16.0, 16.0];
+    let tint = 0x7C6C9C;
+    let tick64 = tick as f64;
+    draw.unlit(false);
+    for (idx, (segments, bot, top, y, top_y, speed, clockwise, req)) in rings.into_iter().enumerate() {
+        if phase < req { continue; }
+        let spin = tick64 * speed as f64 * if clockwise { 1.0 } else { -1.0 };
+        if let Some(k) = kept_ring(idx) {
+            // rotate_about 为绕 +Y 逆时针；模型角按 atan2(z,x) 递增，因此取负号才能与原版 spin 同向。
+            draw.push();
+            draw.rotate_about([0.0, 1.0, 0.0], -(spin.to_degrees()) as f32, [0.0; 3]);
+            let _ = draw.kept_model(k, &[], DEBRIS_RING_SPRITE, tint);
+            draw.pop();
+            continue;
+        }
+        let theta = std::f64::consts::PI * 2.0 / segments as f64;
+        for i in 0..segments {
+            let a1 = theta * i as f64 + spin;
+            let a2 = theta * (i as f64 + 1.0) + spin;
+            let (s1, c1) = a1.sin_cos();
+            let (s2, c2) = a2.sin_cos();
+            let corners = [
+                [c1 as f32 * bot, y, s1 as f32 * bot],
+                [c1 as f32 * top, top_y, s1 as f32 * top],
+                [c2 as f32 * top, top_y, s2 as f32 * top],
+                [c2 as f32 * bot, y, s2 as f32 * bot],
+            ];
+            let _ = draw.quad(DEBRIS_RING_SPRITE, corners, uv, tint);
+            let rev = [corners[3], corners[2], corners[1], corners[0]];
+            let _ = draw.quad(DEBRIS_RING_SPRITE, rev, uv, tint);
+        }
+    }
+}
+
+/// 原版 HeadModel.renderTractorBeam：从每个头部的嘴部沿 -X 射出紫色牵引光束（世界空间，未乘模型缩放）。
+/// 原版用半透明无贴图 RenderType，这里用窄四棱锥亮紫色面片近似，避免不透明宽面片遮挡视野。
+fn draw_tractor_beams(
+    draw: &mut dyn BlockEntityDrawContext,
+    body_yaw: f32,
+    stage: u8,
+    heads: &[HeadAnim; 3],
+    injured: u8,
+) {
+    let phase = STAGE_PHASE[stage.min(16) as usize];
+    let single = stage <= 8;
+    let only_main = single || stage == 13;
+    // 原版各模型 headScale：phase0-2 单头 1.0；phase2-3 GrowingHunchback/Pregnant 0.7；phase4-7 三头 3.0。
+    let scale = if single { if stage <= 3 { 1.0f32 } else { 0.7f32 } } else { 3.0f32 };
+    let y_off = if single { 34.0f32 } else { 8.0f32 };
+    let piv_x = if single { -19.0f32 } else { -4.0f32 };
+    let piv_y = if single { 1.85f32 } else { 0.325f32 };
+    // (head key, HeadModel.head PartPose 位置)
+    let defs: [(usize, [f32; 3]); 3] = if single {
+        [(0, [0.0, 0.0, 0.0]), (0, [0.0, 0.0, 0.0]), (0, [0.0, 0.0, 0.0])]
+    } else {
+        [(0, [0.0, -32.0, -23.0]), (2, [-22.0, -65.0, -40.0]), (1, [32.0, -60.0, -24.0])]
+    };
+    let count = if only_main { 1 } else { 3 };
+    // 原版 HeadModel.renderTractorBeam：顶点 x=-tractorBeamDistance(-90)，半宽从 startSize(0.1)
+    // 线性扩展到 endSize(5.0)，这些值位于 headScale 缩放后的局部空间（3 倍 → 世界长 270 格、末端半宽 15 格）。
+    let distance = 90.0f32;
+    let start_half = 0.1f32;
+    let end_half = 5.0f32;
+    let uv = [0.0f32, 0.0, 16.0, 16.0];
+    let tint = 0x804DCC; // 原版 ColorSet.DEFAULT.tractorBeamColor = (128,77,204)
+    for i in 0..count {
+        if injured & (1 << i) != 0 { continue; }
+        let (key, pos) = defs[i];
+        if !single && phase < 4 && key != 0 { continue; }
+        let h = &heads[key];
+        let roll_deg = h.roll().to_degrees();
+        let yrot_deg = (std::f32::consts::PI + h.yaw).to_degrees();
+        let xrot_deg = (-h.pitch).to_degrees();
+        draw.push();
+        draw.rotate_about([0.0, 1.0, 0.0], -body_yaw, [0.0; 3]);
+        // 原版 renderTractorBeam 的坐标翻转让光束落在模型口部；再按 headScale 缩放。
+        draw.translate([
+            pos[0] / 8.0 * scale,
+            -(pos[1] - y_off) / 8.0 * scale,
+            -pos[2] / 8.0 * scale,
+        ]);
+        draw.scale([scale, scale, scale]);
+        draw.rotate_about([0.0, 0.0, 1.0], -roll_deg, [0.0; 3]);
+        draw.rotate_about([0.0, 1.0, 0.0], -(yrot_deg + 90.0), [0.0; 3]);
+        draw.rotate_about([1.0, 0.0, 0.0], -xrot_deg, [0.0; 3]);
+        draw.translate([piv_x / 8.0 * scale, piv_y / 8.0 * scale, 0.0]);
+
+        // 原版 quad 顶点直接位于已 scale 的局部空间，不做 /scale 归一化。
+        let s = start_half;
+        let e = end_half;
+        let d = distance;
+        let an = [0.0f32, s, s];
+        let bn = [0.0f32, s, -s];
+        let cn = [0.0f32, -s, -s];
+        let dn = [0.0f32, -s, s];
+        let af = [-d, e, e];
+        let bf = [-d, e, -e];
+        let cf = [-d, -e, -e];
+        let df = [-d, -e, e];
+        let sides = [
+            [an, af, bf, bn],
+            [bn, bf, cf, cn],
+            [cn, cf, df, dn],
+            [dn, df, af, an],
+        ];
+        draw.unlit(true);
+        for q in sides {
+            let _ = draw.quad(BEAM_SPRITE, q, uv, tint);
+            let rev = [q[3], q[2], q[1], q[0]];
+            let _ = draw.quad(BEAM_SPRITE, rev, uv, tint);
+        }
+        draw.unlit(false);
+        draw.pop();
+    }
+}
+
+struct StormRenderer;
+
+impl EntityRenderer for StormRenderer {
+    fn submit(
+        &self,
+        entity: &EntityRenderState,
+        draw: &mut dyn BlockEntityDrawContext,
+    ) -> Result<(), String> {
+        // 刚进存档时服务端还没 sync 到实际阶段前不要拿默认 stage0 冒充实体渲染，
+        // 否则读档后会先闪成第一形态再跳到当前阶段。
+        let Some(state) = lock(&CLIENT_STORMS).get(&entity.id).copied() else {
+            return Ok(());
+        };
+        let tick = entity.age + entity.partial;
+        // 原版靠 hurt_overlay / invulnerable / exploding 贴图做的状态反馈，这里用整体染色近似。
+        let flicker = ((tick * 0.9).sin() * 0.5 + 0.5) as f32;
+        let tint: u32 = if state.hurt > 0 {
+            // 受击：红白闪烁。
+            let g = (0x50 as f32 + 0x60 as f32 * flicker) as u32;
+            0xFF0000 | (g << 8) | (g << 16)
+        } else if state.flags & 1 != 0 {
+            // 成形无敌：原版交替使用 invulnerable 贴图与本体贴图闪烁。
+            0xFFFFFF
+        } else if state.flags & 64 != 0 {
+            // 进化过场：亮紫白脉冲。
+            let g = (0x70 as f32 + 0x80 as f32 * flicker) as u32;
+            0xC8A0FF | (g << 8) | (g << 16)
+        } else if state.flags & 2 != 0 {
+            // 拆解/撕裂：橙红灼烧闪烁。
+            let g = (0x90 as f32 + 0x50 as f32 * flicker) as u32;
+            0xFF0000 | (g << 8) | (0x3C << 16)
+        } else {
+            0xFFFFFF
+        };
+        DRAW_TINT.store(tint, std::sync::atomic::Ordering::Relaxed);
+        // 原版成形无敌期间按 tick 交替显示 invulnerable 贴图。
+        let invul = state.flags & 1 != 0 && ((tick * 0.15) as i32) % 2 == 0;
+        DRAW_SPRITE.store(if invul { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+        let heads = step_head_anim(entity.id, &state, tick);
+        // 原版各头部 animationOffset：主头 0、右头 100、左头 175。
+        let anim_offset = [0.0f32, 175.0, 100.0];
+        let phase = STAGE_PHASE[state.stage.min(16) as usize];
+        // 原版 renderDebrisClusters / renderDebrisRings 在实体世界位姿（未旋转/未缩放）下绘制，先于风暴本体。
+        draw.push();
+        draw_debris_cloud(draw, tick, entity.id, phase);
+        // 碎屑环改由 submit_custom_geometry 用半透明 WorldQuad 绘制（见 submit_world_debris_rings）。
+        draw.pop();
+        // 用户要求隐藏牵引光束的紫色光柱视觉；吸附机制（beam_pickup_original）保持不变。
+        // 原版 AbstractWitherStormRenderer 姿态：Ry(180-yBodyRot) * S(-1,-1,1) * S(2) * T(0,-1.501,0)。
+        // model_part/kept_model 与 draw.cube 内部都按 16 像素=1 格换算，这里不能再额外乘 1/16。
+        draw.push();
+        draw.rotate_about([0.0, 1.0, 0.0], 180.0 - entity.yaw, [0.0; 3]);
+        draw.scale([-2.0, -2.0, 2.0]);
+        draw.translate([0.0, -1.501, 0.0]);
+        let h = entity.id.wrapping_mul(2654435761);
+        let mirror = [
+            if (h >> 3) & 1 == 1 { -1.0 } else { 1.0 },
+            if (h >> 7) & 1 == 1 { -1.0 } else { 1.0 },
+            if (h >> 11) & 1 == 1 { -1.0 } else { 1.0 },
+        ];
+        // 吞噬方块动画：被吃掉的方块化作螺旋碎块被吸进风暴体内；进化时形成一阵大漩涡。
+        if state.flags & 32 != 0 {
+            draw_vortex(draw, tick, state.stage >= 9, 0xFFFFFF, if state.stage >= 9 { 18 } else { 10 });
+        }
+        if state.flags & 64 != 0 {
+            draw_vortex(draw, tick * 1.6, state.stage >= 9, 0xFFFFFF, if state.stage >= 9 { 24 } else { 14 });
+        }
+        draw_stage(draw, state.stage, tick, &heads, anim_offset, mirror);
+        draw.pop();
+        Ok(())
+    }
+}
+
+struct SymbiontRenderer;
+
+fn symbiont_overrides(tick: f32, walk: f32, amp: f32) -> Vec<PartOverride> {
+    let a = (walk * 0.6662).sin() * 0.55 * amp;
+    let mut out = Vec::with_capacity(8);
+    // 原版 HumanoidModel 行走摆动：左腿 root4、右腿 root1、右臂 root2（质量体挂在这些原生部件下）。
+    for (idx, sign) in [(4usize, 1.0f32), (1usize, -1.0), (2usize, -0.7)] {
+        let part = &SYMBIONT.parts[idx];
+        let pose = pose_of(part.offset, [part.rot[0] + a * sign, part.rot[1], part.rot[2]]);
+        out.push(PartOverride::new(baked_symbiont().part_index(&format!("root{idx}")).unwrap_or(idx as u32), pose, true));
+    }
+    // 三条触须：原版 TentacleModel 的轻微正弦摆动。
+    for (n, idx) in [18usize, 23, 28].into_iter().enumerate() {
+        let part = &SYMBIONT.parts[idx];
+        let ph = tick * 0.055 + n as f32 * 1.7;
+        let rx = part.rot[0] + (ph.sin() * 0.22 + 0.18);
+        let rz = part.rot[2] + (ph * 0.83).cos() * 0.20;
+        let pose = pose_of(part.offset, [rx, part.rot[1], rz]);
+        out.push(PartOverride::new(baked_symbiont().part_index(&format!("root{idx}")).unwrap_or(idx as u32), pose, true));
+    }
+    out
+}
+
+impl EntityRenderer for SymbiontRenderer {
+    fn submit(&self, entity: &EntityRenderState, draw: &mut dyn BlockEntityDrawContext) -> Result<(), String> {
+        SYMBIONT_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        let tick = entity.age + entity.partial;
+        let (yaw, red, walk_pos, walk_speed, death) = match &entity.living {
+            Some(l) => (l.body_rot, l.has_red_overlay, l.walk_animation_pos, l.walk_animation_speed, l.death_time),
+            None => (entity.yaw, false, 0.0, 0.0, 0.0),
+        };
+        let tint = if red { 0xFF7070 } else { 0xFFFFFF };
+        // 原版 LivingEntityRenderer：Ry(180 - bodyRot) · S(-1.8,-1.8,1.8) · T(0,-1.501,0)。
+        draw.push();
+        draw.rotate_about([0.0, 1.0, 0.0], 180.0 - yaw, [0.0; 3]);
+        draw.scale([-1.8, -1.8, 1.8]);
+        draw.translate([0.0, -1.501, 0.0]);
+        if death > 0.0 {
+            draw.rotate_about([1.0, 0.0, 0.0], (-death * 1.2).to_degrees().min(85.0), [0.0; 3]);
+        }
+        let parts = symbiont_overrides(tick, walk_pos, (walk_speed * 1.8).min(1.8));
+        if let Some(k) = kept_symbiont() {
+            draw.kept_model(k, &parts, SYMBIONT_SPRITE, tint);
+            draw.unlit(true);
+            draw.kept_model(k, &parts, SYMBIONT_EMISSIVE_SPRITE, 0xFFFFFF);
+            draw.unlit(false);
+        } else {
+            let model = baked_symbiont();
+            draw.model_part(model, SYMBIONT_SPRITE, tint);
+            draw.model_part(model, SYMBIONT_EMISSIVE_SPRITE, 0xFFFFFF);
+        }
+        draw.pop();
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 服务端阶段推进 / 方块吞噬 / Boss 血条
+// ---------------------------------------------------------------------------
+
+struct ServerStorm {
+    stage: u8,
+    age: u64,
+    bar_id: String,
+    last_hp: f32,
+    dimension: String,
+    look_yaw: f32,
+    look_pitch: f32,
+    consumed: u64,
+    tagged_consumed: u64,
+    final_torn: bool,
+    dying: bool,
+    death_ticks: u64,
+    lethal_pending: bool,
+    core_id: Option<u32>,
+    /// 受击闪红剩余 tick，随状态同步给客户端。
+    hurt: u8,
+    /// 腹腔核心上一次记录的 HP，用于播放开裂/受击音效。
+    core_hp: f32,
+    /// 咆哮剩余 tick（驱动原版 mouthAnim）。
+    roar: u16,
+    /// 距离下一次咆哮的 tick。
+    next_roar: u16,
+    /// 咬合剩余 tick（驱动原版 biting 张嘴）。
+    bite: u8,
+    /// 吞噬方块动画剩余 tick。
+    eat_anim: u8,
+    /// 进化过场剩余 tick。
+    evolve_anim: u8,
+    /// 原版飞行速度积分（水平/竖直）。
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    /// 当前主目标与静止判定（原版 UltimateTargetManager.isTargetStationary 近似）。
+    target_id: Option<u32>,
+    last_target_pos: Option<[f64; 3]>,
+    stationary_ticks: u32,
+    /// 原版 phase7 的腹腔洞口：持命令方块工具 6~10 分钟后打开（或 consumed 达最终阈值自动撕开）。
+    hole_open: bool,
+    hole_timer: u32,
+    hole_need: u32,
+    /// 头颅齐射冷却。
+    shot_cd: u16,
+    /// 原版 HeadManager：每个头的受伤剩余、受击计数、所需次数、受击冷却、咆哮冷却。
+    head_injury: [u16; 3],
+    head_hits: [u8; 3],
+    head_need: [u8; 3],
+    head_atk_cd: [u16; 3],
+    head_roar_cd: [u16; 3],
+    /// 每个头下一次沿牵引光束吸取方块的倒计时（原版 WitherStormHead.nextClusterPickup）。
+    pickup_cd: [u16; 3],
+    /// 镜头震动剩余 tick（原版 ShakeScreenMessage，20 tick）。
+    shake: u8,
+}
+
+static STORMS: LazyLock<Mutex<HashMap<u32, ServerStorm>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// 每个风暴最近一次测得的地表高度：(采样 age, 最高固体 y)。供飞行悬停与腐化采样复用，避免每 tick 逐列下扫。
+static GROUND_CACHE: LazyLock<Mutex<HashMap<u32, (u64, i32)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 用一次引擎侧方块射线取一列的最高固体方块 y（替代逐格 level.block 下扫）。
+fn column_top_solid(host: &mut dyn ServerHost, level: LevelRef, cx: i32, y_start: i32, cz: i32, skip_leaves: bool) -> i32 {
+    let Some(hit) = level.clip(
+        host,
+        [cx as f64 + 0.5, y_start as f64 + 1.0, cz as f64 + 0.5],
+        [cx as f64 + 0.5, -64.0, cz as f64 + 0.5],
+        ClipBlock::Collider,
+        ClipFluid::None,
+    ) else { return -1; };
+    if hit.miss || hit.world_border || hit.block[1] <= -64 { return -1; }
+    let mut y = hit.block[1];
+    if skip_leaves {
+        if let Some(k) = level.block(host, [cx, y, cz]) {
+            if k.id(host).contains("leaves") { y -= 1; }
+        }
+    }
+    if y < -64 { -1 } else { y }
+}
+/// 被点燃的超级 TNT / 最终炸弹队列：([x,y,z], 是否最终炸弹)。
+static PENDING_BLASTS: LazyLock<Mutex<Vec<([i32; 3], bool)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+/// 祭坛召唤时落点那个骷髅（事件触发时方块还没写入，下一 tick 再清掉，顺带消耗手里的头颅）。
+static PENDING_ALTAR_CLEAR: LazyLock<Mutex<Vec<(String, [i32; 3])>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+/// 超级信标/辅助信标的剩余冷却 tick，按方块坐标记录。
+static BEACON_COOLDOWN: LazyLock<Mutex<HashMap<[i32; 3], u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// 当前被卷进风暴腹腔的玩家实体 id。
+/// 玩家凋零病等级（0-3），按实体 id 记录；靠近风暴持续累积，远离或吃金苹果煲消退。
+static SICKNESS: LazyLock<Mutex<HashMap<u32, u8>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// 世界入口处原版 storm_spawn_platform 小屋：中心落脚点、结构原点、所在维度。
+static HUT: Mutex<Option<([i32; 3], [i32; 3], String)>> = Mutex::new(None);
+/// 小屋放置尝试次数（地形还没加载好时下一轮再试）。
+static HUT_ATTEMPTS: Mutex<u32> = Mutex::new(0);
+/// 本进程内这间小屋已经用掉（召唤时破壳）或被拆了：不再自动补建。
+static HUT_SEALED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 风暴小屋分 tick 建造任务（地形检测 -> 清障 -> 铺设），每 tick 最多处理 budget 个方块。
+struct HutJob {
+    player: PlayerRef,
+    dim: String,
+    feet: [f64; 3],
+    fx: i32,
+    fy: i32,
+    fz: i32,
+    blocks: &'static [[i16; 4]],
+    palette: &'static [&'static str],
+    size: [i32; 3],
+    storm_pos: Vec<[f64; 3]>,
+    phase: u8,
+    candidate: usize,
+    fallback: Option<[i32; 3]>,
+    origin: [i32; 3],
+    cursor: usize,
+    total: usize,
+    budget: u32,
+    ops: u32,
+    placed: u32,
+    mark: Option<[i32; 3]>,
+    center: [i32; 3],
+    stall: u32,
+}
+struct HutResult {
+    center: [i32; 3],
+    origin: [i32; 3],
+    dim: String,
+    mark: Option<[i32; 3]>,
+    placed: u32,
+}
+static HUT_JOB: Mutex<Option<HutJob>> = Mutex::new(None);
+/// 玩家持久化数据（PlayerPersisted 子 compound）里记小屋位置用的键。
+const HUT_SAVE_KEY: &str = "wither_storm_hut";
+/// 小屋模板里命令方块的世界坐标（各生物群系变体的相对位置不同，森林变体没有 structure_block），
+/// 用它判断小屋还在不在原地。
+static HUT_MARK: Mutex<Option<[i32; 3]>> = Mutex::new(None);
+/// 上面这些内存状态属于哪个世界（`Level.world_uid`，随存档的维度文件夹持久化）；
+/// 同一进程内切换存档/新开世界时靠它清空旧状态。
+static HUT_UID: Mutex<Option<u128>> = Mutex::new(None);
+/// 每个玩家的风暴核心召唤冷却（实体 id → 下次可用 tick），防止一次点击重复召唤。
+static SUMMON_CD: LazyLock<Mutex<HashMap<u32, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+const SUMMON_CD_TICKS: u64 = 200;
+/// 全局召唤节流：同一次点击即便被引擎重复派发，也只会召唤一只。
+static LAST_SUMMON: Mutex<u64> = Mutex::new(0);
+
+fn stage_at(host: &dyn Host, id: u32) -> u8 {
+    host.entity(id)
+        .and_then(|e| e.tags(host))
+        .and_then(|tags| tags.iter().find_map(|t| t.strip_prefix("ws_stage_")).and_then(|s| s.parse::<u8>().ok()))
+        .unwrap_or_else(|| lock(&STORMS).get(&id).map(|s| s.stage).unwrap_or(0))
+}
+
+fn phase_label(stage: u8) -> String {
+    format!("阶段 {} · {}", STAGE_PHASE[stage.min(16) as usize], STAGE_NAME[stage.min(16) as usize])
+}
+
+fn sync_stage(host: &mut dyn ServerHost, id: u32, stage: u8, level: LevelRef) {
+    if let Some(token) = lock(&SYNC_TOKEN).clone() {
+        let msg = format!("{id},{stage}");
+        if let Some(players) = level.online_players(host) {
+            for p in players {
+                let _ = token.send(host, p, &msg);
+            }
+        }
+    }
+}
+
+fn sync_state(host: &mut dyn ServerHost, id: u32, stage: u8, yaw: f32, pitch: f32, level: LevelRef) {
+    let (hurt, flags, injured, shake, target) = {
+        let map = lock(&STORMS);
+        match map.get(&id) {
+            Some(st) => {
+                let mut flags = 0u8;
+                if st.stage == 0 && st.age < STARTUP_TICKS { flags |= 1; }
+                if st.dying { flags |= 2; }
+                if st.stage >= 1 && st.roar > 0 { flags |= 4; } // roaring：原版 mouthAnim 张嘴咆哮
+                if st.bite > 0 { flags |= 8; } // biting：原版咬合
+                if st.stage == 14 || st.stage == 16 || st.dying { flags |= 16; } // 下颚断裂
+                if st.eat_anim > 0 { flags |= 32; } // 吞噬方块动画
+                if st.evolve_anim > 0 { flags |= 64; } // 进化过场动画
+                let mut inj = 0u8;
+                for i in 0..3 { if st.head_injury[i] > 0 { inj |= 1 << i; } }
+                (st.hurt, flags, inj, st.shake, st.last_target_pos)
+            }
+            None => (0u8, 0u8, 0u8, 0u8, None),
+        }
+    };
+    if let Some(token) = lock(&SYNC_TOKEN).clone() {
+        let msg = match target {
+            Some(t) => format!("{id},{stage},{yaw:.3},{pitch:.3},{hurt},{flags},{injured},{shake},{:.2},{:.2},{:.2},1", t[0], t[1], t[2]),
+            None => format!("{id},{stage},{yaw:.3},{pitch:.3},{hurt},{flags},{injured},{shake},0,0,0,0"),
+        };
+        if let Some(players) = level.online_players(host) {
+            for p in players {
+                let _ = token.send(host, p, &msg);
+            }
+        }
+    }
+}
+
+/// 原版方块簇来源（Hunchback / Default / Small）的方块删除与延迟结算。
+/// 原版簇生成后会作为实体被拉向风暴、真正到达时才计入 consumed；这里用 PENDING_CONSUMED
+/// 按生成距离估算拉入 tick，到达后 1:1 计入吞噬量（不再使用任何自定义倍率）。
+static PENDING_CONSUMED: LazyLock<Mutex<HashMap<u32, Vec<(u64, u64)>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// 原版 BlockClusterEntity 的实体化近似：每簇一个 block_display（显示簇代表的方块），
+/// 被牵引光束/质量吸力拉向风暴，真正到达吸收盒才按原版方块数计入 consumed。
+static CLUSTERS: LazyLock<Mutex<HashMap<u32, (u32, u64, i8)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// 展示用方块簇实体上限（进度已即时结算，仅保留少量视觉飞行簇，后期不再刷实体/发包）。
+const MAX_CLUSTER_DISPLAYS: usize = 24;
+/// 同时在跑的删块任务上限（每个任务候选很多，上限过大只会白占内存与扫描）。
+const MAX_BLOCK_JOBS: usize = 32;
+/// 原版 FlamingWitherSkull / BlueFlamingWitherSkull：记录自造火焰头颅实体用于尾焰、落地镜头震动与冲击音效。
+static FLAMING_SKULLS: LazyLock<Mutex<HashMap<u32, (u32, bool, u32, [f64; 3])>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn rnd64(seed: u64) -> u64 {
+    let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51afd7ed558ccd);
+    x ^= x >> 33;
+    x
+}
+
+fn rnd01(seed: u64) -> f64 {
+    (rnd64(seed) >> 11) as f64 / ((1u64 << 53) as f64)
+}
+
+fn cluster_blacklisted(name: &str, small: bool) -> bool {
+    if name.ends_with("air") || name == "minecraft:water" || name == "minecraft:lava"
+        || name == "minecraft:bedrock" || name == "minecraft:barrier"
+        || name == "minecraft:structure_void" || name == "minecraft:light"
+        || name == "minecraft:end_portal" || name.contains("command_block")
+        || name == "minecraft:end_portal_frame"
+    {
+        return true;
+    }
+    if small {
+        for key in ["stone", "dirt", "sand", "gravel", "clay", "deepslate", "terracotta", "ore",
+                    "grass_block", "podzol", "mycelium", "snow", "ice", "netherrack", "calcite", "basalt"] {
+            if name.contains(key) { return true; }
+        }
+    }
+    false
+}
+
+/// 原版簇大小：phase4/5/6/7 = 3.0 / 3.75 / 4.5 / 5.25；hunchback/small 固定半径 1。
+/// 搜索半径：hunchback = min(48, 12 + round(consumed*0.00445))；
+/// phase>=4 = entityConsumptionRadius(80) * phaseRadiusMultiplier(1.75/2.0/2.25/2.5)。
+fn is_exposed(host: &mut dyn ServerHost, level: LevelRef, bp: [i32; 3]) -> bool {
+    for d in [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]] {
+        if let Some(k) = level.block(host, [bp[0]+d[0], bp[1]+d[1], bp[2]+d[2]]) {
+            let id = k.id(host);
+            if id.ends_with("air") || id.contains("water") || id.contains("lava") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn less_favorable_hunch(name: &str) -> bool {
+    let n = name.strip_prefix("minecraft:").unwrap_or(name);
+    n == "dirt" || n == "grass_block" || n == "dirt_path" || n == "coarse_dirt"
+        || n == "podzol" || n == "mycelium" || n == "moss_block" || n == "mud"
+        || n.contains("stone") || n.contains("gravel") || n.contains("sand") || n.contains("terracotta")
+}
+
+fn eat_cluster_at(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [f64; 3],
+    id: u32,
+    age: u64,
+    seq: u64,
+    phase: u8,
+    search: i32,
+    radius: f64,
+    small: bool,
+) -> (u64, f64, [f64; 3], Option<(String, BlockState)>) {
+    let _ = small;
+    let base_x = pos[0].floor() as i32;
+    let base_z = pos[2].floor() as i32;
+    // 原版 BlockClusterSource：searchCenter.y = min(levelHeight-1, floor(eyeY+1))
+    let center_y = ((pos[1] + 4.0).floor() as i32).min(318);
+    let attempts = if radius > 2.0 { 12u64 } else { 20u64 };
+    for attempt in 0..attempts {
+        let seed = age.wrapping_mul(6364136223846793005)
+            ^ (id as u64).wrapping_mul(1442695040888963407)
+            ^ (seq.wrapping_add(1)).wrapping_mul(2654435761)
+            ^ (attempt + 1).wrapping_mul(0x9e3779b97f4a7c15);
+        let rx = ((rnd01(seed) * 2.0 - 1.0) * search as f64).round() as i32;
+        let rz = ((rnd01(seed ^ 0x51ed) * 2.0 - 1.0) * search as f64).round() as i32;
+        if rx * rx + rz * rz > search * search { continue; }
+        let cx = base_x + rx;
+        let cz = base_z + rz;
+        // 原版：从 eyeY+1 向下，仅越过空气/水，遇到第一个非空方块即为表面方块。
+        // 用一次引擎侧射线取列顶，替代每尝试逐格下扫几十格 air。
+        let Some(hit) = level.clip(
+            host,
+            [cx as f64 + 0.5, center_y as f64 + 1.0, cz as f64 + 0.5],
+            [cx as f64 + 0.5, -64.0, cz as f64 + 0.5],
+            ClipBlock::Collider,
+            ClipFluid::None,
+        ) else { continue };
+        if hit.miss || hit.world_border || hit.block[1] <= -64 { continue; }
+        let surf_y = hit.block[1];
+        let Some(key) = level.block(host, [cx, surf_y, cz]) else { continue };
+        let sname = key.id(host).to_string();
+        if sname.ends_with("air") || sname == "minecraft:water" { continue; }
+        let mut cy = surf_y;
+        let mut cname = sname;
+        // 原版 radius<=1 时随机向下 0..10 格，取到空气/水/黑名单方块则回退到表面方块。
+        if radius <= 1.0 {
+            let depth = ((rnd01(seed ^ 0xa53c) * 11.0) as i32).clamp(0, 10);
+            let ry = (surf_y - depth).max(-64);
+            if ry != surf_y {
+                if let Some(key) = level.block(host, [cx, ry, cz]) {
+                    let n = key.id(host);
+                    if !n.ends_with("air") && n != "minecraft:water" && !cluster_blacklisted(&n, false) {
+                        cy = ry;
+                        cname = n;
+                    }
+                }
+            }
+        }
+        // 原版 phase3 Hunchback 对泥土/石头/沙砾/沙子/陶瓦 99.5% 概率跳过（让结构比地面更容易被吸）。
+        if radius <= 1.0 && !small && phase == 3 && less_favorable_hunch(&cname) && rnd01(seed ^ 0x7f31) <= 0.50 {
+            continue;
+        }
+        // 原版 isValidClusterBlock / isBlockExposed 检查。
+        if radius <= 1.0 {
+            if small {
+                if cluster_blacklisted(&cname, true) { continue; }
+            } else if cluster_blacklisted(&cname, false) {
+                continue;
+            }
+        } else if cluster_blacklisted(&cname, false) {
+            continue;
+        }
+        if !is_exposed(host, level, [cx, cy, cz]) { continue; }
+        let mut removed: u64 = 0;
+        let mut samples: Vec<([i32; 3], String, BlockState)> = Vec::new();
+        if radius <= 1.0 {
+            let bp = [cx, cy, cz];
+            if let Some(key) = level.block(host, bp) {
+                let n = key.id(host);
+                if !cluster_blacklisted(&n, small) {
+                    let st = level.block_state(host, bp);
+                    if level.remove_block(host, bp, true) {
+                        removed = 1;
+                        if let Some(st) = st { samples.push((bp, n, st)); }
+                    }
+                }
+            }
+        }
+        if removed > 0 {
+            for (bp, _name, st) in samples.iter().take(if radius > 2.0 { 6 } else { 2 }) {
+                send_block_particles(host, level, [bp[0] as f64 + 0.5, bp[1] as f64 + 0.5, bp[2] as f64 + 0.5], *st, if radius > 2.0 { 8 } else { 4 });
+            }
+            let horizontal = ((rx * rx + rz * rz) as f64).sqrt();
+            let center = samples.first().map(|(bp, _, _)| [bp[0] as f64 + 0.5, bp[1] as f64 + 0.5, bp[2] as f64 + 0.5]).unwrap_or([0.0; 3]);
+            let sample = samples.first().map(|(_, n, st)| (n.clone(), *st));
+            return (removed, horizontal, center, sample);
+        }
+    }
+    (0, 0.0, [0.0; 3], None)
+}
+
+
+fn spawn_cluster_display(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    center: [f64; 3],
+    id: u32,
+    count: u64,
+    name: &str,
+    head: i8,
+) -> bool {
+    if lock(&CLUSTERS).len() >= MAX_CLUSTER_DISPLAYS { return false; }
+    let mut nbt = Compound::new();
+    let mut bs = Compound::new();
+    bs.insert("Name".into(), Tag::String(name.into()));
+    bs.insert("Properties".into(), Tag::Compound(Compound::new()));
+    nbt.insert("block_state".into(), Tag::Compound(bs));
+    let ctag = format!("ws_cluster_{id}");
+    nbt.insert("Tags".into(), Tag::List(vec![
+        Tag::String("ws_cluster".into()),
+        Tag::String(ctag.as_str().into()),
+    ]));
+    nbt.insert("teleport_duration".into(), Tag::Int(0));
+    // 轻微亮度避免夜晚方块簇全黑看不出被吸走。
+    nbt.insert("brightness".into(), Tag::Compound({
+        let mut b = Compound::new();
+        b.insert("sky".into(), Tag::Int(7));
+        b.insert("block".into(), Tag::Int(7));
+        b
+    }));
+    let dim = level.dimension_id().to_string();
+    if let Some(cid) = host.summon(&dim, "minecraft:block_display", center, nbt) {
+        lock(&CLUSTERS).insert(cid, (id, count, head));
+        true
+    } else { false }
+}
+
+#[derive(Clone)]
+struct BlockJob {
+    id: u32,
+    center: [f64; 3],
+    sample_name: String,
+    head: i8,
+    candidates: Vec<[i32; 3]>,
+    idx: usize,
+    removed: u64,
+    first_name: Option<String>,
+    first_state: Option<BlockState>,
+    first_pos: [i32; 3],
+    samples: Vec<([i32; 3], BlockState)>,
+    is_beam: bool,
+}
+
+static BLOCK_JOBS: Mutex<Vec<BlockJob>> = Mutex::new(Vec::new());
+
+fn sphere_positions(center: [i32; 3], radius: f64, include_center: bool) -> Vec<[i32; 3]> {
+    let r = radius.max(0.0);
+    let rr = r.ceil() as i32;
+    let mut out = Vec::new();
+    for dy in -rr..=rr {
+        for dx in -rr..=rr {
+            for dz in -rr..=rr {
+                if r > 0.0 && (dx * dx + dy * dy + dz * dz) as f64 > r * r { continue; }
+                if !include_center && dx == 0 && dy == 0 && dz == 0 { continue; }
+                out.push([center[0] + dx, center[1] + dy, center[2] + dz]);
+            }
+        }
+    }
+    out
+}
+
+/// 后期 DefaultClusterSource 的半径>1 簇：只做中心采样（少量射线），
+/// 真正的逐格删除拆到 `tick_block_jobs` 按每 tick 预算执行，避免单 tick 卡顿。
+fn queue_large_cluster(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [f64; 3],
+    id: u32,
+    age: u64,
+    seq: u64,
+    phase: u8,
+    search: i32,
+    radius: f64,
+) -> u64 {
+    if lock(&BLOCK_JOBS).len() >= MAX_BLOCK_JOBS { return 0; }
+    let base_x = pos[0].floor() as i32;
+    let base_z = pos[2].floor() as i32;
+    let center_y = ((pos[1] + 4.0).floor() as i32).min(318);
+    for attempt in 0..12u64 {
+        let seed = age.wrapping_mul(6364136223846793005)
+            ^ (id as u64).wrapping_mul(1442695040888963407)
+            ^ (seq.wrapping_add(1)).wrapping_mul(2654435761)
+            ^ (attempt + 1).wrapping_mul(0x9e3779b97f4a7c15);
+        let rx = ((rnd01(seed) * 2.0 - 1.0) * search as f64).round() as i32;
+        let rz = ((rnd01(seed ^ 0x51ed) * 2.0 - 1.0) * search as f64).round() as i32;
+        if rx * rx + rz * rz > search * search { continue; }
+        let cx = base_x + rx;
+        let cz = base_z + rz;
+        let Some(hit) = level.clip(
+            host,
+            [cx as f64 + 0.5, center_y as f64 + 1.0, cz as f64 + 0.5],
+            [cx as f64 + 0.5, -64.0, cz as f64 + 0.5],
+            ClipBlock::Collider,
+            ClipFluid::None,
+        ) else { continue };
+        if hit.miss || hit.world_border || hit.block[1] <= -64 { continue; }
+        let [bx, by, bz] = hit.block;
+        if !level.is_loaded(host, [bx, by, bz]) { continue; }
+        let Some(key) = level.block(host, [bx, by, bz]) else { continue };
+        let name = key.id(host).to_string();
+        if name.ends_with("air") || name == "minecraft:water" || cluster_blacklisted(&name, false) { continue; }
+        if !is_exposed(host, level, [bx, by, bz]) { continue; }
+        let mut candidates = sphere_positions([bx, by, bz], radius, true);
+        // 表层优先删除：从球体上方往下挖，玩家能立刻看到地面被撕开并吸走，而不是先挖看不见的球底。
+        candidates.sort_by_key(|p| -p[1]);
+        let center = [bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5];
+        lock(&BLOCK_JOBS).push(BlockJob {
+            id, center, sample_name: name, head: -1, candidates, idx: 0, removed: 0,
+            first_name: None, first_state: None, first_pos: [0; 3], samples: Vec::new(), is_beam: false,
+        });
+        return 0;
+    }
+    0
+}
+
+/// 每 tick 以固定预算处理分片方块删除任务（默认 160 格），完成后再生成展示簇实体。
+fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, age: u64, phase: u8) -> u64 {
+    // 后期进度倍率已提高，物理删块数相应下降：phase4-5 每 tick 8 块、phase6 每 tick 5 块、phase7 每 tick 4 块，
+    // 保持进化速度不变的同时把区块重建/方块更新压力降 50%~75%。
+    let mut budget = if phase >= 7 { 16u32 } else if phase >= 6 { 12u32 } else if phase >= 4 { 8u32 } else { 16u32 };
+    let mut removed_now = 0u64;
+    loop {
+        let mut finished: Option<BlockJob> = None;
+        {
+            let mut jobs = lock(&BLOCK_JOBS);
+            // 风暴已不存在的任务直接丢弃。
+            jobs.retain(|j| lock(&STORMS).contains_key(&j.id));
+            let Some(job) = jobs.first_mut() else { break; };
+            while job.idx < job.candidates.len() && budget > 0 {
+                budget -= 1;
+                let bp = job.candidates[job.idx];
+                job.idx += 1;
+                if bp[1] <= -63 || bp[1] >= 319 || !level.is_loaded(host, bp) { continue; }
+                let Some(key) = level.block(host, bp) else { continue };
+                let name = key.id(host).to_string();
+                if cluster_blacklisted(&name, false) { continue; }
+                let st = level.block_state(host, bp);
+                if level.remove_block(host, bp, true) {
+                    job.removed += 1;
+                    removed_now += 1;
+                    if job.first_name.is_none() {
+                        job.first_name = Some(name.clone());
+                        job.first_state = st;
+                        job.first_pos = bp;
+                    }
+                    if job.samples.len() < 6 {
+                        if let Some(st) = st { job.samples.push((bp, st)); }
+                    }
+                }
+            }
+            if job.idx >= job.candidates.len() || budget == 0 && job.removed == 0 && job.idx >= job.candidates.len() {
+                if job.idx >= job.candidates.len() {
+                    finished = Some(jobs.remove(0));
+                }
+            }
+        }
+        if let Some(job) = finished {
+            if job.removed > 0 {
+                let sample_name = job.first_name.clone().unwrap_or(job.sample_name);
+                let _ = spawn_cluster_display(host, level, job.center, job.id, 0, &sample_name, job.head);
+                if job.is_beam {
+                    if let Some(st) = lock(&STORMS).get_mut(&job.id) { st.eat_anim = 14; }
+                }
+                for (bp, st) in job.samples.iter().take(3) {
+                    send_block_particles(host, level, [bp[0] as f64 + 0.5, bp[1] as f64 + 0.5, bp[2] as f64 + 0.5], *st, 4);
+                }
+                if let Some(st) = lock(&STORMS).get_mut(&job.id) { st.eat_anim = st.eat_anim.max(10); }
+            }
+        }
+        if budget == 0 { break; }
+    }
+    removed_now
+}
+
+fn spawn_cluster(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [f64; 3],
+    id: u32,
+    age: u64,
+    seq: u64,
+    phase: u8,
+    search: i32,
+    radius: f64,
+    small: bool,
+) -> u64 {
+    let _ = age;
+    let (count, _dist, center, sample) = eat_cluster_at(host, level, pos, id, 0, seq, phase, search, radius, small);
+    if count > 0 {
+        // 原版 BlockClusterEntity.populateWithRadius 在生成簇的当 tick 就真实删除地形方块；
+        // block_display 只是视觉飞行（有数量上限），绝不能因为展示簇满了就停止吸收地面方块。
+        if lock(&CLUSTERS).len() < MAX_CLUSTER_DISPLAYS {
+            if let Some((name, _)) = sample.as_ref() {
+                let _ = spawn_cluster_display(host, level, center, id, 0, name, -1);
+            }
+        }
+        return count;
+    }
+    0
+}
+
+/// 推进本风暴所有方块簇实体：原版 BlockClusterPullBehavior 以 0.0625+time*0.005 格/tick
+/// 向风暴吸收盒收拢并持续自转，进入吸收盒才销毁并返回被吞噬方块数。
+/// 头部光束产生的簇（head>=0）会先沿光束飞回对应头部锚点，再进入风暴吸收盒。
+fn tick_clusters(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], id: u32, stage: u8, body_yaw: f64, age: u64) -> u64 {
+    let mut gained = 0u64;
+    let absorption = [pos[0], pos[1] + if stage >= 9 { 34.0 } else { 6.0 }, pos[2]];
+    let anchors: Vec<[f64; 3]> = if stage >= 4 { head_anchors(pos, body_yaw, stage) } else { Vec::new() };
+    let ids: Vec<(u32, u64, i8)> = lock(&CLUSTERS).iter()
+        .filter(|(_, (sid, _, _))| *sid == id)
+        .map(|(cid, (_, cnt, h))| (*cid, *cnt, *h)).collect();
+    for (cid, count, head) in ids {
+        let Some(ent) = host.entity(cid) else { lock(&CLUSTERS).remove(&cid); continue; };
+        let Some(ep) = ent.position(host) else {
+            // 位置读不到（实体已失效/卸载）时立即清掉，避免卡在风暴头部永不消失。
+            let _ = ent.discard(host);
+            lock(&CLUSTERS).remove(&cid);
+            continue;
+        };
+        let dl_abs = ((absorption[0]-ep[0]).powi(2)+(absorption[1]-ep[1]).powi(2)+(absorption[2]-ep[2]).powi(2)).sqrt();
+        let dl_head = if head >= 0 {
+            anchors.get(head as usize).map(|a| {
+                ((a[0]-ep[0]).powi(2)+(a[1]-ep[1]).powi(2)+(a[2]-ep[2]).powi(2)).sqrt()
+            }).unwrap_or(f64::MAX)
+        } else { f64::MAX };
+        // 飞到头部锚点 5 格内或吸收盒 3 格内即消失（实际视觉就是被头部吞掉），不再穿模卡住。
+        if dl_abs <= 3.0 || dl_head <= 5.0 {
+            let _ = ent.discard(host);
+            lock(&CLUSTERS).remove(&cid);
+            gained = gained.saturating_add(count);
+            if let Some(st) = lock(&STORMS).get_mut(&id) { st.bite = 8; st.eat_anim = 10; }
+            if ((age as u32).wrapping_add(cid)) % 3 == 0 {
+                play_sound(host, level, "wither_storm:wither_storm_bite", ep, 1.6, 0.95);
+                send_particles(host, level, 0, ep, [0.4, 0.4, 0.4], 0.2, 6);
+            }
+            continue;
+        }
+        let target = if head >= 0 {
+            anchors.get(head as usize).copied().unwrap_or(absorption)
+        } else { absorption };
+        let d = [target[0]-ep[0], target[1]-ep[1], target[2]-ep[2]];
+        let dl = (d[0]*d[0]+d[1]*d[1]+d[2]*d[2]).sqrt().max(1e-4);
+        // 原版 cluster 飞行加速：初始 time=50，speed=0.0625+time*0.005 且会持续加速；上限 0.55。
+        let boost = (0.0625 + 50.0 * 0.005) + (age as f64 * 0.0004).min(0.2);
+        let step = dl.min(boost.clamp(0.12, 0.55));
+        {
+            // 后期也每 tick 推进（展示簇上限 24，开销可忽略），避免视觉上卡在头部。
+            let s2 = step.min(dl);
+            let next = [ep[0] + d[0]/dl*s2, ep[1] + d[1]/dl*s2, ep[2] + d[2]/dl*s2];
+            let (yaw, pitch) = ent.rotation(host).map(|r| (r[0], r[1])).unwrap_or((0.0, 0.0));
+            let _ = ent.teleport_to(host, next, Some([yaw + 7.0, pitch + 5.0]));
+        }
+    }
+    gained
+}
+
+/// 原版 WitherStormEntity.createClusterFromLook：每个头的牵引光束沿视线做 200 格射线，
+/// 命中点附近按阶段散布采样并取一个“暴露面”的可吞噬方块为球心，按阶段半径挖掉方块簇，
+/// 生成 block_display 方块簇实体并标记来自对应头（随后飞回头部吸收）。
+fn pickup_cd_for(phase: u8, done: bool, rnd: u64) -> u16 {
+    if !done { return 4; }
+    match phase {
+        0..=2 => 24,
+        3 => 15,
+        4 => 5 + (rnd % 20) as u16,
+        5 => 5 + (rnd % 15) as u16,
+        6.. => (rnd % 15) as u16,
+        _ => 45,
+    }
+}
+
+/// 原版 WitherStormHead.doServerAi + WitherStormEntity.createClusterFromLook：
+/// 每个未受伤的头部各自独立冷却，沿牵引光束（从头部指向同步目标）做 200 格射线，
+/// 命中点附近按阶段散布采样并取一个暴露面的可吞噬方块为球心，按阶段半径挖掉方块簇，
+/// 生成 block_display 方块簇并飞回对应头部（高阶段唯一的地形吞噬入口）。
+fn beam_pickup_original(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    id: u32,
+    pos: [f64; 3],
+    body_yaw: f64,
+    stage: u8,
+    age: u64,
+    injury: [u16; 3],
+    dying: bool,
+) -> u64 {
+    let phase = STAGE_PHASE[stage.min(16) as usize];
+    let (cds, synced_target) = {
+        let mut map = lock(&STORMS);
+        let Some(st) = map.get_mut(&id) else { return 0; };
+        for c in st.pickup_cd.iter_mut() { *c = c.saturating_sub(1); }
+        (st.pickup_cd, st.last_target_pos)
+    };
+    let anchors = head_anchors(pos, body_yaw, stage);
+    // 优先用主 tick 同步给客户端的同一目标点，确保视觉光柱与取块射线完全重合。
+    let target_pt = synced_target.or_else(|| {
+        let players = level.online_players(host).unwrap_or_default();
+        let mut best_d = f64::MAX;
+        let mut best = None;
+        for p in players {
+            let Some(pp) = p.entity().position(host) else { continue };
+            let d2 = (pp[0]-pos[0]).powi(2) + (pp[1]-pos[1]).powi(2) + (pp[2]-pos[2]).powi(2);
+            if d2 < best_d { best_d = d2; best = Some([pp[0], pp[1] + 1.2, pp[2]]); }
+        }
+        best
+    });
+    let Some(tp) = target_pt else { return 0; };
+    let mut next_cds = cds;
+    let mut touched = false;
+    let base_rnd = age.wrapping_mul(6364136223846793005) ^ (id as u64).wrapping_mul(1442695040888963407);
+    for hi in 0..anchors.len().min(3) {
+        if !head_beam_active(stage, hi, injury[hi], dying) { continue; }
+        if cds[hi] != 0 { continue; }
+        touched = true;
+        let anchor = anchors[hi];
+        let v = [tp[0]-anchor[0], tp[1]-anchor[1], tp[2]-anchor[2]];
+        let vl = (v[0]*v[0]+v[1]*v[1]+v[2]*v[2]).sqrt().max(1e-4);
+        let dir = [v[0]/vl, v[1]/vl, v[2]/vl];
+        let end = [anchor[0] + dir[0]*200.0, anchor[1] + dir[1]*200.0, anchor[2] + dir[2]*200.0];
+        let rnd = base_rnd ^ (hi as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
+        let Some(hit) = level.clip(host, anchor, end, ClipBlock::Collider, ClipFluid::None) else {
+            next_cds[hi] = pickup_cd_for(phase, false, rnd); continue;
+        };
+        if hit.miss || hit.world_border { next_cds[hi] = pickup_cd_for(phase, false, rnd); continue; }
+        let base = hit.block;
+        if !level.is_loaded(host, base) { next_cds[hi] = pickup_cd_for(phase, false, rnd); continue; }
+        // 命中点附近采样：phase<=3 偏移 ±1；phase>3 偏移 ±2.25（单位球内随机取整）。
+        let scatter = if phase <= 3 { 1.0 } else { 2.25 };
+        let mut chosen: Option<[i32; 3]> = None;
+        for attempt in 0..40u64 {
+            let s1 = rnd01(rnd ^ attempt.wrapping_mul(0x9e3779b97f4a7c15));
+            let s2 = rnd01(rnd.rotate_left(17) ^ attempt.wrapping_mul(0xbf58476d1ce4e5b9));
+            let s3 = rnd01(rnd.rotate_left(33) ^ attempt.wrapping_mul(0x94d049bb133111eb));
+            let u = s1 * 2.0 - 1.0;
+            let th = s2 * std::f64::consts::TAU;
+            let sr = (1.0 - u*u).max(0.0).sqrt();
+            let off = if phase <= 3 {
+                [(s1*2.0-1.0).round() as i32, (s3*2.0-1.0).round() as i32, (s2*2.0-1.0).round() as i32]
+            } else {
+                [(sr*th.cos()*scatter * s3.sqrt()).round() as i32,
+                 (u*scatter * s3.sqrt()).round() as i32,
+                 (sr*th.sin()*scatter * s3.sqrt()).round() as i32]
+            };
+            let cand = [base[0]+off[0], base[1]+off[1], base[2]+off[2]];
+            if cand[1] <= -63 || cand[1] >= 319 { continue; }
+            if !level.is_loaded(host, cand) { continue; }
+            let Some(key) = level.block(host, cand) else { continue };
+            let name = key.id(host).to_string();
+            if cluster_blacklisted(&name, false) { continue; }
+            let exposed = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]].iter().any(|d| {
+                level.block(host, [cand[0]+d[0], cand[1]+d[1], cand[2]+d[2]])
+                    .map(|k| { let n = k.id(host); n.ends_with("air") || n.contains("water") || n.contains("lava")
+                        || n.contains("grass") || n.contains("flower") || n.contains("fern") || n.contains("snow")
+                        || n.contains("vine") || n.contains("torch") })
+                    .unwrap_or(false)
+            });
+            if exposed { chosen = Some(cand); break; }
+        }
+        let Some(center) = chosen else { next_cds[hi] = pickup_cd_for(phase, true, rnd); continue; };
+        let r1 = rnd01(rnd.rotate_left(7));
+        let radius = if phase <= 3 { 0.0 } else {
+            match phase {
+                4 => 1.0 + 0.125 * r1,
+                5 => 1.0 + 0.5 * r1,
+                6 => 1.0 + 0.75 * r1,
+                _ => 1.5 + 1.25 * r1,
+            }
+        };
+        let center_name = level.block(host, center).map(|k| k.id(host).to_string()).unwrap_or_else(|| "minecraft:stone".into());
+        if lock(&BLOCK_JOBS).len() >= MAX_BLOCK_JOBS { next_cds[hi] = pickup_cd_for(phase, false, rnd); continue; }
+        let candidates = if radius > 0.0 {
+            let mut v = sphere_positions(center, radius, true);
+            v.sort_by_key(|p| -p[1]);
+            v
+        } else {
+            vec![center]
+        };
+        let cpos = [center[0] as f64 + 0.5, center[1] as f64 + 0.5, center[2] as f64 + 0.5];
+        lock(&BLOCK_JOBS).push(BlockJob {
+            id, center: cpos, sample_name: center_name, head: hi as i8, candidates,
+            idx: 0, removed: 0, first_name: None, first_state: None, first_pos: [0; 3],
+            samples: Vec::new(), is_beam: true,
+        });
+        next_cds[hi] = pickup_cd_for(phase, true, rnd);
+    }
+    if touched {
+        if let Some(st) = lock(&STORMS).get_mut(&id) { st.pickup_cd = next_cds; }
+    }
+    0
+}
+
+/// 每 tick 驱动原版方块簇来源：
+/// - phase0..3 HunchbackClusterSource：间隔 max(1, 60 - round(consumed*0.00375))，
+///   multiClusters = phase1:3 / phase2:9 / phase3:18，半径 1；
+/// - phase4..7 DefaultClusterSource：每 40 tick 1 个半径 3.0/3.75/4.5/5.25 的簇；
+/// - SmallClusterSource：每 30/25/20/15 tick 生成 4/5/6/8 个半径 1 的簇。
+fn tick_cluster_sources(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [f64; 3],
+    id: u32,
+    phase: u8,
+    consumed: u64,
+    age: u64,
+) -> (u64, u64) {
+    let mut ready = 0u64;
+    {
+        let mut map = lock(&PENDING_CONSUMED);
+        if let Some(list) = map.get_mut(&id) {
+            let mut keep = Vec::with_capacity(list.len());
+            for (due, count) in list.drain(..) {
+                if due <= age { ready = ready.saturating_add(count); } else { keep.push((due, count)); }
+            }
+            *list = keep;
+        }
+    }
+    let mut removed_now = 0u64;
+    if phase <= 3 {
+        // 原版 HunchbackClusterSource：interval=max(1,60-round(consumed*0.00375))，
+        // 多簇 phase1=3/2=9/3=18，半径 1.0，仅排除 WITHER_STORM_BLOCK_BLACKLIST（不能套 small 黑名单）。
+        let interval = ((60.0 - consumed as f64 * 0.00375).round() as i64).max(1) as u64;
+        let search = (12.0 + (consumed as f64 * 0.00445).round()).min(48.0) as i32;
+        let multi = match phase { 1 => 3u64, 2 => 9, 3 => 18, _ => 1 };
+        // 多簇摊到多个 tick（每 tick 最多 1 次射线采样）；interval 太小时按每 tick 1 个持续补。
+        let slot = age % interval;
+        let per_slot = if interval >= multi { 1 } else { 1 };
+        if slot < multi.min(interval) {
+            let wave = age / interval;
+            let _ = per_slot;
+            removed_now += spawn_cluster(host, level, pos, id, age, wave * multi + slot, phase, search, 1.0, false);
+        } else if interval < multi {
+            // interval==1 时 slot 恒为 0，上面只生 1 个；保持每 tick 1 个即可。
+        }
+        // 原版 SmallClusterSource：phase<=3 每 64 tick 生成 1 个半径 1 的小簇，使用 SMALL_CLUSTER_BLACKLIST。
+        if age % 64 == 32 {
+            let search = (12.0 + (consumed as f64 * 0.00445).round()).min(48.0) as i32;
+            removed_now += spawn_cluster(host, level, pos, id, age, 100, phase, search, 1.0, true);
+        }
+    } else {
+        // 高阶段按用户要求：关闭风暴周围 360° 的 Default/Small 随机地面簇吸块，
+        // 所有地面方块只通过头部紫色牵引光束（beam_pickup_original）沿射线吸走。
+    }
+    (ready, removed_now)
+}
+
+fn has_command_block_tool_in_inventory(host: &mut dyn ServerHost, players: &[PlayerRef]) -> bool {
+    for p in players {
+        let Some(slots) = p.inventory_slots(host) else { continue };
+        for (_, stack) in slots {
+            let n = stack.item().id(host);
+            if n.contains("command_block_") || n.ends_with(":eye_of_the_storm") || n.ends_with(":formidi_blade") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn particles() -> Option<[ParticleKey; 4]> {
+    *lock(&PARTICLE_KEYS)
+}
+
+fn core_item_key() -> Option<ItemKey> {
+    *lock(&CORE_KEY)
+}
+
+fn play_sound(host: &mut dyn ServerHost, level: LevelRef, sound: &str, pos: [f64; 3], volume: f32, pitch: f32) {
+    let _ = level.play_sound(host, sound, pos, SoundSource::Hostile, volume, pitch);
+}
+
+/// 音乐类音效：走 Music 声道，受玩家的音乐音量条控制。
+fn play_music(host: &mut dyn ServerHost, level: LevelRef, sound: &str, pos: [f64; 3], volume: f32, pitch: f32) {
+    let _ = level.play_sound(host, sound, pos, SoundSource::Music, volume, pitch);
+}
+
+/// 方块类音效：走 Blocks 声道。
+fn play_block_sound(host: &mut dyn ServerHost, level: LevelRef, sound: &str, pos: [f64; 3], volume: f32, pitch: f32) {
+    let _ = level.play_sound(host, sound, pos, SoundSource::Blocks, volume, pitch);
+}
+
+
+/// 26.3 的 CustomName 走文本组件 NBT，纯字符串会被当成字面量原样显示。
+fn text_component(s: &str) -> Tag {
+    let mut c = Compound::new();
+    c.insert("text".into(), Tag::String(s.into()));
+    Tag::Compound(c)
+}
+
+fn summon_storm_core(host: &mut dyn ServerHost, storm_id: u32, pos: [f64; 3], dimension: &str) -> Option<u32> {
+    let mut nbt = Compound::new();
+    nbt.insert("CustomName".into(), text_component("风暴命令方块"));
+    nbt.insert("CustomNameVisible".into(), Tag::Byte(1));
+    let parent_tag = format!("ws_parent_{storm_id}");
+    nbt.insert("Tags".into(), Tag::List(vec![
+        Tag::String("ws_core".into()),
+        Tag::String(parent_tag.as_str().into()),
+    ]));
+    nbt.insert("NoAI".into(), Tag::Byte(1));
+    nbt.insert("Silent".into(), Tag::Byte(1));
+    nbt.insert("Glowing".into(), Tag::Byte(1));
+    nbt.insert("Invulnerable".into(), Tag::Byte(0));
+    nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
+    nbt.insert("Health".into(), Tag::Float(100.0f32.to_bits()));
+    let mut attr = Compound::new();
+    attr.insert("id".into(), Tag::String("minecraft:max_health".into()));
+    attr.insert("base".into(), Tag::Double(100.0f64.to_bits()));
+    attr.insert("modifiers".into(), Tag::List(vec![]));
+    nbt.insert("Attributes".into(), Tag::List(vec![Tag::Compound(attr)]));
+    nbt.insert("NoGravity".into(), Tag::Byte(1));
+    let cp = pos;
+    let core_id = host.summon(dimension, "minecraft:husk", cp, nbt)?;
+    // 原版腹腔核心是命令方块本体：用无重力命令方块矿车作可见模型，实际伤害载体是隐形 husk。
+    let mut vis = Compound::new();
+    let vis_tag = format!("ws_core_vis_{storm_id}");
+    vis.insert("Tags".into(), Tag::List(vec![Tag::String(vis_tag.as_str().into())]));
+    vis.insert("NoGravity".into(), Tag::Byte(1));
+    vis.insert("Invulnerable".into(), Tag::Byte(1));
+    vis.insert("Silent".into(), Tag::Byte(1));
+    let _ = host.summon(dimension, "minecraft:command_block_minecart", cp, vis);
+    Some(core_id)
+}
+
+// ---------------------------------------------------------------------------
+// 原版 CWSM 4.2.1 凋零共生体（WitheredSymbiontEntity）
+// 独立实体 wither_storm:withered_symbiont：60 血 / 16 攻 / 45 追击 / 6 次法术后
+// 进入召唤阶段并转为可受击的 vulnerable 阶段；技能组与原版 10 个法术对应。
+// 最终腹腔核心战按原版 BowelsBossFightStages 三波小怪，第二波结束刷半血非 Boss 冲锋共生体。
+// ---------------------------------------------------------------------------
+const SYMBIONT_TYPE: &str = "wither_storm:withered_symbiont";
+const SYMBIONT_MAX_HP: f32 = 60.0;
+const SYMBIONT_HALF_HP: f32 = 30.0;
+
+// 法术编号（与 cast 时长表对应）
+const SPELL_FANGS: u8 = 1;
+const SPELL_SHULKER: u8 = 2;
+const SPELL_ARROWS: u8 = 3;
+const SPELL_SMASH: u8 = 4;
+const SPELL_FIREBALLS: u8 = 5;
+const SPELL_SKULLS: u8 = 6;
+const SPELL_PULL: u8 = 7;
+const SPELL_THROW: u8 = 8;
+const SPELL_BOMBING: u8 = 9;
+const SPELL_PULSE: u8 = 10;
+
+fn spell_time(spell: u8) -> u16 {
+    match spell {
+        SPELL_FANGS => 20, SPELL_SHULKER => 80, SPELL_ARROWS => 120, SPELL_SMASH => 40,
+        SPELL_FIREBALLS => 120, SPELL_SKULLS => 220, SPELL_PULL => 240, SPELL_THROW => 240,
+        SPELL_BOMBING => 60, SPELL_PULSE => 160, _ => 20,
+    }
+}
+
+#[derive(Clone)]
+struct SymbiontState {
+    storm_id: u32,
+    /// 0 = ATTACKING（无敌），1 = SUMMONING，2 = VULNERABLE（可受击且原地僵直）
+    stage: u8,
+    stage_ticks: u32,
+    spells_used: u8,
+    spell_cd: u16,
+    casting: u8,
+    cast_left: u16,
+    target_id: Option<u32>,
+    non_boss: bool,
+    rush: bool,
+    half_limit: bool,
+    bar_id: Option<String>,
+    last_hp: f32,
+    summon_cd: u16,
+    summon_left: u8,
+    ambient_cd: u16,
+    added_bar_players: u64,
+}
+
+static SYMBIONTS: LazyLock<Mutex<HashMap<u32, SymbiontState>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SUM_NEXT_CHECK: LazyLock<Mutex<HashMap<u32, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn sym_nearest_player(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], max_dist: f64) -> Option<(u32, [f64; 3])> {
+    let dim = level.dimension_id().to_string();
+    let mut best: Option<(u32, [f64; 3], f64)> = None;
+    for p in level.online_players(host).unwrap_or_default() {
+        let pe = p.entity();
+        let Some(pp) = pe.position(host) else { continue };
+        if pe.level(host).map(|l| l.dimension_id().to_string() != dim).unwrap_or(true) { continue; }
+        let d = ((pp[0]-pos[0]).powi(2) + (pp[1]-pos[1]).powi(2) + (pp[2]-pos[2]).powi(2)).sqrt();
+        if d <= max_dist && best.map(|(_,_,bd)| d < bd).unwrap_or(true) {
+            best = Some((pe.id(), pp, d));
+        }
+    }
+    best.map(|(id, p, _)| (id, p))
+}
+
+fn sym_add_players_to_bar(host: &mut dyn ServerHost, bar_id: &str, level: LevelRef) {
+    let players: Vec<PlayerRef> = level.online_players(host).unwrap_or_default();
+    if let Some(bar) = host.boss_bar(bar_id) {
+        for p in players { let _ = bar.add_player(host, p); }
+    }
+}
+
+fn sym_ensure_bar(host: &mut dyn ServerHost, sid: u32, storm_id: u32, level: LevelRef) -> Option<String> {
+    let bar_id = format!("wither_storm:sym_{sid}");
+    let bar = match host.boss_bar(&bar_id) {
+        Some(b) => b,
+        None => match host.create_boss_bar(&bar_id, Text::literal("凋零共生体")) {
+            Ok(Some(b)) => b,
+            _ => return None,
+        },
+    };
+    let _ = bar.set_color(host, BossBarColor::Purple);
+    let _ = bar.set_overlay(host, BossBarOverlay::Progress);
+    let _ = bar.set_darken_screen(host, false);
+    let _ = bar.set_play_boss_music(host, false);
+    let _ = bar.set_create_world_fog(host, false);
+    let _ = bar.set_name(host, Text::literal(if storm_id == 0 { "凋零共生体" } else { "凋零共生体" }));
+    sym_add_players_to_bar(host, &bar_id, level);
+    Some(bar_id)
+}
+
+/// 召唤一只真正的原版凋零共生体实体。
+fn spawn_symbiont(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    dim: &str,
+    pos: [f64; 3],
+    storm_id: u32,
+    non_boss: bool,
+    rush: bool,
+) -> Option<u32> {
+    let mut nbt = Compound::new();
+    nbt.insert("CustomName".into(), text_component("凋零共生体"));
+    nbt.insert("CustomNameVisible".into(), Tag::Byte(1));
+    nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
+    nbt.insert("Invulnerable".into(), Tag::Byte(1));
+    let mut tags = vec![Tag::String("ws_symbiont".into())];
+    if storm_id != 0 { let pt = format!("ws_parent_{storm_id}"); tags.push(Tag::String(pt.as_str().into())); }
+    if non_boss { tags.push(Tag::String("ws_symbiont_nb".into())); }
+    if rush { tags.push(Tag::String("ws_symbiont_rush".into())); }
+    nbt.insert("Tags".into(), Tag::List(tags));
+    let sid = host.summon(dim, SYMBIONT_TYPE, pos, nbt)?;
+    let max_hp = if non_boss { SYMBIONT_HALF_HP } else { SYMBIONT_MAX_HP };
+    if let Some(ent) = host.entity(sid) {
+        if let Some(l) = host.living(ent) {
+            let _ = l.set_attribute_base(host, "minecraft:max_health", max_hp as f64);
+            let _ = l.set_attribute_base(host, "minecraft:attack_damage", 16.0);
+            let _ = l.set_attribute_base(host, "minecraft:follow_range", 45.0);
+            let _ = l.set_attribute_base(host, "minecraft:movement_speed", if rush { 0.22 } else { 0.15 });
+            let _ = l.set_attribute_base(host, "minecraft:knockback_resistance", 0.6);
+            let _ = l.set_health(host, max_hp);
+        }
+    }
+    let now = *lock(&TICK_COUNTER);
+    let seed = rnd64(now ^ (sid as u64).wrapping_mul(0x9e3779b97f4a7c15));
+    let bar_id = if non_boss { None } else { sym_ensure_bar(host, sid, storm_id, level) };
+    let st = SymbiontState {
+        storm_id, stage: 0, stage_ticks: 0, spells_used: 0,
+        spell_cd: if rush { 60 + (seed % 60) as u16 } else { 100 + (seed % 120) as u16 },
+        casting: 0, cast_left: 0, target_id: None, non_boss, rush,
+        half_limit: !non_boss, bar_id, last_hp: max_hp,
+        summon_cd: 0, summon_left: 0, ambient_cd: 50 + (seed % 80) as u16, added_bar_players: 0,
+    };
+    lock(&SYMBIONTS).insert(sid, st);
+    play_sound(host, level, "wither_storm:withered_symbiont_spawn", [pos[0], pos[1] + 1.5, pos[2]], 2.5, if non_boss { 1.15 } else { 0.9 });
+    send_particles(host, level, 1, [pos[0], pos[1] + 1.5, pos[2]], [0.8, 1.2, 0.8], 0.25, 30);
+    Some(sid)
+}
+
+fn sym_projectile(
+    host: &mut dyn ServerHost,
+    dim: &str,
+    kind: &str,
+    from: [f64; 3],
+    target: [f64; 3],
+    speed: f64,
+    blue: bool,
+    extra_damage: Option<f64>,
+) {
+    let mut v = [target[0]-from[0], target[1]-from[1], target[2]-from[2]];
+    let len = (v[0]*v[0]+v[1]*v[1]+v[2]*v[2]).sqrt().max(0.001);
+    v = [v[0]/len*speed, v[1]/len*speed, v[2]/len*speed];
+    let mut nbt = Compound::new();
+    nbt.insert("Motion".into(), Tag::List(vec![
+        Tag::Double(v[0].to_bits()), Tag::Double(v[1].to_bits()), Tag::Double(v[2].to_bits()),
+    ]));
+    if kind.contains("wither_skull") && blue { nbt.insert("Dangerous".into(), Tag::Byte(1)); }
+    if let Some(d) = extra_damage { nbt.insert("damage".into(), Tag::Double(d.to_bits())); }
+    nbt.insert("Tags".into(), Tag::List(vec![Tag::String("ws_symbiont_proj".into())]));
+    let _ = host.summon(dim, kind, from, nbt);
+}
+
+/// 释放一个共生体法术（对应原版 WitheredSymbiontSpellTypes 的 10 个技能）。
+fn cast_symbiont_spell(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    sid: u32,
+    spell: u8,
+    target_id: Option<u32>,
+) {
+    let Some(boss) = host.entity(sid) else { return };
+    let Some(bpos) = boss.position(host) else { return };
+    let dim = level.dimension_id().to_string();
+    let tinfo = target_id.and_then(|tid| host.entity(tid).and_then(|t| t.position(host).map(|p| (tid, p))));
+    let target = tinfo.or_else(|| sym_nearest_player(host, level, bpos, 45.0));
+    let eye = [bpos[0], bpos[1] + 2.0 * 1.8, bpos[2]];
+    let Some((tid, tpos)) = target else { return };
+    let taim = [tpos[0], tpos[1] + 1.0, tpos[2]];
+    let flat = ((tpos[0]-bpos[0]).powi(2) + (tpos[2]-bpos[2]).powi(2)).sqrt().max(0.01);
+    match spell {
+        SPELL_FANGS => {
+            if let Some(t) = host.entity(tid) {
+                let _ = t.hurt(host, "minecraft:magic", 8.0, Some(boss), Some(boss));
+            }
+            send_particles(host, level, 1, [tpos[0], tpos[1]+0.2, tpos[2]], [0.7, 0.2, 0.7], 0.15, 18);
+            play_sound(host, level, "minecraft:entity.evoker_fangs.attack", tpos, 1.5, 1.0);
+        }
+        SPELL_SHULKER => {
+            if let Some(t) = host.entity(tid) {
+                let _ = t.hurt(host, "minecraft:magic", 6.0, Some(boss), Some(boss));
+                if let Some(k) = host.effect_key("minecraft:slowness") {
+                    let _ = host.living(t).map(|l| l.add_effect(host, &ActiveEffect::new(k, 100, 1, false, true, true)));
+                }
+            }
+            send_particles(host, level, 0, taim, [0.5, 0.6, 0.5], 0.25, 16);
+            play_sound(host, level, "minecraft:entity.shulker_bullet.hit", taim, 1.5, 1.0);
+        }
+        SPELL_ARROWS => {
+            for i in 0..8 {
+                let a = i as f64 * std::f64::consts::TAU / 8.0;
+                let from = [bpos[0] + a.cos() * 1.6, bpos[1] + 2.2 + (i % 2) as f64 * 0.5, bpos[2] + a.sin() * 1.6];
+                let off = [tpos[0] + (i as f64 - 3.5) * 0.28, tpos[1] + 1.0, tpos[2] + ((i * 3) % 5) as f64 * 0.2 - 0.4];
+                sym_projectile(host, &dim, "minecraft:arrow", from, off, 1.65, false, Some(4.0));
+            }
+            play_sound(host, level, "minecraft:entity.arrow.shoot", eye, 2.0, 1.0);
+        }
+        SPELL_SMASH => {
+            if flat < 16.0 {
+                let _ = boss.set_velocity(host, [(tpos[0]-bpos[0])/flat * 1.0, 0.55, (tpos[2]-bpos[2])/flat * 1.0]);
+                if let Some(t) = host.entity(tid) {
+                    let _ = t.hurt(host, "minecraft:explosion", 10.0, Some(boss), Some(boss));
+                    let _ = t.set_velocity(host, [(tpos[0]-bpos[0])/flat * 0.8, 0.45, (tpos[2]-bpos[2])/flat * 0.8]);
+                }
+                play_sound(host, level, "minecraft:entity.generic.explode", [bpos[0], bpos[1]+0.5, bpos[2]], 2.5, 0.8);
+                send_particles(host, level, 1, [bpos[0], bpos[1]+0.3, bpos[2]], [1.2, 0.5, 1.2], 0.35, 25);
+            }
+        }
+        SPELL_FIREBALLS => {
+            for i in 0..3 {
+                let spread = (i as f64 - 1.0) * 0.8;
+                let from = [eye[0] + spread * 0.4, eye[1] + i as f64 * 0.15, eye[2] - spread * 0.4];
+                sym_projectile(host, &dim, "minecraft:small_fireball", from, [taim[0] + spread, taim[1], taim[2] + spread * 0.6], 1.2, false, None);
+            }
+            play_sound(host, level, "minecraft:entity.blaze.shoot", eye, 2.0, 0.9);
+        }
+        SPELL_SKULLS => {
+            for i in 0..4 {
+                let spread = (i as f64 - 1.5) * 0.75;
+                let from = [eye[0] + spread * 0.6, eye[1] + (i % 2) as f64 * 0.4, eye[2]];
+                sym_projectile(host, &dim, "minecraft:wither_skull", from, [taim[0] + spread, taim[1], taim[2] + spread * 0.4], 1.25, i % 2 == 1, None);
+            }
+            play_sound(host, level, "wither_storm:wither_storm_shoot", eye, 3.0, 0.85);
+        }
+        SPELL_PULL => {
+            let dx = (bpos[0]-tpos[0])/flat;
+            let dz = (bpos[2]-tpos[2])/flat;
+            if let Some(t) = host.entity(tid) {
+                let _ = t.set_velocity(host, [dx * 1.15, 0.38, dz * 1.15]);
+            }
+            play_sound(host, level, "wither_storm:withered_symbiont_pull", eye, 2.5, 1.0);
+            send_particles(host, level, 0, taim, [0.4, 0.6, 0.4], 0.1, 18);
+        }
+        SPELL_THROW => {
+            let players: Vec<(u32, [f64; 3])> = level.online_players(host).unwrap_or_default().iter().filter_map(|p| {
+                let e = p.entity(); let pp = e.position(host)?;
+                let d2 = (pp[0]-bpos[0]).powi(2) + (pp[2]-bpos[2]).powi(2);
+                if d2 < 12.0 * 12.0 { Some((e.id(), pp)) } else { None }
+            }).collect();
+            for (pid, pp) in players {
+                if let Some(pe) = host.entity(pid) {
+                    let dx = pp[0]-bpos[0]; let dz = pp[2]-bpos[2];
+                    let dl = (dx*dx+dz*dz).sqrt().max(0.5);
+                    let _ = pe.set_velocity(host, [dx/dl * 1.1, 0.85, dz/dl * 1.1]);
+                    let _ = pe.hurt(host, "minecraft:magic", 3.0, Some(boss), Some(boss));
+                }
+            }
+            play_sound(host, level, "wither_storm:withered_symbiont_launch_mob", eye, 2.5, 1.0);
+        }
+        SPELL_BOMBING => {
+            for i in 0..5 {
+                let a = i as f64 * 0.9;
+                let from = [taim[0] + a.cos() * 2.0, taim[1] + 6.0, taim[2] + a.sin() * 2.0];
+                let off = [taim[0] + a.sin() * 1.0, taim[1], taim[2] + a.cos() * 1.0];
+                sym_projectile(host, &dim, "minecraft:small_fireball", from, off, 1.0, false, None);
+            }
+            play_sound(host, level, "minecraft:entity.blaze.shoot", eye, 2.0, 0.7);
+        }
+        SPELL_PULSE => {
+            let players: Vec<(u32, [f64; 3])> = level.online_players(host).unwrap_or_default().iter().filter_map(|p| {
+                let e = p.entity(); let pp = e.position(host)?;
+                if (pp[0]-bpos[0]).powi(2)+(pp[1]-bpos[1]).powi(2)+(pp[2]-bpos[2]).powi(2) < 10.0*10.0 { Some((e.id(), pp)) } else { None }
+            }).collect();
+            for (pid, pp) in players {
+                if let Some(pe) = host.entity(pid) {
+                    let dx = pp[0]-bpos[0]; let dz = pp[2]-bpos[2];
+                    let dl = (dx*dx+dz*dz).sqrt().max(0.5);
+                    let _ = pe.set_velocity(host, [dx/dl * 1.2, 0.4, dz/dl * 1.2]);
+                    let _ = pe.hurt(host, "minecraft:magic", 6.0, Some(boss), Some(boss));
+                }
+            }
+            play_sound(host, level, "minecraft:entity.generic.explode", bpos, 2.0, 0.7);
+            send_particles(host, level, 0, [bpos[0], bpos[1]+1.0, bpos[2]], [2.2, 1.2, 2.2], 0.35, 35);
+        }
+        _ => {}
+    }
+}
+
+fn sym_summon_adds(host: &mut dyn ServerHost, level: LevelRef, sid: u32, storm_id: u32) {
+    let Some(boss) = host.entity(sid) else { return };
+    let Some(pos) = boss.position(host) else { return };
+    let dim = level.dimension_id().to_string();
+    let existing = level.all_entities(host).map(|ents| ents.iter().filter(|e| {
+        e.tags(host).map(|t| t.iter().any(|x| x == "ws_symbiont_add")).unwrap_or(false)
+    }).count()).unwrap_or(0);
+    if existing >= 8 { return; }
+    let n = existing as u64;
+    let kind = ["minecraft:zombie", "minecraft:skeleton", "minecraft:spider"][(n as usize) % 3];
+    let a = n as f64 * 2.1 + 0.6;
+    let sp = [pos[0] + a.cos() * 4.0, pos[1], pos[2] + a.sin() * 4.0];
+    let mut nbt = Compound::new();
+    let mut tags = vec![Tag::String("ws_symbiont_add".into())];
+    if storm_id != 0 { let pt = format!("ws_parent_{storm_id}"); tags.push(Tag::String(pt.as_str().into())); }
+    nbt.insert("Tags".into(), Tag::List(tags));
+    nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
+    if let Some(eid) = host.summon(&dim, kind, sp, nbt) {
+        if let Some(ent) = host.entity(eid) {
+            if let Some(l) = host.living(ent) {
+                let _ = l.set_attribute_base(host, "minecraft:max_health", 24.0);
+                let _ = l.set_health(host, 24.0);
+            }
+        }
+        send_particles(host, level, 0, [sp[0], sp[1]+1.0, sp[2]], [0.5, 0.8, 0.5], 0.2, 14);
+    }
+}
+
+fn sym_enter_vulnerable(host: &mut dyn ServerHost, ent: EntityRef, level: LevelRef, sid: u32) {
+    let _ = ent.set_invulnerable(host, false);
+    if let Some(pos) = ent.position(host) {
+        play_sound(host, level, "wither_storm:withered_symbiont_power_down", [pos[0], pos[1]+1.5, pos[2]], 2.5, 0.85);
+        send_particles(host, level, 1, [pos[0], pos[1]+1.0, pos[2]], [0.8, 1.0, 0.8], 0.2, 24);
+    }
+    let _ = sid;
+}
+
+fn sym_enter_attacking(host: &mut dyn ServerHost, ent: EntityRef, level: LevelRef) {
+    let _ = ent.set_invulnerable(host, true);
+    if let Some(pos) = ent.position(host) {
+        play_sound(host, level, "wither_storm:withered_symbiont_prepare_spell", [pos[0], pos[1]+1.5, pos[2]], 2.5, 0.8);
+    }
+}
+
+fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
+    let Some(ent) = host.entity(sid) else {
+        let st = lock(&SYMBIONTS).remove(&sid);
+        if let Some(bar_id) = st.and_then(|s| s.bar_id) {
+            if let Some(bar) = host.boss_bar(&bar_id) { let _ = bar.remove(host); }
+        }
+        return;
+    };
+    let Some(pos) = ent.position(host) else { return };
+    let Some(level) = ent.level(host) else { return };
+    let Some(snap) = lock(&SYMBIONTS).get(&sid).cloned() else { return };
+    let hp = host.living(ent).and_then(|l| l.health(host)).unwrap_or(snap.last_hp);
+    if hp <= 0.0 { return; }
+    let max_hp = host.living(ent).and_then(|l| l.max_health(host)).unwrap_or(if snap.non_boss { SYMBIONT_HALF_HP } else { SYMBIONT_MAX_HP });
+    let mut st = snap.clone();
+    st.last_hp = hp;
+    let bar_id = st.bar_id.clone();
+    if let Some(ref bid) = bar_id {
+        if now % 10 == 0 {
+            if let Some(bar) = host.boss_bar(bid) {
+                let _ = bar.set_max(host, max_hp.ceil().max(1.0) as i32);
+                let _ = bar.set_value(host, hp.ceil().max(0.0) as i32);
+            }
+            sym_add_players_to_bar(host, bid, level);
+        }
+    }
+    let target = sym_nearest_player(host, level, pos, 45.0);
+    st.target_id = target.map(|(tid, _)| tid);
+
+    // 环境音
+    st.ambient_cd = st.ambient_cd.saturating_sub(1);
+    if st.ambient_cd == 0 {
+        let r = rnd64(now ^ (sid as u64) << 7);
+        st.ambient_cd = 140 + (r % 180) as u16;
+        play_sound(host, level, "wither_storm:withered_symbiont_ambient", [pos[0], pos[1]+2.0, pos[2]], 2.0, 0.85 + (r % 30) as f32 * 0.01);
+    }
+
+    if st.stage == 0 {
+        if st.spell_cd > 0 { st.spell_cd -= 1; }
+        if st.casting != 0 {
+            if st.cast_left > 0 { st.cast_left -= 1; }
+            // PulseSpell 的保护期：施法期间持续推开 6 格内实体。
+            if st.casting == SPELL_PULSE && st.cast_left > 0 && now % 2 == 0 {
+                let players: Vec<(u32, [f64; 3])> = level.online_players(host).unwrap_or_default().iter().filter_map(|p| {
+                    let e = p.entity(); let pp = e.position(host)?;
+                    let d2 = (pp[0]-pos[0]).powi(2)+(pp[1]-pos[1]).powi(2)+(pp[2]-pos[2]).powi(2);
+                    if d2 < 6.0*6.0 { Some((e.id(), pp)) } else { None }
+                }).collect();
+                for (pid, pp) in players {
+                    if let Some(pe) = host.entity(pid) {
+                        let dx = pp[0]-pos[0]; let dz = pp[2]-pos[2];
+                        let dl = (dx*dx+dz*dz).sqrt().max(0.5);
+                        let _ = pe.set_velocity(host, [dx/dl * 0.55, 0.2, dz/dl * 0.55]);
+                    }
+                }
+            }
+            if st.cast_left == 0 {
+                let spell = st.casting;
+                st.casting = 0;
+                cast_symbiont_spell(host, level, sid, spell, st.target_id);
+                st.spells_used = st.spells_used.saturating_add(1);
+                // 原版 setAndCastSpell：施法后若血量已到半血以下，解除半血锁（非最终波 Boss 模式）。
+                if st.half_limit && hp <= max_hp * 0.5 {
+                    st.half_limit = false;
+                }
+                let r = rnd64(now ^ (sid as u64).wrapping_mul(0x51ed));
+                st.spell_cd = if st.rush { 100 + (r % 100) as u16 } else { 200 + (r % 200) as u16 };
+                play_sound(host, level, "wither_storm:withered_symbiont_cast_spell", [pos[0], pos[1]+2.0, pos[2]], 2.5, 1.0);
+            }
+        } else if st.spell_cd == 0 && target.is_some() {
+            let r = rnd64(now.wrapping_mul(3) ^ (sid as u64).wrapping_mul(0x9e37));
+            let spell = match r % 10 { 0 => SPELL_FANGS, 1 => SPELL_SHULKER, 2 => SPELL_ARROWS, 3 => SPELL_SMASH, 4 => SPELL_FIREBALLS, 5 => SPELL_SKULLS, 6 => SPELL_PULL, 7 => SPELL_THROW, 8 => SPELL_BOMBING, _ => SPELL_PULSE };
+            st.casting = spell;
+            st.cast_left = spell_time(spell);
+            play_sound(host, level, "wither_storm:withered_symbiont_prepare_spell", [pos[0], pos[1]+2.0, pos[2]], 2.5, 1.0);
+        }
+        // 六次法术后进入召唤/易伤循环
+        if st.casting == 0 && st.spells_used > 6 {
+            if st.non_boss {
+                st.stage = 2; st.stage_ticks = 0;
+                st.half_limit = false;
+                sym_enter_vulnerable(host, ent, level, sid);
+            } else {
+                st.stage = 1; st.stage_ticks = 0; st.summon_left = 4; st.summon_cd = 0;
+            }
+        }
+        if now % 20 == 0 { let _ = ent.set_invulnerable(host, true); }
+    } else if st.stage == 1 {
+        let _ = ent.set_invulnerable(host, true);
+        st.stage_ticks += 1;
+        if st.summon_cd == 0 && st.summon_left > 0 {
+            sym_summon_adds(host, level, sid, st.storm_id);
+            st.summon_left -= 1;
+            st.summon_cd = 14;
+        } else if st.summon_cd > 0 { st.summon_cd -= 1; }
+        if st.stage_ticks >= 70 {
+            st.stage = 2; st.stage_ticks = 0;
+            st.half_limit = false;
+            sym_enter_vulnerable(host, ent, level, sid);
+        }
+    } else {
+        // VULNERABLE：原地僵直、可受击 4800 tick；到期回到攻击循环。
+        st.stage_ticks += 1;
+        let _ = ent.set_invulnerable(host, false);
+        if now % 10 == 0 {
+            if let Some(k) = host.effect_key("minecraft:slowness") {
+                if let Some(l) = host.living(ent) { let _ = l.add_effect(host, &ActiveEffect::new(k, 25, 255, false, false, true)); }
+            }
+        }
+        let _ = ent.set_velocity(host, [0.0, -0.08, 0.0]);
+        if st.stage_ticks >= 4800 {
+            st.stage = 0; st.stage_ticks = 0; st.spells_used = 0; st.spell_cd = 80;
+            sym_enter_attacking(host, ent, level);
+        }
+    }
+
+    // 写回状态；若实体在回调期间已死亡移除，不要复活记录。
+    let mut map = lock(&SYMBIONTS);
+    if let Some(slot) = map.get_mut(&sid) { *slot = st; }
+}
+
+fn adopt_symbionts(host: &mut dyn ServerHost, now: u64) {
+    let storm_ids: Vec<u32> = lock(&STORMS).keys().copied().collect();
+    let mut dims: Vec<(LevelRef, String)> = Vec::new();
+    if storm_ids.is_empty() {
+        if now % 200 != 0 { return; }
+        // 无风暴时也允许 /summon 的共生体被接管（只扫描在线玩家所在维度，不强行加载区块）。
+        if let Some(p) = host.players().server_players().first().copied() {
+            if let Some(lv) = p.entity().level(host) {
+                let d = lv.dimension_id().to_string();
+                dims.push((lv, d));
+            }
+        }
+    }
+    for id in &storm_ids {
+        if let Some(ent) = host.entity(*id) {
+            if let Some(lv) = ent.level(host) {
+                let d = lv.dimension_id().to_string();
+                if !dims.iter().any(|(_, x)| x == &d) { dims.push((lv, d)); }
+            }
+        }
+        if let Some(cid) = lock(&STORMS).get(id).and_then(|s| s.core_id) {
+            if let Some(core) = host.entity(cid) {
+                if let Some(lv) = core.level(host) {
+                    let d = lv.dimension_id().to_string();
+                    if !dims.iter().any(|(_, x)| x == &d) { dims.push((lv, d)); }
+                }
+            }
+        }
+    }
+    for (level, _) in dims {
+        let Some(ents) = level.all_entities(host) else { continue };
+        for e in ents {
+            if lock(&SYMBIONTS).contains_key(&e.id()) { continue; }
+            let Some(tags) = e.tags(host) else { continue };
+            if !tags.iter().any(|t| t == "ws_symbiont") { continue; }
+            let storm_id = tags.iter().find_map(|t| t.strip_prefix("ws_parent_").and_then(|s| s.parse::<u32>().ok())).unwrap_or(0);
+            let non_boss = tags.iter().any(|t| t == "ws_symbiont_nb");
+            let rush = tags.iter().any(|t| t == "ws_symbiont_rush");
+            let hp = host.living(e).and_then(|l| l.health(host)).unwrap_or(if non_boss { SYMBIONT_HALF_HP } else { SYMBIONT_MAX_HP });
+            let max_hp = if non_boss { SYMBIONT_HALF_HP } else { SYMBIONT_MAX_HP };
+            let bar_id = if non_boss { None } else { sym_ensure_bar(host, e.id(), storm_id, level) };
+            let seed = rnd64(now ^ (e.id() as u64).wrapping_mul(0x9e37));
+            lock(&SYMBIONTS).insert(e.id(), SymbiontState {
+                storm_id, stage: 0, stage_ticks: 0, spells_used: 0,
+                spell_cd: 80 + (seed % 100) as u16, casting: 0, cast_left: 0, target_id: None,
+                non_boss, rush, half_limit: !non_boss && hp > SYMBIONT_HALF_HP + 0.01,
+                bar_id, last_hp: hp, summon_cd: 0, summon_left: 0,
+                ambient_cd: 80 + (seed % 80) as u16, added_bar_players: 0,
+            });
+            let _ = max_hp;
+        }
+    }
+}
+
+/// 原版 SymbiontSummoningManager：风暴达到阶段 5 末段（consumed ≥ 351400）后，
+/// 若附近没有共生体则约每 60~180 秒检查一次，召唤后在 10~20 分钟内不再召唤。
+fn tick_symbiont_summon_manager(host: &mut dyn ServerHost, now: u64) {
+    let storm_ids: Vec<u32> = lock(&STORMS).keys().copied().collect();
+    for sid in storm_ids {
+        let Some((stage, consumed, dying)) = lock(&STORMS).get(&sid).map(|s| (s.stage, s.consumed, s.dying)) else { continue };
+        if stage < 13 || consumed < 351400 || dying { continue; }
+        if lock(&SYMBIONTS).values().any(|s| s.storm_id == sid) { continue; }
+        let due = { let mut m = lock(&SUM_NEXT_CHECK); let v = m.entry(sid).or_insert_with(|| now + 1200 + (rnd64(now ^ sid as u64) % 2400)); *v };
+        if now < due { continue; }
+        let Some(storm) = host.entity(sid) else { continue };
+        let Some(level) = storm.level(host) else { continue };
+        let Some(spos) = storm.position(host) else { continue };
+        let dim = level.dimension_id().to_string();
+        // 不在未加载区块强制加载；找最近的玩家作为方向/落点参考。
+        let Some((_pid, ppos)) = sym_nearest_player(host, level, spos, 256.0) else {
+            lock(&SUM_NEXT_CHECK).insert(sid, now + 1200);
+            continue;
+        };
+        let dx = ppos[0] - spos[0]; let dz = ppos[2] - spos[2];
+        let dl = (dx*dx+dz*dz).sqrt().max(0.01);
+        let x = spos[0] + dx/dl * 30.0;
+        let z = spos[2] + dz/dl * 30.0;
+        let ix = x.floor() as i32; let iz = z.floor() as i32; let iy = ppos[1].floor() as i32;
+        if !level.is_loaded(host, [ix, iy, iz]) {
+            lock(&SUM_NEXT_CHECK).insert(sid, now + 600);
+            continue;
+        }
+        let gy = surface_y(host, level, ix, iz, iy).map(|y| y as f64 + 1.0).unwrap_or(ppos[1] + 0.2);
+        let spawn_pos = [ix as f64 + 0.5, gy, iz as f64 + 0.5];
+        if spawn_symbiont(host, level, &dim, spawn_pos, sid, false, false).is_some() {
+            play_sound(host, level, "wither_storm:withered_symbiont_summon", [spos[0], spos[1]+20.0, spos[2]], 5.0, 0.8);
+            for p in level.online_players(host).unwrap_or_default() {
+                let _ = p.action_bar(host, Text::literal("风暴深处传来嘶吼：一只凋零共生体在附近苏醒了！"));
+            }
+            let r = rnd64(now ^ (sid as u64).wrapping_mul(17));
+            lock(&SUM_NEXT_CHECK).insert(sid, now + 12000 + (r % 12000));
+        } else {
+            lock(&SUM_NEXT_CHECK).insert(sid, now + 1200);
+        }
+    }
+}
+
+fn tick_symbionts(host: &mut dyn ServerHost, now: u64) {
+    // 没有共生体时每 tick 只做一次轻量空判断；周期任务（召唤检查/孤儿血条/接管扫描）都在 20 的倍数执行。
+    if now % 20 != 0 && lock(&SYMBIONTS).is_empty() { return; }
+    if now % 200 == 0 && (lock(&SYMBIONTS).is_empty() || now % 600 == 0) {
+        adopt_symbionts(host, now);
+    }
+    let ids: Vec<u32> = lock(&SYMBIONTS).keys().copied().collect();
+    for sid in ids { tick_symbiont_one(host, sid, now); }
+    if now % 200 == 0 {
+        // 清理存档里残留、但对应实体已不存在的共生体 Boss 条。
+        for bar in host.boss_bars() {
+            if let Some(id) = bar.id(host) {
+                if let Some(rest) = id.strip_prefix("wither_storm:sym_") {
+                    let sid = rest.parse::<u32>().unwrap_or(0);
+                    if sid == 0 || host.entity(sid).is_none() {
+                        let _ = bar.remove(host);
+                    }
+                }
+            }
+        }
+    }
+    if now % 20 == 0 { tick_symbiont_summon_manager(host, now); }
+}
+
+// ---------------------------------------------------------------------------
+// 原版 BowelsBossFightStages：腹腔核心战三波凋零病小怪，第二波结束出共生体
+// ---------------------------------------------------------------------------
+#[derive(Clone)]
+struct CoreFight {
+    wave: u8,
+    ticks: u16,
+    spawned: u8,
+    symbiote_spawned: bool,
+}
+static CORE_FIGHTS: LazyLock<Mutex<HashMap<u32, CoreFight>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn spawn_core_wave_mob(host: &mut dyn ServerHost, level: LevelRef, core_pos: [f64; 3], storm_id: u32, wave: u8, seq: u8) {
+    let dim = level.dimension_id().to_string();
+    let kinds = ["minecraft:zombie", "minecraft:skeleton", "minecraft:spider", "minecraft:creeper", "minecraft:pillager", "minecraft:vindicator"];
+    let kind = kinds[(seq as usize + wave as usize * 2) % kinds.len()];
+    let a = seq as f64 * 1.7 + wave as f64 * 0.9;
+    let x = (core_pos[0] + a.cos() * 8.0).floor() as i32;
+    let z = (core_pos[2] + a.sin() * 8.0).floor() as i32;
+    let iy = core_pos[1].floor() as i32;
+    let y = surface_y(host, level, x, z, iy).map(|v| v as f64 + 1.0).unwrap_or(core_pos[1] + 0.5);
+    let bonus = match wave { 1 => 2.0, 2 => 4.0, _ => 8.0 };
+    let mut nbt = Compound::new();
+    let mut tags = vec![Tag::String("ws_core_mob".into()), Tag::String("ws_sickened".into())];
+    if storm_id != 0 { let pt = format!("ws_parent_{storm_id}"); tags.push(Tag::String(pt.as_str().into())); }
+    nbt.insert("Tags".into(), Tag::List(tags));
+    nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
+    if let Some(eid) = host.summon(&dim, kind, [x as f64 + 0.5, y, z as f64 + 0.5], nbt) {
+        if let Some(ent) = host.entity(eid) {
+            if let Some(l) = host.living(ent) {
+                let base = if kind.ends_with("spider") { 16.0 } else if kind.ends_with("creeper") { 20.0 } else { 20.0 };
+                let hp = base + bonus;
+                let _ = l.set_attribute_base(host, "minecraft:max_health", hp as f64);
+                let _ = l.set_health(host, hp);
+                if let Some(k) = host.effect_key("minecraft:glowing") {
+                    let _ = l.add_effect(host, &ActiveEffect::new(k, 600, 0, false, true, true));
+                }
+            }
+        }
+        send_particles(host, level, 1, [x as f64 + 0.5, y + 0.6, z as f64 + 0.5], [0.5, 0.7, 0.5], 0.15, 10);
+    }
+}
+
+fn tick_core_fight(host: &mut dyn ServerHost, storm_id: u32, core_id: u32) {
+    let Some(core) = host.entity(core_id) else {
+        lock(&CORE_FIGHTS).remove(&storm_id);
+        return;
+    };
+    let Some(level) = core.level(host) else { return };
+    let Some(cpos) = core.position(host) else { return };
+    let dim = level.dimension_id().to_string();
+    let mut f = match lock(&CORE_FIGHTS).get(&storm_id).cloned() {
+        Some(f) => f,
+        None => { CoreFight { wave: 0, ticks: 0, spawned: 0, symbiote_spawned: false } }
+    };
+    if f.wave == 0 { f.wave = 1; f.ticks = 0; f.spawned = 0; }
+    f.ticks = f.ticks.saturating_add(1);
+    let dur: u16 = match f.wave { 1 | 2 => 100, 3 => 120, _ => 0 };
+    if dur > 0 {
+        let max_spawn: u8 = match f.wave { 1 => 12, 2 => 10, _ => 16 };
+        let interval: u16 = match f.wave { 1 => 8, 2 => 10, _ => 5 };
+        if f.ticks % interval == 1 && f.spawned < max_spawn {
+            spawn_core_wave_mob(host, level, cpos, storm_id, f.wave, f.spawned);
+            f.spawned = f.spawned.saturating_add(1);
+        }
+        if f.ticks >= dur {
+            if f.wave == 2 && !f.symbiote_spawned {
+                let x = (cpos[0] + 6.0).floor() as i32;
+                let z = cpos[2].floor() as i32;
+                let y = surface_y(host, level, x, z, cpos[1].floor() as i32).map(|v| v as f64 + 1.0).unwrap_or(cpos[1] + 0.5);
+                if spawn_symbiont(host, level, &dim, [x as f64 + 0.5, y, z as f64 + 0.5], storm_id, true, true).is_some() {
+                    f.symbiote_spawned = true;
+                    play_sound(host, level, "wither_storm:withered_symbiont_summon", [cpos[0], cpos[1]+2.0, cpos[2]], 5.0, 0.9);
+                    for p in level.online_players(host).unwrap_or_default() {
+                        let _ = p.action_bar(host, Text::literal("第二波疫病生物倒下——凋零共生体出现了！"));
+                    }
+                }
+            }
+            f.wave = f.wave.saturating_add(1);
+            f.ticks = 0;
+            f.spawned = 0;
+        }
+    }
+    lock(&CORE_FIGHTS).insert(storm_id, f);
+}
+
+
+fn send_particles(host: &mut dyn ServerHost, level: LevelRef, which: usize, at: [f64; 3], spread: [f64; 3], speed: f64, count: i32) {
+    let Some(keys) = particles() else { return };
+    let opts = ParticleOptions::simple(keys[which.min(2)]);
+    let _ = level.send_particles(host, &opts, None, at, spread, speed, count);
+}
+
+/// 原版方块碎裂粒子：吞噬方块时喷出被吃方块自身的碎屑。
+fn send_block_particles(host: &mut dyn ServerHost, level: LevelRef, at: [f64; 3], state: BlockState, count: i32) {
+    let Some(keys) = particles() else { return };
+    let opts = ParticleOptions::simple(keys[3]);
+    let _ = level.send_particles(host, &opts, Some(state), at, [0.35, 0.35, 0.35], 0.12, count);
+}
+
+/// Boss 条标题（原版凋灵 Boss 条直接取实体 CustomName，写入阶段名与序号）。
+fn stage_title(_stage: u8) -> String {
+    // 用户要求：命名牌和 Boss 条只显示“凋零风暴”，不再暴露内部视觉子阶段/进度。
+    "凋零风暴".to_string()
+}
+
+fn stage_title_progress(_stage: u8, _consumed: u64) -> String {
+    "凋零风暴".to_string()
+}
+
+fn stage_tag(stage: u8) -> String {
+    format!("ws_stage_{}", stage.min(STAGE_COUNT - 1))
+}
+
+fn set_stage_tag(host: &mut dyn ServerHost, ent: EntityRef, old: u8, new: u8) {
+    if old == new { return; }
+    let _ = ent.remove_tag(host, &stage_tag(old));
+    let _ = ent.add_tag(host, &stage_tag(new));
+}
+
+fn setup_boss_bar(_host: &mut dyn ServerHost, _bar_id: &str, _stage: u8, _players: &[PlayerRef]) {
+    // 本体是内容包自定义实体 wither_storm:wither_storm（模板凋灵自带 Boss 条：名字取实体显示名、紫色、进度样式、Boss 音乐），
+    // 血量也由实体属性同步；再自建一条会与它重复显示两条紫色血条，这里不再创建。
+}
+
+fn sync_client_initial(host: &mut dyn ServerHost, id: u32, stage: u8, level: LevelRef) {
+    if let Some(token) = lock(&SYNC_TOKEN).clone() {
+        let msg = format!("{id},{stage}");
+        if let Some(players) = level.online_players(host) {
+            for p in players {
+                let _ = token.send(host, p, &msg);
+            }
+        }
+    }
+}
+
+struct StormCore;
+
+#[mod_api::horizon_part]
+impl ItemPart for StormCore {
+    fn use_item(
+        &self,
+        host: HostSide<'_>,
+        event: &mut UseItemEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let HostSide::Server(host) = host else {
+            return Some(InteractionResult::Success);
+        };
+        let player = event.player;
+        let Some(player_ref) = host.player(player) else {
+            return Some(InteractionResult::Success);
+        };
+        let ent_id = player_ref.entity().id();
+        let now_tick = *lock(&TICK_COUNTER);
+        if let Some(until) = lock(&SUMMON_CD).get(&ent_id).copied()
+            && now_tick < until
+        {
+            let _ = player_ref.action_bar(
+                host,
+                Text::literal(format!("风暴核心冷却中（{} 秒）", (until - now_tick) / 20 + 1)),
+            );
+            return Some(InteractionResult::Success);
+        }
+        if now_tick.saturating_sub(*lock(&LAST_SUMMON)) < 40 {
+            return Some(InteractionResult::Success);
+        }
+        if lock(&STORMS).len() >= MAX_STORMS {
+            let _ = player_ref.action_bar(host, Text::literal("凋零风暴数量已达上限（2）"));
+            return Some(InteractionResult::Success);
+        }
+        let Some(feet) = player_ref.entity().position(host) else {
+            return Some(InteractionResult::Success);
+        };
+        let Some(level) = player_ref.entity().level(host) else {
+            return Some(InteractionResult::Success);
+        };
+        let Some(dimension) = player_ref.dimension(host).map(|d| d.to_string()) else {
+            return Some(InteractionResult::Success);
+        };
+        // 原版风暴是从 storm_spawn_platform 小屋里撑破出来的：玩家站在小屋边上召唤，
+        // 就从屋心破壳（清掉墙体与屋顶）；否则在脚下铺一层平台就地成形。
+        let hut_center = lock(&HUT).as_ref().and_then(|(center, _origin, dim)| {
+            (dim == &dimension).then_some(*center)
+        });
+        let mut burst = false;
+        let pos = match hut_center {
+            Some(c) => {
+                let p = [c[0] as f64 + 0.5, c[1] as f64 + 1.0, c[2] as f64 + 0.5];
+                let near = (p[0] - feet[0]).abs() < 48.0 && (p[2] - feet[2]).abs() < 48.0;
+                if near {
+                    burst = true;
+                    p
+                } else {
+                    feet
+                }
+            }
+            None => feet,
+        };
+        if burst {
+            // 撑破小屋：把屋身和屋顶从上到下掏开（屋基和四角残墙留着），风暴在里面显现。
+            carve_hut(
+                host,
+                level,
+                [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32],
+            );
+            play_sound(host, level, "wither_storm:formidibomb_explosion_quiet", pos, 4.0, 0.8);
+        } else {
+            clear_area(host, level, pos, 2);
+            place_platform_floor(host, level, pos);
+        }
+        let mut nbt = Compound::new();
+        nbt.insert(
+            "CustomName".into(),
+            text_component("凋零风暴"),
+        );
+        nbt.insert(
+            "Tags".into(),
+            Tag::List(vec![
+                Tag::String("wither_storm".into()),
+                Tag::String("ws_stage_0".into()),
+            ]),
+        );
+        nbt.insert("NoAI".into(), Tag::Byte(1));
+        nbt.insert("NoGravity".into(), Tag::Byte(1));
+        nbt.insert("Invulnerable".into(), Tag::Byte(0));
+        nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
+        nbt.insert("Silent".into(), Tag::Byte(1));
+        nbt.insert("Health".into(), Tag::Float(BASE_HEALTH.to_bits()));
+        // NCLR 运行在 1.21+：属性 NBT 为 {id, base, modifiers}，键名小写。
+        let mut attr = Compound::new();
+        attr.insert("id".into(), Tag::String("minecraft:max_health".into()));
+        attr.insert("base".into(), Tag::Double((BASE_HEALTH as f64).to_bits()));
+        attr.insert("modifiers".into(), Tag::List(vec![]));
+        let mut follow = Compound::new();
+        follow.insert("id".into(), Tag::String("minecraft:follow_range".into()));
+        follow.insert("base".into(), Tag::Double(0.0f64.to_bits()));
+        follow.insert("modifiers".into(), Tag::List(vec![]));
+        nbt.insert("Attributes".into(), Tag::List(vec![Tag::Compound(attr), Tag::Compound(follow)]));
+        let Some(id) = host.summon(&dimension, "wither_storm:wither_storm", pos, nbt) else {
+            let _ = player_ref.action_bar(host, Text::literal("凋零风暴召唤失败"));
+            return Some(InteractionResult::Success);
+        };
+        if let Some(ent) = host.entity(id) {
+            if let Some(living) = host.living(ent) {
+                let _ = living.set_attribute_base(host, "minecraft:max_health", BASE_HEALTH as f64);
+                let _ = living.set_attribute_base(host, "minecraft:armor", armor_for(0));
+                let _ = living.set_attribute_base(host, "minecraft:attack_damage", 3.5);
+                let _ = living.set_attribute_base(host, "minecraft:movement_speed", 0.0);
+                let _ = living.set_attribute_base(host, "minecraft:follow_range", 120.0);
+                let _ = living.set_attribute_base(host, "minecraft:knockback_resistance", 0.6);
+                let _ = living.set_health(host, 1.0);
+            }
+        }
+        let bar_id = format!("wither_storm:bar_{id}");
+        setup_boss_bar(host, &bar_id, 0, &[player_ref]);
+        lock(&STORMS).insert(
+            id,
+            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, roar: 0, next_roar: 120, bite: 0, eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+        );
+        lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
+        if burst {
+            // 小屋已经用掉，下次再召唤会在原地重新成形。
+            *lock(&HUT) = None;
+            HUT_SEALED.store(true, std::sync::atomic::Ordering::Relaxed);
+            for i in 0..24 {
+                let a = i as f64 * 0.71;
+                let at = [pos[0] + a.cos() * 4.5, pos[1] + 1.5 + (i % 5) as f64, pos[2] + a.sin() * 4.5];
+                send_particles(host, level, 1, at, [0.6, 0.4, 0.6], 0.15, 6);
+            }
+        }
+        sync_stage(host, id, 0, level);
+        // 一次点击只召唤一只：给玩家和手持物都挂上冷却。
+        lock(&SUMMON_CD).insert(ent_id, now_tick + SUMMON_CD_TICKS);
+        *lock(&LAST_SUMMON) = now_tick;
+        play_sound(host, level, "wither_storm:wither_storm_roar", pos, 5.0, 0.55);
+        let _ = player_ref.action_bar(host, Text::literal("凋零风暴已降临 · 成长与吞噬开始了"));
+        Some(InteractionResult::Success)
+    }
+}
+
+fn handle_sync(msg: String, _context: &mut dyn IPayloadContext) -> Result<(), String> {
+    let parts: Vec<&str> = msg.split(',').collect();
+    if parts.len() >= 2 {
+        if let (Ok(id), Ok(stage)) = (parts[0].parse::<u32>(), parts[1].parse::<u8>()) {
+            let mut map = lock(&CLIENT_STORMS);
+            let entry = map.entry(id).or_default();
+            entry.stage = stage.min(STAGE_COUNT - 1);
+            if parts.len() >= 4 {
+                if let (Ok(y), Ok(p)) = (parts[2].parse::<f32>(), parts[3].parse::<f32>()) {
+                    entry.yaw = y;
+                    entry.pitch = p;
+                }
+            }
+            if parts.len() >= 5 {
+                if let Ok(h) = parts[4].parse::<u8>() {
+                    if h > 0 { entry.hurt = 8; }
+                }
+            }
+            if parts.len() >= 6 {
+                if let Ok(f) = parts[5].parse::<u8>() {
+                    entry.flags = f;
+                }
+            }
+            if parts.len() >= 7 {
+                if let Ok(i) = parts[6].parse::<u8>() { entry.injured = i; }
+            }
+            if parts.len() >= 8 {
+                if let Ok(s) = parts[7].parse::<u8>() {
+                    const MAX_SHAKE: u8 = 12;
+                    if s > entry.shake && s > 0 {
+                        // 原版 FlamingWitherSkull 震动强度 4.0 在 NCLR 上体感过大；降为短促轻震。
+                        *lock(&SHAKE_CLIENT) = (MAX_SHAKE, MAX_SHAKE, 1.2);
+                    }
+                    entry.shake = s;
+                }
+            }
+            if parts.len() >= 12 {
+                let has = parts[11] == "1";
+                if has {
+                    if let (Ok(tx), Ok(ty), Ok(tz)) = (parts[8].parse::<f32>(), parts[9].parse::<f32>(), parts[10].parse::<f32>()) {
+                        entry.target = Some([tx, ty, tz]);
+                    }
+                } else {
+                    entry.target = None;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_sickness(msg: String, _context: &mut dyn IPayloadContext) -> Result<(), String> {
+    let level = msg.trim().parse::<u8>().unwrap_or(0).min(3);
+    CLIENT_SICKNESS.store(level, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+
+
+struct FormidiBlade;
+
+#[mod_api::horizon_part]
+impl ItemPart for FormidiBlade {
+    fn use_item(
+        &self,
+        host: HostSide<'_>,
+        event: &mut UseItemEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let HostSide::Server(host) = host else {
+            return Some(InteractionResult::Success);
+        };
+        let Some(player_ref) = host.player(event.player) else {
+            return Some(InteractionResult::Success);
+        };
+        let pe = player_ref.entity();
+        let Some(pp) = pe.position(host) else {
+            return Some(InteractionResult::Success);
+        };
+        let mut hits = 0u32;
+        if let Some(level) = pe.level(host) {
+            if let Some(ents) = level.all_entities(host) {
+                for other in ents {
+                    if other.id() == pe.id() { continue; }
+                    if STORMS.lock().map(|m| m.contains_key(&other.id())).unwrap_or(false) { continue; }
+                    if other.tags(host).map(|t| t.iter().any(|x| x == "wither_storm" || x == "ws_core")).unwrap_or(false) { continue; }
+                    if let Some(op) = other.position(host) {
+                        let dx = op[0] - pp[0];
+                        let dy = op[1] - pp[1];
+                        let dz = op[2] - pp[2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 < 1.0 || d2 > 36.0 { continue; }
+                        let dist = d2.sqrt();
+                        let _ = other.hurt(host, "minecraft:explosion", 18.0, Some(pe), Some(pe));
+                        let _ = other.set_velocity(host, [dx / dist * 1.4, 0.5, dz / dist * 1.4]);
+                        hits += 1;
+                    }
+                }
+            }
+            play_sound(host, level, "wither_storm:formidi_blade_decharge", [pp[0], pp[1] + 1.0, pp[2]], 3.5, 0.9);
+            send_particles(host, level, 1, [pp[0], pp[1] + 1.0, pp[2]], [5.0, 2.0, 5.0], 0.8, 60);
+        }
+        let msg = if hits > 0 { format!("最终之刃引爆！波及 {hits} 个目标") } else { "最终之刃引爆！".to_string() };
+        let _ = player_ref.action_bar(host, Text::literal(msg));
+        Some(InteractionResult::Success)
+    }
+}
+
+struct EyeOfTheStorm;
+
+#[mod_api::horizon_part]
+impl ItemPart for EyeOfTheStorm {
+    fn use_item(
+        &self,
+        host: HostSide<'_>,
+        event: &mut UseItemEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let HostSide::Server(host) = host else {
+            return Some(InteractionResult::Success);
+        };
+        let Some(player_ref) = host.player(event.player) else {
+            return Some(InteractionResult::Success);
+        };
+        let pe = player_ref.entity();
+        let Some(pp) = pe.position(host) else {
+            return Some(InteractionResult::Success);
+        };
+        let yaw = pe.rotation(host).map(|r| r[0]).unwrap_or(0.0).to_radians();
+        // MC 偏航角 0 朝 +Z，90 朝 -X。
+        let dir = [-(yaw.sin() as f64), yaw.cos() as f64];
+        let mut hits = 0u32;
+        if let Some(level) = pe.level(host) {
+            if let Some(ents) = level.all_entities(host) {
+                for other in ents {
+                    if other.id() == pe.id() { continue; }
+                    if STORMS.lock().map(|m| m.contains_key(&other.id())).unwrap_or(false) { continue; }
+                    if other.tags(host).map(|t| t.iter().any(|x| x == "wither_storm" || x == "ws_core")).unwrap_or(false) { continue; }
+                    if let Some(op) = other.position(host) {
+                        let dx = op[0] - pp[0];
+                        let dy = op[1] - pp[1];
+                        let dz = op[2] - pp[2];
+                        let flat = (dx * dx + dz * dz).sqrt();
+                        if flat < 0.3 || flat > 8.0 || dy.abs() > 5.0 { continue; }
+                        let dot = (dx * dir[0] + dz * dir[1]) / flat;
+                        if dot < 0.25 { continue; }
+                        let _ = other.hurt(host, "minecraft:magic", 14.0, Some(pe), Some(pe));
+                        let _ = other.set_velocity(host, [dx / flat * 0.9, 0.35, dz / flat * 0.9]);
+                        hits += 1;
+                    }
+                }
+            }
+            play_sound(host, level, "wither_storm:tentacle_spike_stab", [pp[0], pp[1] + 1.0, pp[2]], 3.0, 1.2);
+            send_particles(host, level, 0, [pp[0] + dir[0] * 3.0, pp[1] + 1.0, pp[2] + dir[1] * 3.0], [2.5, 1.0, 2.5], 0.4, 30);
+        }
+        let msg = if hits > 0 { format!("风暴之眼爆发！命中 {hits} 个目标") } else { "风暴之眼爆发！".to_string() };
+        let _ = player_ref.action_bar(host, Text::literal(msg));
+        Some(InteractionResult::Success)
+    }
+}
+
+/// 护身符/相位仪：扫描并播报最近的凋零风暴（阶段、血量、距离）。
+fn track_nearest(host: HostSide<'_>, event: &UseItemEvent<'_>, prefix: &str) -> Option<InteractionResult> {
+    let HostSide::Server(host) = host else {
+        return Some(InteractionResult::Success);
+    };
+    let Some(player_ref) = host.player(event.player) else {
+        return Some(InteractionResult::Success);
+    };
+    let pe = player_ref.entity();
+    let Some(pp) = pe.position(host) else {
+        return Some(InteractionResult::Success);
+    };
+    let mut best: Option<(f64, u32, f32, f32)> = None;
+    if let Some(level) = pe.level(host) {
+        if let Some(ents) = level.all_entities(host) {
+            for other in ents {
+                let tags = other.tags(host).unwrap_or_default();
+                if !tags.iter().any(|t| t == "wither_storm") { continue; }
+                let mut stage = 0u32;
+                for t in &tags {
+                    if let Some(n) = t.strip_prefix("ws_stage_") { stage = n.parse().unwrap_or(0); }
+                }
+                if let Some(op) = other.position(host) {
+                    let d = ((op[0]-pp[0]).powi(2)+(op[1]-pp[1]).powi(2)+(op[2]-pp[2]).powi(2)).sqrt();
+                    let hp = host.living(other).and_then(|l| l.health(host)).unwrap_or(0.0);
+                    let max = host.living(other).and_then(|l| l.max_health(host)).unwrap_or(0.0);
+                    if best.map(|b| d < b.0).unwrap_or(true) { best = Some((d, stage, hp, max)); }
+                }
+            }
+        }
+        play_sound(host, level, "wither_storm:amulet_bind", [pp[0], pp[1] + 1.0, pp[2]], 0.8, 1.4);
+    }
+    let msg = match best {
+        Some((d, stage, hp, max)) => format!("{prefix}：最近的风暴 {:.0} 格 · 阶段 {stage} · 生命 {:.0}/{:.0}", d, hp, max),
+        None => format!("{prefix}：未感知到凋零风暴"),
+    };
+    let _ = player_ref.action_bar(host, Text::literal(msg));
+    Some(InteractionResult::Success)
+}
+
+#[mod_api::horizon_part]
+impl ItemPart for AmuletPart {
+    fn use_item(&self, host: HostSide<'_>, event: &mut UseItemEvent<'_>) -> Option<InteractionResult> {
+        track_nearest(host, event, "护身符追踪")
+    }
+}
+
+#[mod_api::horizon_part]
+impl ItemPart for PhasometerPart {
+    fn use_item(&self, host: HostSide<'_>, event: &mut UseItemEvent<'_>) -> Option<InteractionResult> {
+        track_nearest(host, event, "相位仪读数")
+    }
+}
+
+/// 超级信标 / 辅助信标：空手右键点亮，给范围内玩家上原版信标级增益，之后进入充能冷却。
+#[derive(Default)]
+struct SuperBeaconPart {
+    support: bool,
+}
+
+#[mod_api::horizon_part]
+impl BlockPart for SuperBeaconPart {
+    fn use_without_item(&self, host: &mut dyn ServerHost, event: &mut UseWithoutItemEvent<'_>) -> Option<InteractionResult> {
+        let pos = event.click.pos;
+        let key = [pos[0], pos[1], pos[2]];
+        let Some(player_ref) = host.player(event.click.player) else { return Some(InteractionResult::Success); };
+        let Some(level) = player_ref.entity().level(host) else { return Some(InteractionResult::Success) };
+        let cooling = lock(&BEACON_COOLDOWN).get(&key).copied().unwrap_or(0);
+        if cooling > 0 {
+            let secs = (cooling + 19) / 20;
+            let _ = player_ref.action_bar(host, Text::literal(format!("信标充能中… 还需 {secs} 秒")));
+            play_block_sound(host, level, "wither_storm:withered_beacon_deactivate", [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], 1.2, 1.2);
+            return Some(InteractionResult::Success);
+        }
+        let (radius, radius2, cooldown, label) = if self.support {
+            (16.0f64, 256.0f64, 400u32, "辅助信标")
+        } else {
+            (24.0f64, 576.0f64, 600u32, "超级信标")
+        };
+        let center = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
+        let dim_id = level.dimension_id();
+        let (regen, resist, strength_k, absorb, speed_k) = (
+            host.effect_key("minecraft:regeneration"),
+            host.effect_key("minecraft:resistance"),
+            host.effect_key("minecraft:strength"),
+            host.effect_key("minecraft:absorption"),
+            host.effect_key("minecraft:speed"),
+        );
+        let mut buffed = 0;
+        if let Some(players) = level.online_players(host) {
+            for p in players {
+                let pe = p.entity();
+                let Some(pp) = pe.position(host) else { continue };
+                let Some(pl) = pe.level(host) else { continue };
+                if pl.dimension_id() != dim_id { continue; }
+                let (dx, dy, dz) = (pp[0] - center[0], pp[1] - center[1], pp[2] - center[2]);
+                if dx * dx + dy * dy + dz * dz > radius2 { continue; }
+                if let Some(living) = host.living(pe) {
+                    if self.support {
+                        if let Some(k) = absorb { let _ = living.add_effect(host, &ActiveEffect::new(k, 300, 1, false, true, true)); }
+                        if let Some(k) = speed_k { let _ = living.add_effect(host, &ActiveEffect::new(k, 300, 0, false, true, true)); }
+                    } else {
+                        if let Some(k) = regen { let _ = living.add_effect(host, &ActiveEffect::new(k, 300, 1, false, true, true)); }
+                        if let Some(k) = resist { let _ = living.add_effect(host, &ActiveEffect::new(k, 300, 0, false, true, true)); }
+                        if let Some(k) = strength_k { let _ = living.add_effect(host, &ActiveEffect::new(k, 300, 1, false, true, true)); }
+                    }
+                }
+                buffed += 1;
+            }
+        }
+        lock(&BEACON_COOLDOWN).insert(key, cooldown);
+        play_block_sound(host, level, if self.support { "wither_storm:withered_beacon_power_up" } else { "wither_storm:withered_beacon_activate" }, center, 2.5, 1.0);
+        send_particles(host, level, 1, [center[0], center[1] + 1.5, center[2]], [1.5, 1.5, 1.5], 0.2, 30);
+        let _ = player_ref.action_bar(host, Text::literal(format!(
+            "{label}已激活：{buffed} 名玩家获得增益（{} 秒冷却）", cooldown / 20
+        )));
+        Some(InteractionResult::Success)
+    }
+}
+
+
+
+#[derive(Default)]
+struct GoldenAppleStewPart;
+
+#[mod_api::horizon_part]
+impl ItemPart for GoldenAppleStewPart {
+    fn use_item(&self, host: HostSide<'_>, event: &mut UseItemEvent<'_>) -> Option<InteractionResult> {
+        let HostSide::Server(host) = host else { return Some(InteractionResult::Success); };
+        let Some(player_ref) = host.player(event.player) else { return Some(InteractionResult::Success); };
+        let pe = player_ref.entity();
+        if let Some(living) = host.living(pe) {
+            let hp = living.health(host).unwrap_or(20.0);
+            let max = living.max_health(host).unwrap_or(20.0);
+            let _ = living.set_health(host, (hp + 12.0).min(max));
+            if let Some(k) = host.effect_key("minecraft:wither") { let _ = living.remove_effect(host, k); }
+            if let Some(k) = host.effect_key("minecraft:regeneration") {
+                let _ = living.add_effect(host, &ActiveEffect::new(k, 200, 1, false, true, true));
+            }
+        }
+        let ppos = pe.position(host).unwrap_or([0.0; 3]);
+        let mut cured_mobs = 0u32;
+        if let Some(level) = pe.level(host) {
+            play_sound(host, level, "wither_storm:mob_cured", ppos, 0.9, 1.0);
+            // 顺带治愈周围被感染的生物（近似原版把 sickened 变回原型）。
+            if let Some(ents) = level.all_entities(host) {
+                for other in ents {
+                    if other.id() == pe.id() { continue; }
+                    let Some(tags) = other.tags(host) else { continue };
+                    if !tags.iter().any(|t| t == "ws_infected") { continue; }
+                    let Some(op) = other.position(host) else { continue };
+                    let (dx, dz) = (op[0] - ppos[0], op[2] - ppos[2]);
+                    if dx * dx + dz * dz > 16.0 * 16.0 { continue; }
+                    let _ = other.remove_tag(host, "ws_infected");
+                    let name = other.name(host).unwrap_or_default();
+                    let plain = name.strip_prefix("患病的").map(|s| s.to_string());
+                    let _ = other.set_custom_name(host, plain.map(Text::literal));
+                    let _ = other.set_custom_name_visible(host, false);
+                    if let Some(living) = host.living(other) {
+                        if let Some(k) = host.effect_key("minecraft:wither") { let _ = living.remove_effect(host, k); }
+                        if let Some(k) = host.effect_key("minecraft:slowness") { let _ = living.remove_effect(host, k); }
+                        if let Some(k) = host.effect_key("minecraft:weakness") { let _ = living.remove_effect(host, k); }
+                        if let Some(orig) = tags.iter().find_map(|t| t.strip_prefix("ws_mx_")).and_then(|v| v.parse::<f64>().ok()) {
+                            let _ = living.set_attribute_base(host, "minecraft:max_health", orig);
+                            let _ = living.set_health(host, orig as f32);
+                            let _ = other.remove_tag(host, &format!("ws_mx_{orig}"));
+                        }
+                    }
+                    send_particles(host, level, 1, [op[0], op[1] + 1.0, op[2]], [0.6, 0.9, 0.6], 0.2, 10);
+                    cured_mobs += 1;
+                }
+            }
+        }
+        let cured = lock(&SICKNESS).remove(&pe.id()).map(|l| l as u32).unwrap_or(0);
+        let mut msg = if cured > 0 { format!("金苹果煲：净化了 {cured} 级凋零病，生命恢复") } else { "金苹果煲：生命恢复，凋零病免疫 100 秒".to_string() };
+        if cured_mobs > 0 { msg.push_str(&format!("；治愈了 {cured_mobs} 只被感染的生物")); }
+        let _ = player_ref.action_bar(host, Text::literal(msg));
+        Some(InteractionResult::Success)
+    }
+}
+
+#[derive(Default)]
+struct AmuletPart;
+#[derive(Default)]
+struct PhasometerPart;
+
+#[derive(Default)]
+struct WitherStormMod;
+
+fn refresh_held_items(host: &mut dyn ServerHost) {
+    let mut map = lock(&HELD_ITEMS);
+    map.clear();
+    let Some(players) = host.players().server_players().first().copied() else { return };
+    let _ = players;
+    for p in host.players().server_players().iter().copied() {
+        let Some(slot) = p.selected_slot(host) else { continue };
+        let Some(slots) = p.inventory_slots(host) else { continue };
+        if let Some((_, stack)) = slots.into_iter().find(|(i, _)| *i as usize == slot as usize) {
+            map.insert(p.entity().id(), stack.item().id(host).to_string());
+        }
+    }
+}
+
+#[mod_api::horizon_mod]
+impl Hooks for WitherStormMod {
+    fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
+        submit_world_debris_rings(host, &event.view, event.draw);
+        submit_world_tractor_beams(host, &event.view, event.draw);
+    }
+
+    fn client_tick_pre(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {
+        let ct = CLIENT_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        {
+            let mut d = lock(&DIAG);
+            if d.first_client_tick.is_none() { d.first_client_tick = Some(ct); }
+        }
+        // 没有风暴实体时绝不烘焙/注册任何风暴模型。
+        if !lock(&CLIENT_STORMS).is_empty() {
+            ensure_kept_for_stages(host);
+        }
+        if SYMBIONT_SEEN.load(std::sync::atomic::Ordering::Relaxed) {
+            ensure_kept_symbiont(host);
+        }
+    }
+
+    fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+        { let mut d = lock(&DIAG); d.reg_start = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed); }
+        let token = r
+            .payload_handlers()
+            .registrar("1")
+            .optional()
+            .play_to_client_typed::<String>(PayloadId(SYNC_CHANNEL.to_owned()), handle_sync);
+        *lock(&SYNC_TOKEN) = Some(token);
+        let sick = r
+            .payload_handlers()
+            .registrar("1")
+            .optional()
+            .play_to_client_typed::<String>(PayloadId(SICKNESS_CHANNEL.to_owned()), handle_sickness);
+        *lock(&SICKNESS_TOKEN) = Some(sick);
+        *lock(&PARTICLE_KEYS) = Some([
+            r.particle_key("minecraft:portal"),
+            r.particle_key("minecraft:smoke"),
+            r.particle_key("minecraft:large_smoke"),
+            r.particle_key("minecraft:block"),
+        ]);
+        let core = r.item_key("wither_storm:storm_core");
+        *lock(&CORE_KEY) = Some(core);
+        r.item_part(core, StormCore);
+        // 原版物品移植（数据驱动的物品定义见 data/wither_storm/horizon/item/）。
+        for id in [
+            "eye_of_the_storm", "command_block_sword", "command_block_pickaxe", "formidi_blade",
+            "amulet", "command_block_book", "golden_apple_stew", "tainted_dust",
+            "withered_bone", "withered_flesh", "withered_spider_eye", "withered_nether_star",
+            "phasometer", "crossbow_ender_pearl",
+        ] {
+            let _ = r.item_key(&format!("wither_storm:{id}"));
+        }
+        let mut tool_ids: Vec<String> = Vec::new();
+        for tier in ["wooden_", "stone_", "iron_", "gold_", ""] {
+            for tool in ["sword", "pickaxe", "axe", "hoe", "shovel"] {
+                let id = format!("wither_storm:{tier}command_block_{tool}");
+                if id != "wither_storm:command_block_sword" && id != "wither_storm:command_block_pickaxe" {
+                    tool_ids.push(id);
+                }
+            }
+        }
+        for id in &tool_ids {
+            let _ = r.item_key(id);
+        }
+        let eye = r.item_key("wither_storm:eye_of_the_storm");
+        r.item_part(eye, EyeOfTheStorm);
+        let formidi = r.item_key("wither_storm:formidi_blade");
+        r.item_part(formidi, FormidiBlade);
+        let amulet = r.item_key("wither_storm:amulet");
+        r.item_part(amulet, AmuletPart);
+        let phasometer = r.item_key("wither_storm:phasometer");
+        r.item_part(phasometer, PhasometerPart);
+        let stew = r.item_key("wither_storm:golden_apple_stew");
+        r.item_part(stew, GoldenAppleStewPart);
+        // 原版腐化方块移植（数据驱动方块，模板见 data/wither_storm/horizon/block/）。
+        for id in [
+            "tainted_stone", "tainted_dirt", "tainted_sand", "tainted_cobblestone", "tainted_planks",
+            "tainted_log", "tainted_wood", "tainted_leaves", "tainted_glass", "tainted_fence",
+            "tainted_fence_gate", "tainted_glass_pane", "tainted_dust_block", "tainted_flesh_block",
+            "infected_flesh_block", "hardened_flesh_block", "tainted_sandstone", "tainted_cobblestone_slab",
+            "tainted_cobblestone_stairs", "tainted_cobblestone_wall", "tainted_slab", "tainted_stairs",
+            "tainted_torch", "tainted_pumpkin", "tainted_jack_o_lantern",
+            "stripped_tainted_log", "stripped_tainted_wood", "tainted_chiseled_sandstone", "tainted_cut_sandstone",
+            "tainted_cut_sandstone_slab", "tainted_smooth_sandstone", "tainted_smooth_sandstone_slab",
+            "tainted_smooth_sandstone_stairs", "tainted_smooth_sandstone_wall", "tainted_sandstone_slab",
+            "tainted_sandstone_stairs", "tainted_sandstone_wall", "tainted_stone_slab", "tainted_stone_stairs",
+            "tainted_stone_button", "tainted_stone_pressure_plate", "tainted_carved_pumpkin", "tainted_mushroom",
+            "tainted_trapdoor", "tainted_button", "tainted_pressure_plate", "tainted_door",
+            "tainted_wall_torch", "potted_tainted_mushroom",
+            "super_beacon", "super_support_beacon", "super_tnt", "formidibomb",
+            "tainted_bone_pile", "tainted_skeleton_wall", "tainted_skull_ceiling",
+            "tainted_zombie_sitting", "tainted_zombie_wall", "tainted_zombie_lying", "withered_phlegm_block",
+        ] {
+            let _ = r.block_key(&format!("wither_storm:{id}"));
+        }
+        // 超级信标 / 辅助信标：空手右键点亮范围增益。
+        let beacon = r.block_key("wither_storm:super_beacon");
+        r.block_part(beacon, SuperBeaconPart { support: false });
+        let support_beacon = r.block_key("wither_storm:super_support_beacon");
+        r.block_part(support_beacon, SuperBeaconPart { support: true });
+
+        // 腐化目标方块 key 缓存（原版 52 条 tainting 归成 14 类）。
+        {
+            let mut m = lock(&TAINT_KEYS);
+            for (kind, name) in [
+                ("stone", "wither_storm:tainted_stone"),
+                ("dirt", "wither_storm:tainted_dirt"),
+                ("sand", "wither_storm:tainted_sand"),
+                ("cobblestone", "wither_storm:tainted_cobblestone"),
+                ("planks", "wither_storm:tainted_planks"),
+                ("log", "wither_storm:tainted_log"),
+                ("leaves", "wither_storm:tainted_leaves"),
+                ("glass", "wither_storm:tainted_glass"),
+                ("pumpkin", "wither_storm:tainted_pumpkin"),
+                ("carved_pumpkin", "wither_storm:tainted_carved_pumpkin"),
+                ("jack_o_lantern", "wither_storm:tainted_jack_o_lantern"),
+                ("mushroom", "wither_storm:tainted_mushroom"),
+                ("sandstone", "wither_storm:tainted_sandstone"),
+                ("torch", "wither_storm:tainted_torch"),
+            ] {
+                m.insert(kind, r.block_key(name));
+            }
+        }
+        // 结构方块表用到的所有方块 key（平台各 biome 变体、腹腔基座、超级信标金字塔）
+        {
+            let mut m = lock(&STRUCT_KEYS);
+            let tables: [&[&str]; 11] = [
+                &PLATFORM_PALETTE, &PLATFORM_DESERT_PALETTE, &PLATFORM_SNOWY_PALETTE,
+                &PLATFORM_JUNGLE_PALETTE, &PLATFORM_TAIGA_PALETTE, &PLATFORM_SAVANNA_PALETTE,
+                &PLATFORM_FOREST_PALETTE, &PODIUM_PALETTE, &BEACON_NO_PALETTE,
+                &BEACON_SUPPORTS_PALETTE, &BEACON_MAX_PALETTE,
+            ];
+            for palette in tables {
+                for spec in palette {
+                    let name = spec.split('[').next().unwrap_or(spec);
+                    if m.contains_key(name) { continue; }
+                    m.insert(name.to_string(), r.block_key(name));
+                }
+            }
+            for name in [
+                "wither_storm:hardened_flesh_block", "wither_storm:infected_flesh_block",
+                "wither_storm:tainted_flesh_block", "wither_storm:withered_phlegm_block",
+                "wither_storm:tainted_bone_pile", "minecraft:glowstone",
+            ] {
+                if !m.contains_key(name) { m.insert(name.to_string(), r.block_key(name)); }
+            }
+        }
+        { let mut d = lock(&DIAG); d.reg_end = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed); }
+    }
+
+    fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
+        let mut map = lock(&CLIENT_STORMS);
+        let any = !map.is_empty();
+        for st in map.values_mut() {
+            st.hurt = st.hurt.saturating_sub(1);
+        }
+        let storm_states: Vec<(u32, u8, bool)> = map.iter().map(|(id, st)| (*id, st.stage, st.flags & 2 != 0)).collect();
+        drop(map);
+        // 标题界面/没有风暴时不要调用 host.camera()：v1.52 起在标题每 tick 调它会让 iOS 主线程卡死。
+        // 这里只平滑恢复雾色，等真正进世界且存在风暴时再读取相机与实体。
+        if storm_states.is_empty() {
+            let mut sh = lock(&SHAKE_CLIENT);
+            if sh.0 > 0 { sh.0 -= 1; }
+            drop(sh);
+            let mut amb = lock(&AMBIENCE);
+            if amb.0 < 0.999 {
+                amb.0 += (1.0 - amb.0) / 100.0;
+                if amb.0 > 0.999 { amb.0 = 1.0; }
+            }
+            amb.2 = 0;
+            return;
+        }
+        // 原版 WitherStormAmbienceEffects.tick：选 consumed 最大的风暴（stage 单调对应），
+        // 按相机距风暴 200 格开始过渡，alpha 以 /25 平滑；无风暴时以 /100 回到 1。
+        let cam = host.camera().map(|c| c.position);
+        let storm_states_snapshot = storm_states.clone();
+        let mut best: Option<(u8, [f64; 3])> = None;
+        for (id, stage, dying) in storm_states {
+            if dying { continue; }
+            if let (Some(pos), Some(cam)) = (host.entity(id).and_then(|e| e.position(host)), cam) {
+                let d = ((pos[0]-cam[0]).powi(2)+(pos[1]-cam[1]).powi(2)+(pos[2]-cam[2]).powi(2)).sqrt();
+                if best.map(|(s, _)| stage > s).unwrap_or(true) { best = Some((stage, pos)); }
+                let _ = d;
+            }
+        }
+        // 远端渲染 LOD：按相机到最近风暴的距离决定跳过哪一档细小立方体。
+        if let Some(cam) = cam {
+            let mut nearest = f64::MAX;
+            for (id, _, _) in &storm_states_snapshot {
+                if let Some(p) = host.entity(*id).and_then(|e| e.position(host)) {
+                    let d = ((p[0]-cam[0]).powi(2)+(p[1]-cam[1]).powi(2)+(p[2]-cam[2]).powi(2)).sqrt();
+                    if d < nearest { nearest = d; }
+                }
+            }
+            let lod = if nearest > 180.0 { 2 } else if nearest > 96.0 { 1 } else { 0 };
+            DRAW_LOD.store(lod, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut amb = lock(&AMBIENCE);
+        let target = if let (Some((stage, pos)), Some(cam)) = (best, cam) {
+            let phase = STAGE_PHASE[stage.min(16) as usize];
+            let dist = ((pos[0]-cam[0]).powi(2)+(pos[1]-cam[1]).powi(2)+(pos[2]-cam[2]).powi(2)).sqrt();
+            let distf = (((dist - 200.0) * 0.005) as f32).clamp(0.0, 1.0);
+            if phase < 5 { 1.0 }
+            else if phase == 5 {
+                let lo = STAGE_REQ[11.min(stage.min(16) as usize) as usize] as f64;
+                let hi = STAGE_REQ[13.min(stage.min(16) as usize) as usize] as f64;
+                let progress = if hi > lo { 0.5 } else { 0.5 };
+                (distf + ((1.0 - progress as f32).clamp(0.15, 1.0))).min(1.0)
+            } else {
+                (distf + 0.15).min(1.0)
+            }
+        } else { 1.0 };
+        amb.0 += (target - amb.0) / if best.is_some() { 25.0 } else { 100.0 };
+        amb.2 = best.map(|(s, _)| s).unwrap_or(0);
+        drop(amb);
+        // 镜头震动计倒计时。
+        let mut sh = lock(&SHAKE_CLIENT);
+        if sh.0 > 0 { sh.0 -= 1; }
+    }
+
+    /// 原版 ViewportEvent.ComputeFogColor：雾色向默认 fogColor(133,69,62) 按 alpha 过渡。
+    fn compute_fog_color(&self, _host: &dyn ClientHost, event: &mut ComputeFogColorEvent<'_>) {
+        let alpha = {
+            let amb = lock(&AMBIENCE);
+            amb.0.clamp(0.0, 1.0)
+        };
+        if alpha >= 0.999 { return; }
+        let storm = [133.0f32 / 255.0, 69.0 / 255.0, 62.0 / 255.0];
+        for i in 0..3 {
+            event.rgb[i] = storm[i] + (event.rgb[i] - storm[i]) * alpha;
+        }
+    }
+
+    /// 原版 PlayerCameraShaker：duration 内按 power*(rand*2-1)*duration/initialDuration 抖动。
+    fn camera_shake(&self, host: &dyn ClientHost, event: &mut CameraShakeEvent<'_>) {
+        let (rem, total, power) = *lock(&SHAKE_CLIENT);
+        if rem == 0 || total == 0 { return; }
+        let cam = host.camera();
+        let t = cam.map(|c| c.partial_tick).unwrap_or(0.0);
+        let f = (rem as f32 / total as f32).clamp(0.0, 1.0) * power;
+        let n1 = ((rem as f32 * 12.9898 + t * 78.233).sin() * 43758.545).fract();
+        let n2 = ((rem as f32 * 39.346 + t * 11.135).sin() * 24634.634).fract();
+        let n3 = ((rem as f32 * 73.156 + t * 52.235).sin() * 19583.213).fract();
+        event.shake.yaw += f * 0.28 * (n1 * 2.0 - 1.0);
+        event.shake.pitch += f * 0.22 * (n2 * 2.0 - 1.0);
+        event.shake.roll += f * 0.07 * (n3 * 2.0 - 1.0);
+    }
+
+    /// 原版 RenderWitherSicknessOverlay：患病时把玩家生命值条替换为凋零病图标。
+    fn health_hud(&self, _host: &mut dyn ClientHost, event: &mut HealthHudEvent<'_>) -> Option<Vec<GuiDraw>> {
+        if CLIENT_SICKNESS.load(std::sync::atomic::Ordering::Relaxed) == 0 { return None; }
+        use std::borrow::Cow;
+        use mod_api::client::hud_layout::{Blend, GuiDraw};
+        let inputs = event.inputs;
+        let health = inputs.health.floor() as i32;
+        let health_max = inputs.max_health.floor() as i32;
+        let absorption = inputs.absorption.floor() as i32;
+        let rows = (((health_max + absorption) as f32 / 2.0 / 10.0).ceil() as i32).max(1);
+        let row_height = (10 - (rows - 2)).max(3);
+        let left = event.wi / 2 - 91;
+        let top = event.hi - 39;
+        let icon = |x: i32, y: i32, u: i32, v: i32| GuiDraw::Blit {
+            texture: Cow::Borrowed(SICKNESS_SPRITE),
+            blend: Blend::Textured,
+            x, y, w: 9, h: 9,
+            uv: [u as f32, v as f32],
+            src: [9, 9],
+            tex: [256, 256],
+            color: 0xFFFFFFFF,
+        };
+        let highlight = inputs.damage_cooldown && ((inputs.tick / 3) & 1) == 1;
+        let bg_u = if highlight { 25 } else { 16 };
+        let total_hearts = ((health_max + absorption) as f32 / 2.0).ceil() as i32;
+        let regen = if inputs.regeneration { Some(inputs.tick % (health_max + 5).max(1)) } else { None };
+        let mut out = Vec::with_capacity((total_hearts * 2) as usize);
+        let mut absorb_left = absorption;
+        for i in (0..total_hearts).rev() {
+            let row = ((i + 1) as f32 / 10.0).ceil() as i32 - 1;
+            let x = left + (i % 10) * 8;
+            let mut y = top - row * row_height;
+            if health <= 4 {
+                y += ((inputs.tick as u64).wrapping_mul(31).wrapping_add(i as u64) & 1) as i32;
+            }
+            if regen == Some(i) { y -= 2; }
+            out.push(icon(x, y, bg_u, 0)); // 主世界 TOP=0
+            if absorb_left > 0 {
+                if absorb_left == absorption && absorption % 2 == 1 {
+                    out.push(icon(x, y, 43, 0));
+                    absorb_left -= 1;
+                } else {
+                    out.push(icon(x, y, 34, 0));
+                    absorb_left -= 2;
+                }
+                continue;
+            }
+            if highlight {
+                if i * 2 + 1 < health { out.push(icon(x, y, 34, 0)); continue; }
+                if i * 2 + 1 == health { out.push(icon(x, y, 43, 0)); continue; }
+            }
+            if i * 2 + 1 < health { out.push(icon(x, y, 34, 0)); }
+            else if i * 2 + 1 == health { out.push(icon(x, y, 43, 0)); }
+        }
+        Some(out)
+    }
+
+    fn register_runtime_sprites(
+        &self,
+        _context: &RegistrationContext,
+        event: &mut RegisterRuntimeSpritesEvent<'_>,
+    ) {
+        for (id, png) in [
+            (BODY_SPRITE, BODY_PNG),
+            (EMISSIVE_SPRITE, EMISSIVE_PNG),
+            (INVUL_SPRITE, INVUL_PNG),
+            (DEBRIS_RING_SPRITE, DEBRIS_RING_PNG),
+            (BEAM_SPRITE, BEAM_PNG),
+        ] {
+            event.sprites.push(RuntimeSprite {
+                atlas: TextureAtlas::Blocks,
+                id: Identifier::parse(id).expect("valid sprite id"),
+                png: png.to_vec(),
+            });
+        }
+    }
+
+    fn register_entity_renderers(
+        &self,
+        _context: &RegistrationContext,
+        event: &mut RegisterEntityRenderersEvent<'_>,
+    ) {
+        event
+            .renderers
+            .register("wither_storm:wither_storm".into(), std::sync::Arc::new(StormRenderer));
+        event
+            .renderers
+            .register("wither_storm:withered_symbiont".into(), std::sync::Arc::new(SymbiontRenderer));
+    }
+
+    fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
+        event.commands.push(Command::op("witherstorm stage <stage:integer>", 2));
+        event.commands.push(Command::op("witherstorm kill", 2));
+        event.commands.push(Command::op("witherstorm status", 2));
+        event.commands.push(Command::op("witherstorm consume <amount:integer>", 2));
+        event.commands.push(Command::op("witherstorm taint <radius:integer>", 2));
+        event.commands.push(Command::op("witherstorm exit", 0));
+        event.commands.push(Command::op("witherstorm symbiont", 2));
+        event.commands.push(Command::op("witherstorm help", 0));
+        event.commands.push(Command::op("witherstorm platform", 2));
+        event.commands.push(Command::op("witherstorm beacon <tier:string>", 2));
+    }
+
+    fn run_mod_command(&self, host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) -> Flow {
+        let inv = event.command;
+        if inv.literals.first().map(|x| x.as_str()) != Some("witherstorm") {
+            return Flow::Continue;
+        }
+        let sub = inv.literals.get(1).map(|x| x.as_str()).unwrap_or("");
+        let target = {
+            let map = lock(&STORMS);
+            map.iter()
+                .min_by_key(|(_, s)| s.age)
+                .map(|(id, s)| (*id, s.stage, s.bar_id.clone(), s.consumed))
+        };
+        match sub {
+            "symbiont" => {
+                let mut done = false;
+                if let Some(p) = host.players().server_players().first().copied() {
+                    let pe = p.entity();
+                    if let (Some(pp), Some(lv)) = (pe.position(host), pe.level(host)) {
+                        let dim = lv.dimension_id().to_string();
+                        let yaw = pe.rotation(host).map(|r| r[0]).unwrap_or(0.0).to_radians();
+                        let pos = [pp[0] - yaw.sin() as f64 * 8.0, pp[1] + 0.2, pp[2] + yaw.cos() as f64 * 8.0];
+                        done = spawn_symbiont(host, lv, &dim, pos, 0, false, false).is_some();
+                    }
+                }
+                let _ = host.commands().feedback(Text::literal(if done { "已在你前方召唤一只凋零共生体" } else { "召唤凋零共生体失败" }));
+            }
+            "stage" => {
+                let Some(stage_i) = inv.argument("stage").and_then(|v| match v {
+                    CommandArgumentValue::Integer(i) => Some(*i),
+                    _ => None,
+                }) else {
+                    let _ = host.commands().feedback(Text::literal("用法：/witherstorm stage <0-16>"));
+                    return Flow::Cancel;
+                };
+                let new = stage_i.clamp(0, (STAGE_COUNT - 1) as i32) as u8;
+                if let Some((id, old, bar_id, old_consumed)) = target {
+                    let new_consumed = STAGE_REQ[new as usize];
+                    if let Some(st) = lock(&STORMS).get_mut(&id) {
+                        st.stage = new;
+                        st.age = (new as u64) * EVOLVE_TICKS + EVOLVE_TICKS / 2;
+                        st.consumed = new_consumed;
+                        st.tagged_consumed = new_consumed;
+                    }
+                    if let Some(ent) = host.entity(id) {
+                        set_stage_tag(host, ent, old, new);
+                        let _ = ent.remove_tag(host, &format!("ws_c_{old_consumed}"));
+                        let _ = ent.add_tag(host, &format!("ws_c_{new_consumed}"));
+                        if let Some(living) = host.living(ent) {
+                            let _ = living.set_attribute_base(host, "minecraft:max_health", max_health_for(new) as f64);
+                            let _ = living.set_attribute_base(host, "minecraft:armor", armor_for(new));
+                        }
+                        if let Some(level) = ent.level(host) {
+                            sync_stage(host, id, new, level);
+                            if let Some(pos) = ent.position(host) {
+                                play_sound(host, level, "wither_storm:wither_storm_evolves", pos, 4.0, 0.7);
+                                send_particles(host, level, 0, [pos[0], pos[1] + 12.0, pos[2]], [5.0, 6.0, 5.0], 0.6, 80);
+                            }
+                            if let Some(bar) = host.boss_bar(&bar_id) {
+                                let _ = bar.set_name(host, Text::literal(stage_title(new)));
+                                let _ = ent.set_custom_name(host, Some(Text::literal(stage_title(new))));
+                            }
+                        }
+                    }
+                    let _ = host.commands().feedback(Text::literal(format!("已设置凋零风暴阶段为 {new}（{}）", STAGE_NAME[new as usize])));
+                } else {
+                    let _ = host.commands().feedback(Text::literal("当前没有存活的凋零风暴"));
+                }
+            }
+            "consume" => {
+                let Some(amount) = inv.argument("amount").and_then(|v| match v {
+                    CommandArgumentValue::Integer(i) => Some(*i),
+                    _ => None,
+                }) else {
+                    let _ = host.commands().feedback(Text::literal("用法：/witherstorm consume <吞噬量>"));
+                    return Flow::Cancel;
+                };
+                if let Some((id, stage, _, _)) = target {
+                    if let Some(st) = lock(&STORMS).get_mut(&id) {
+                        st.consumed = st.consumed.saturating_add(amount.max(0) as u64);
+                    }
+                    let _ = host.commands().feedback(Text::literal(format!("已为凋零风暴增加吞噬量 {amount}（当前阶段 {stage}）")));
+                } else {
+                    let _ = host.commands().feedback(Text::literal("当前没有存活的凋零风暴"));
+                }
+            }
+            "kill" => {
+                if let Some((id, _, _, _)) = target {
+                    if let Some(ent) = host.entity(id) {
+                        let _ = ent.hurt(host, "minecraft:out_of_world", 100000.0, None, None);
+                        let _ = host.commands().feedback(Text::literal("已清除凋零风暴"));
+                    }
+                } else {
+                    let _ = host.commands().feedback(Text::literal("当前没有存活的凋零风暴"));
+                }
+            }
+            "status" => {
+                if let Some((id, stage, _, consumed)) = target {
+                    let hp = host.entity(id)
+                        .and_then(|e| host.living(e))
+                        .and_then(|l| l.health(host))
+                        .unwrap_or(0.0);
+                    let next = if (stage as usize) + 1 < STAGE_REQ.len() { STAGE_REQ[stage as usize + 1] } else { FINAL_REQ };
+                    let core_alive = lock(&STORMS).get(&id).and_then(|s| s.core_id);
+                    let core_txt = match core_alive {
+                        Some(cid) => format!(" · 命令方块核心 #{cid} 存活（本体无敌）"),
+                        None => String::new(),
+                    };
+                    let _ = host.commands().feedback(Text::literal(format!(
+                        "凋零风暴 #{id} · {} · 生命 {:.0}/{:.0} · 吞噬量 {}/{}{}",
+                        phase_label(stage), hp, max_health_for(stage), consumed, next, core_txt
+                    )));
+                } else {
+                    let _ = host.commands().feedback(Text::literal("当前没有存活的凋零风暴"));
+                }
+            }
+            "help" => {
+                for line in [
+                    "/witherstorm help — 显示这份帮助",
+                    "/witherstorm status — 查看当前风暴阶段、血量、吞噬量",
+                    "/witherstorm symbiont — 在玩家前方召唤一只测试用凋零共生体",
+                    "/witherstorm stage <0-16> — 直接设置阶段",
+                    "/witherstorm consume <数量> — 增加吞噬量（达到阈值会进化）",
+                    "/witherstorm kill — 清除当前风暴",
+                    "/witherstorm taint <半径> — 以玩家为中心强制腐化",
+                    "/witherstorm platform — 在脚下铺召唤平台",
+                    "/witherstorm beacon <no|supports|max> — 生成超级信标金字塔",
+                    "/witherstorm exit — 把腹腔内的玩家送回原位置",
+                    "/witherstorm diag — 显示分阶段启动/模型/小屋诊断摘要",
+                ] {
+                    let _ = host.commands().feedback(Text::literal(line));
+                }
+            }
+            "exit" => {
+                let mut done = false;
+                for p in host.players().server_players().iter().copied() {
+                    let ent = p.entity();
+                    let id = ent.id();
+                    let Some((ret_pos, ret_dim, _)) = lock(&BOWELS_RETURN).get(&id).cloned() else { continue };
+                    if ent.teleport_to_level(host, &ret_dim, ret_pos, None) {
+                        lock(&BOWELS_RETURN).remove(&id);
+                        let _ = p.action_bar(host, Text::literal("你从风暴腹腔里爬了出来"));
+                        done = true;
+                    }
+                }
+                let _ = host.commands().feedback(Text::literal(if done { "已把腹腔内的玩家送回原位置" } else { "没有玩家在风暴腹腔里" }));
+            }
+            "diag" => {
+                let info = diag_summary();
+                let _ = host.commands().feedback(Text::literal(info));
+            }
+            "beacon" => {
+                let tier = inv.argument("tier").and_then(|v| match v {
+                    CommandArgumentValue::String(s) => Some(s.to_string()),
+                    _ => None,
+                }).unwrap_or_else(|| "max".to_string());
+                let n = place_beacon(host, &tier);
+                let _ = host.commands().feedback(Text::literal(format!("已生成超级信标（{tier}），放置 {n} 个方块")));
+            }
+            "platform" => {
+                let Some(p) = host.players().server_players().first().copied() else { return Flow::Continue };
+                let (Some(pp), Some(pl)) = (p.entity().position(host), p.entity().level(host)) else { return Flow::Continue };
+                place_platform(host, pl, pp);
+                play_sound(host, pl, "wither_storm:command_block_activates", pp, 3.0, 1.0);
+                let _ = host.commands().feedback(Text::literal("已在脚下铺出凋零风暴召唤平台"));
+            }
+            "taint" => {
+                let radius = inv.argument("radius").and_then(|v| match v {
+                    CommandArgumentValue::Integer(i) => Some(*i),
+                    _ => None,
+                }).unwrap_or(12).clamp(1, 48);
+                taint_manual(host, radius);
+            }
+            _ => {
+                let _ = host.commands().feedback(Text::literal("用法：/witherstorm <stage <0-16>|consume <数量>|kill|status|taint <半径>|exit|platform|beacon <no|supports|max>>"));
+            }
+        }
+        Flow::Cancel
+    }
+
+    fn block_ignite(&self, level: &dyn LevelHost, event: &mut BlockIgniteEvent<'_>) -> Flow {
+        let p = [event.pos.x, event.pos.y, event.pos.z];
+        if let Some(state) = level.block_state(p) {
+            let name = level.state_block(state).unwrap_or("").to_string();
+            if name == "wither_storm:super_tnt" {
+                lock(&PENDING_BLASTS).push((p, false));
+                return Flow::Cancel;
+            }
+            if name == "wither_storm:formidibomb" {
+                lock(&PENDING_BLASTS).push((p, true));
+                return Flow::Cancel;
+            }
+        }
+        Flow::Continue
+    }
+
+    /// 原版召唤：在祭坛（或自动生成的小屋祭坛）上补放最后一只凋灵骷髅头时触发凋零风暴。
+    fn entity_place(&self, host: &mut dyn ServerHost, event: &mut EntityPlaceEvent) -> Flow {
+        let placed_ok = is_wither_skull_id(&event.state.block().id(host));
+        if !placed_ok { return Flow::Continue; }
+        let Some(placer_ent) = event.placer else { return Flow::Continue };
+        let Some(player_ref) = host.living(placer_ent).and_then(|l| l.player(host)) else { return Flow::Continue };
+        let Some(level) = placer_ent.level(host) else { return Flow::Continue };
+        let Some(dimension) = player_ref.dimension(host).map(|d| d.to_string()) else { return Flow::Continue };
+        let pos = [event.pos.x, event.pos.y, event.pos.z];
+        let _ = try_altar_summon(host, level, &dimension, pos, player_ref);
+        Flow::Continue
+    }
+
+    fn living_damage_pre(&self, _level: &mut dyn LevelRandomHost, event: &mut LivingDamagePreEvent<'_>) {
+        let id = event.entity as u32;
+        let dmg_type = event.source.damage_type;
+        let bypass = dmg_type == "minecraft:out_of_world" || dmg_type == "minecraft:generic_kill";
+        // 原版凋零共生体：ATTACKING/SUMMONING 阶段完全无敌（m_6469_），只有 VULNERABLE 可受伤；
+        // Boss 模式半血前受伤不会越过 50% 阈值（shouldNotGoOverHalfHealth）。
+        if let Some(sy) = lock(&SYMBIONTS).get(&id).cloned() {
+            if bypass { return; }
+            if sy.stage != 2 {
+                event.container.set_new_damage(0.0);
+                event.container.set_post_attack_invulnerability_ticks(8);
+                return;
+            }
+            // 进入易伤（VULNERABLE）窗口后允许直接打空血条击杀：原版半血锁只在非易伤施法循环里
+            // 防止玩家跳过施法，不能把 4800 tick 的易伤窗口锁死在 30 血（实机反馈当前阶段打不死）。
+            let _ = sy.half_limit;
+            event.container.set_post_attack_invulnerability_ticks(6);
+            return;
+        }
+        // 腹腔命令方块核心：只有原版 command_block_tools（命令方块工具 / 风暴之眼 / 终焉之刃）
+        // 能造成伤害，且每次固定削掉最大生命的 1/4（原版 CommandBlockEntity.m_6469_）。
+        if lock(&STORMS).values().any(|s| s.core_id == Some(id)) {
+            if bypass { return; }
+            let allowed = event.source.causing > 0 && lock(&HELD_ITEMS)
+                .get(&(event.source.causing as u32))
+                .map(|n| {
+                    n.contains("command_block_") || n.ends_with(":eye_of_the_storm")
+                        || n.ends_with(":formidi_blade")
+                })
+                .unwrap_or(false);
+            if !allowed {
+                event.container.set_new_damage(0.0);
+                event.container.set_post_attack_invulnerability_ticks(4);
+                return;
+            }
+            // 核心 100 血，每击固定四分之一；第四击致命。
+            event.container.set_new_damage(25.0);
+            event.container.set_post_attack_invulnerability_ticks(10);
+            return;
+        }
+        let Some((stage, dying, _last_hp, age)) = lock(&STORMS).get(&id).map(|s| (s.stage, s.dying, s.last_hp, s.age)) else { return };
+        // 无视无敌伤害（/kill、虚空、死亡过场）优先放行。
+        if bypass { return; }
+        // 原版 makeInvulnerable：召唤后 50 秒启动无敌，不移动、不受伤害。
+        if stage == 0 && age < STARTUP_TICKS && !dying {
+            event.container.set_new_damage(0.0);
+            event.container.set_post_attack_invulnerability_ticks(8);
+            return;
+        }
+        let phase = STAGE_PHASE[stage.min(16) as usize];
+        // 原版 m_6469_：phase > 3 且 witherStormInvulnerability 默认 true → 完全无敌并每 20 tick 回血 10；
+        // 只有进入腹腔用命令方块工具摧毁核心才能击败。phase<=3 在苏醒后允许受伤（本体悬停 +10 格，近战够不到）。
+        if !dying && phase > 3 {
+            event.container.set_new_damage(0.0);
+            event.container.set_post_attack_invulnerability_ticks(8);
+            return;
+        }
+        // 阶段 0-3 基础护甲 8（原版 createAttributes armor=8），保留原版护甲减伤近似。
+        let dmg = event.container.new_damage().max(0.0);
+        if dmg > 0.0 && !dying {
+            let eff = 8.0f32;
+            let reduction = (eff / 5.0).max(eff - dmg / (2.0 + eff / 25.0));
+            let final_dmg = dmg * (1.0 - reduction / 25.0).max(0.0);
+            event.container.set_new_damage(final_dmg);
+        }
+        event.container.set_post_attack_invulnerability_ticks(8);
+    }
+
+    fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
+        // 腹腔命令方块核心被摧毁：解除本体无敌并触发拆解/崩解/撕裂死亡过场。
+        if let Some(dead_ent) = host.entity(event.entity) {
+            if let Some(tags) = dead_ent.tags(host) {
+                if tags.iter().any(|t| t == "ws_symbiont") {
+                    let dead_sy = lock(&SYMBIONTS).remove(&(event.entity as u32));
+                    if let Some(st) = dead_sy {
+                        if let Some(bar_id) = st.bar_id {
+                            if let Some(bar) = host.boss_bar(&bar_id) { let _ = bar.remove(host); }
+                        }
+                    }
+                    if let (Some(dpos), Some(dlev)) = (dead_ent.position(host), dead_ent.level(host)) {
+                        play_sound(host, dlev, "wither_storm:withered_symbiont_death", [dpos[0], dpos[1]+1.5, dpos[2]], 3.0, 1.0);
+                        send_particles(host, dlev, 0, [dpos[0], dpos[1]+1.5, dpos[2]], [1.5, 2.0, 1.5], 0.35, 60);
+                        // 共生体死亡：其召唤的小怪一起清除。
+                        if let Some(ents) = dlev.all_entities(host) {
+                            for m in ents {
+                                if m.tags(host).map(|t| t.iter().any(|x| x == "ws_symbiont_add")).unwrap_or(false) {
+                                    let _ = m.hurt(host, "minecraft:out_of_world", 100000.0, None, None);
+                                }
+                            }
+                        }
+                    }
+                    return Flow::Continue;
+                }
+                if tags.iter().any(|t| t == "ws_infected") {
+                    if let (Some(dpos), Some(dlev)) = (dead_ent.position(host), dead_ent.level(host)) {
+                        let mut item = Compound::new();
+                        item.insert("id".into(), Tag::String("wither_storm:tainted_dust".into()));
+                        item.insert("count".into(), Tag::Int(1));
+                        let mut drop = Compound::new();
+                        drop.insert("Item".into(), Tag::Compound(item));
+                        drop.insert("PickupDelay".into(), Tag::Short(10));
+                        let _ = host.summon(dlev.dimension_id(), "minecraft:item", [dpos[0], dpos[1] + 0.5, dpos[2]], drop);
+                        play_block_sound(host, dlev, "wither_storm:mob_cured", dpos, 1.2, 1.1);
+                    }
+                }
+                if tags.iter().any(|t| t == "ws_core") {
+                    if let Some(clevel0) = dead_ent.level(host) {
+                        if let Some(ents) = clevel0.all_entities(host) {
+                            for m in ents {
+                                if m.tags(host).map(|t| t.iter().any(|x| x == "ws_minion")).unwrap_or(false) {
+                                    let _ = m.hurt(host, "minecraft:out_of_world", 100000.0, None, None);
+                                }
+                            }
+                        }
+                    }
+                    if let (Some(cpos), Some(clevel)) = (dead_ent.position(host), dead_ent.level(host)) {
+                        play_block_sound(host, clevel, "wither_storm:command_block_death", cpos, 6.0, 0.8);
+                        send_particles(host, clevel, 0, [cpos[0], cpos[1] + 2.0, cpos[2]], [4.0, 4.0, 4.0], 0.5, 80);
+                    }
+                    if let Some(pid) = tags.iter().find_map(|t| t.strip_prefix("ws_parent_")).and_then(|s| s.parse::<u32>().ok()) {
+                        let _ = host.commands().run_command(&format!(
+                            "kill @e[type=minecraft:command_block_minecart,tag=ws_core_vis_{pid}]"
+                        ));
+                        lock(&CORE_FIGHTS).remove(&pid);
+                        let sym_ids: Vec<u32> = lock(&SYMBIONTS).iter().filter(|(_, st)| st.storm_id == pid).map(|(k, _)| *k).collect();
+                        for sid in sym_ids {
+                            if let Some(se) = host.entity(sid) {
+                                let _ = se.hurt(host, "minecraft:out_of_world", 100000.0, None, None);
+                            }
+                        }
+                        if let Some(st) = lock(&STORMS).get_mut(&pid) {
+                            st.core_id = None;
+                            if !st.dying {
+                                st.lethal_pending = true;
+                            }
+                        }
+                    }
+                    return Flow::Continue;
+                }
+            }
+        }
+        let id = event.entity;
+        let Some(st) = lock(&STORMS).remove(&id) else { return Flow::Continue };
+        lock(&CORE_FIGHTS).remove(&id);
+        let sym_ids: Vec<u32> = lock(&SYMBIONTS).iter().filter(|(_, sy)| sy.storm_id == id).map(|(k, _)| *k).collect();
+        for sid in sym_ids {
+            if let Some(se) = host.entity(sid) {
+                let _ = se.hurt(host, "minecraft:out_of_world", 100000.0, None, None);
+            }
+        }
+        if let Some(bar) = host.boss_bar(&st.bar_id) {
+            let _ = bar.remove(host);
+        }
+        lock(&CLIENT_STORMS).remove(&id);
+        if let Some(ent) = host.entity(id) {
+            if let (Some(pos), Some(level)) = (ent.position(host), ent.level(host)) {
+                play_sound(host, level, "wither_storm:wither_storm_death", pos, 8.0, 0.6);
+                send_particles(host, level, 0, [pos[0], pos[1] + 6.0, pos[2]], [6.0, 8.0, 6.0], 0.5, 160);
+                send_particles(host, level, 2, [pos[0], pos[1] + 6.0, pos[2]], [5.0, 7.0, 5.0], 0.2, 60);
+                let mut drops: Vec<(&str, i32)> = vec![
+                    ("wither_storm:storm_core", 1),
+                    ("wither_storm:withered_flesh", 3),
+                    ("wither_storm:withered_bone", 2),
+                    ("wither_storm:tainted_dust", 4),
+                ];
+                if st.stage >= 15 {
+                    drops.push(("wither_storm:withered_nether_star", 1));
+                    drops.push(("wither_storm:withered_spider_eye", 2));
+                }
+                for (i, (drop_id, count)) in drops.iter().enumerate() {
+                    let mut item = Compound::new();
+                    item.insert("id".into(), Tag::String((*drop_id).into()));
+                    item.insert("count".into(), Tag::Int(*count));
+                    let mut drop = Compound::new();
+                    drop.insert("Item".into(), Tag::Compound(item));
+                    drop.insert("PickupDelay".into(), Tag::Short(10));
+                    drop.insert("Age".into(), Tag::Short(0));
+                    let ang = i as f64 * 1.1;
+                    let _ = host.summon(&st.dimension, "minecraft:item", [pos[0] + ang.cos(), pos[1] + 3.0, pos[2] + ang.sin()], drop);
+                }
+                let _ = host.commands().run_command("say 凋零风暴已被击败，风暴核心与凋零战利品已掉落。");
+            }
+        }
+        Flow::Continue
+    }
+
+    /// 旧版 v1.52 曾把未清理的 ws_cluster block_display 写进存档；读档时直接拒绝它们加入世界。
+    /// 不在 chunk load 阶段读取实体标签，避免重入或海量 NBT 查询拖死主线程。
+    fn entity_join_level(&self, _host: &mut dyn ServerHost, event: &mut EntityJoinLevelEvent<'_>) -> Flow {
+        if event.loaded_from_disk && event.kind == "minecraft:block_display" {
+            event.cancelled = true;
+        }
+        Flow::Continue
+    }
+
+    fn server_tick(&self, host: &mut dyn ServerHost, _event: &mut ServerTickEvent<'_>) {
+        let now = {
+            let mut t = lock(&TICK_COUNTER);
+            *t += 1;
+            *t
+        };
+        { let mut d = lock(&DIAG); if d.first_server_tick.is_none() { d.first_server_tick = Some(now); } }
+        if now % 4 == 0 && !lock(&STORMS).is_empty() { refresh_held_items(host); }
+        process_altar_cleanup(host);
+        process_blasts(host);
+        bowels_ensure(host);
+        if now % 20 == 0 {
+            if let Some(tok) = lock(&SICKNESS_TOKEN).clone() {
+                if let Some(pl) = host.players().server_players().first().copied() {
+                    if let Some(lv) = pl.entity().level(host) {
+                        if let Some(players) = lv.online_players(host) {
+                            for p in players {
+                                let lvl = lock(&SICKNESS).get(&p.entity().id()).copied().unwrap_or(0);
+                                let _ = tok.send(host, p, &lvl.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if now == 1 {
+            if let Some(p) = host.players().server_players().first().copied() {
+                let summary = diag_summary();
+                let _ = p.action_bar(host, Text::literal(summary));
+            }
+        }
+        if now % 200 == 0 {
+            if let Some(player) = host.players().server_players().first().copied() {
+                if let Some(lv) = player.entity().level(host) {
+                    decay_sickness(host, lv);
+                }
+            }
+        }
+        {
+            let mut cds = lock(&BEACON_COOLDOWN);
+            if !cds.is_empty() {
+                for v in cds.values_mut() { *v = v.saturating_sub(1); }
+                cds.retain(|_, v| *v > 0);
+            }
+        }
+        // 读档后立即认领已有风暴并下发真实阶段：玩家首次出现的那一 tick 立刻认领
+        // （避免开场按默认 stage=0 先画成第一形态），之后每 20 tick 兜底。
+        let has_player = host.players().server_players().first().is_some();
+        let first_player_tick = has_player && !ADOPT_PLAYER_SEEN.swap(true, std::sync::atomic::Ordering::Relaxed);
+        if !has_player { ADOPT_PLAYER_SEEN.store(false, std::sync::atomic::Ordering::Relaxed); }
+        if first_player_tick || now % 20 == 0 {
+            adopt_storms(host);
+        }
+        // 风暴已消散/被移除时，清掉它残留的方块簇展示实体与删块任务。
+        if now % 20 == 0 {
+            let alive_ids: Vec<u32> = lock(&STORMS).keys().copied().collect();
+            let orphan: Vec<u32> = lock(&CLUSTERS).iter().filter(|(_, (sid, _, _))| !alive_ids.contains(sid)).map(|(cid, _)| *cid).collect();
+            for cid in orphan {
+                if let Some(e) = host.entity(cid) { let _ = e.discard(host); }
+                lock(&CLUSTERS).remove(&cid);
+            }
+            lock(&BLOCK_JOBS).retain(|j| alive_ids.contains(&j.id));
+        }
+        // 清理存档里遗留或已脱离跟踪表的 ws_cluster 展示实体，避免旧存档里的方块簇越积越多。
+        if now % 200 == 0 && !lock(&STORMS).is_empty() {
+            let tracked: Vec<u32> = lock(&CLUSTERS).keys().copied().collect();
+            if let Some(player) = host.players().server_players().first().copied() {
+                if let Some(lv) = player.entity().level(host) {
+                    if let Some(ents) = lv.all_entities(host) {
+                        for e in ents {
+                            if tracked.contains(&e.id()) { continue; }
+                            if e.tags(host).map(|t| t.iter().any(|x| x == "ws_cluster")).unwrap_or(false) {
+                                let _ = e.discard(host);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 进世界后先在出生点旁边立起原版那座风暴小屋（storm_spawn_platform）。
+        // 小屋位置记在玩家持久化数据里：重进同一个存档只会认领原来的小屋，不会另盖一座。
+        // 建造过程拆成分 tick 任务（progress_storm_hut），不在 server_tick 内同步铺完整座小屋。
+        {
+            let player_info = host.players().server_players().first().copied().and_then(|p| {
+                let ent = p.entity();
+                match (ent.position(host), ent.level(host), p.dimension(host)) {
+                    (Some(feet), Some(level), Some(dim)) => Some((p, feet, level, dim.to_string())),
+                    _ => None,
+                }
+            });
+            if let Some((p, feet, level, dim)) = player_info
+                && dim == "minecraft:overworld"
+            {
+                // 同一进程内切换存档/新开世界时重置小屋相关的内存状态，
+                // 避免把上一个世界的小屋坐标、已封存标记、重试计数带进新世界。
+                if let Some(uid) = level.world_uid(host) {
+                    let changed = {
+                        let mut known = lock(&HUT_UID);
+                        if *known != Some(uid) { *known = Some(uid); true } else { false }
+                    };
+                    if changed {
+                        *lock(&HUT_JOB) = None;
+                        *lock(&HUT) = None;
+                        *lock(&HUT_MARK) = None;
+                        *lock(&HUT_ATTEMPTS) = 0;
+                        HUT_SEALED.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                if now % 40 == 0
+                    && !HUT_SEALED.load(std::sync::atomic::Ordering::Relaxed)
+                    && lock(&HUT_JOB).is_none()
+                {
+                    let saved = read_saved_hut(host, p);
+                    // 第一次跑（新进程/刚进这个存档）内存里还没有小屋：先看玩家存档里有没有上次记下的。
+                    if lock(&HUT).is_none() {
+                        if let Some((center, origin, sdim, mark)) = saved.clone()
+                            && sdim == dim
+                            && level.is_loaded(host, mark)
+                        {
+                            if hut_intact(host, level, mark) {
+                                let mut hut = lock(&HUT);
+                                *hut = Some((center, origin, sdim));
+                                *lock(&HUT_MARK) = Some(mark);
+                            } else {
+                                // 区块已加载而标记方块不在：小屋已经被用掉/拆掉，不重新盖。
+                                HUT_SEALED.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        // 区块没加载：这轮无法判定，等靠近/区块加载后再认领。
+                    }
+                    // 一次加锁读取状态，避免同一表达式重复 lock(&HUT) 自死锁。
+                    let (missing, stale) = {
+                        let hut = lock(&HUT);
+                        let mark = *lock(&HUT_MARK);
+                        let missing = match hut.as_ref() {
+                            None => true,
+                            Some((_c, _o, d)) => d != &dim,
+                        };
+                        let stale = match (hut.as_ref(), mark) {
+                            (Some((_c, _o, d)), Some(m)) if d == &dim => {
+                                level.is_loaded(host, m) && !hut_intact(host, level, m)
+                            }
+                            _ => false,
+                        };
+                        (missing, stale)
+                    };
+                    if stale {
+                        let mut hut = lock(&HUT);
+                        *hut = None;
+                        *lock(&HUT_MARK) = None;
+                        HUT_SEALED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if missing
+                        && !stale
+                        && !HUT_SEALED.load(std::sync::atomic::Ordering::Relaxed)
+                        && lock(&HUT_JOB).is_none()
+                    {
+                        // 本维度的记录还在但区块未加载：等区块加载后再认领，别急着判成没盖过。
+                        let waiting = saved.as_ref().is_some_and(|(_c, _o, sdim, mark)| sdim == &dim && !level.is_loaded(host, *mark));
+                        if waiting {
+                            // 下一轮再看
+                        } else if saved.is_some() {
+                            // 有其他维度的旧记录：说明这座存档已经有过小屋，不再盖。
+                            HUT_SEALED.store(true, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            let retry = {
+                                let mut n = lock(&HUT_ATTEMPTS);
+                                if *n < 30 { *n += 1; true } else { false }
+                            };
+                            if retry {
+                                let _ = place_storm_hut(host, level, feet, &dim, p);
+                            }
+                        }
+                    }
+                }
+                // 每 tick 推进一小步建造任务（最多 budget 个方块）。
+                if lock(&HUT_JOB).is_some() {
+                    if let Some(res) = progress_storm_hut(host) {
+                        {
+                            let mut d = lock(&DIAG);
+                            d.hut_end_tick = Some(now);
+                            d.hut_blocks = res.placed;
+                        }
+                        if res.placed > 0 {
+                            write_saved_hut(host, p, res.center, res.origin, &res.dim, res.mark);
+                            play_sound(host, level, "wither_storm:command_block_activates", feet, 2.0, 0.7);
+                            let _ = p.action_bar(host, Text::literal("东边出现了一座风暴小屋 · 用风暴核心在那里召唤"));
+                        }
+                    }
+                }
+            }
+        }
+        let ids: Vec<u32> = lock(&STORMS).keys().copied().collect();
+        for id in ids {
+            let Some(ent) = host.entity(id) else {
+                let bar_id = lock(&STORMS).remove(&id).map(|s| s.bar_id);
+                if let Some(bar_id) = bar_id {
+                    if let Some(bar) = host.boss_bar(&bar_id) { let _ = bar.remove(host); }
+                }
+                lock(&CLIENT_STORMS).remove(&id);
+                continue;
+            };
+            // 原版 WitherStormEntity 构造器设 noCulling=true，AbstractWitherStormRenderer.shouldRender
+            // 对该实体直接返回 true。这里用无限渲染剔除盒让引擎旁路视锥/遮挡剔除，
+            // 避免稍微转动视角风暴整只消失（渲染盒覆盖仅会话有效，需每 tick 补写）。
+            let _ = ent.set_render_bounding_box(host, Some([
+                [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+                [f64::INFINITY, f64::INFINITY, f64::INFINITY],
+            ]));
+            let pos = ent.position(host);
+            let level = ent.level(host);
+
+            let hp = host.living(ent).and_then(|l| l.health(host)).unwrap_or(BASE_HEALTH);
+            let max_hp = host.living(ent).and_then(|l| l.max_health(host)).unwrap_or(BASE_HEALTH).max(1.0);
+
+            // 致命伤触发：进入原版式拆解/撕裂死亡过场（拆解 → 中间进化吞噬者 → 撕裂）。
+            if let Some(st) = lock(&STORMS).get_mut(&id) {
+                if st.lethal_pending && !st.dying {
+                    st.lethal_pending = false;
+                    st.dying = true;
+                    st.death_ticks = 0;
+                }
+            }
+            let dying_state = lock(&STORMS).get(&id).map(|s| (s.dying, s.death_ticks, s.stage, s.bar_id.clone()));
+            if let Some((true, ticks, old_stage, dying_bar_id)) = dying_state {
+                let next_ticks = ticks + 1;
+                let seq_stage: u8 = if next_ticks < 240 { 13 } else if next_ticks < 300 { 14 } else { 16 };
+                {
+                    let mut map = lock(&STORMS);
+                    if let Some(st) = map.get_mut(&id) {
+                        st.death_ticks = next_ticks;
+                        st.stage = seq_stage;
+                        st.last_hp = 1.0;
+                    }
+                }
+                if let Some(ent_ref) = host.entity(id) {
+                    if old_stage != seq_stage {
+                        set_stage_tag(host, ent_ref, old_stage, seq_stage);
+                    }
+                }
+                if let Some(level) = level {
+                    if next_ticks % 8 == 0 {
+                        if let Some(p) = pos {
+                            let snd = if next_ticks < 240 { "minecraft:entity.wither.hurt" } else { "minecraft:entity.lightning_bolt.thunder" };
+                            play_sound(host, level, snd, [p[0], p[1] + 12.0, p[2]], 7.0, 0.45 + next_ticks as f32 * 0.002);
+                            send_particles(host, level, 0, [p[0], p[1] + 16.0, p[2]], [8.0, 10.0, 8.0], 0.8, 36);
+                        }
+                    }
+                    sync_state(host, id, seq_stage, 0.0, 0.0, level);
+                    if let Some(bar) = host.boss_bar(&dying_bar_id) {
+                        let _ = bar.set_name(host, Text::literal(stage_title(seq_stage)));
+                        let _ = bar.set_value(host, (100 - (next_ticks.min(360) * 100 / 360) as i32).clamp(0, 100));
+                    }
+                    if next_ticks >= 360 {
+                        let _ = ent.hurt(host, "minecraft:out_of_world", 100000.0, None, None);
+                    }
+                }
+                continue;
+            }
+
+            // 计算主目标（最近玩家）相对风暴身体的偏航/俯仰角，随状态同步给客户端做头部追踪。
+            let mut look_yaw = 0.0f32;
+            let mut look_pitch = 0.0f32;
+            let mut target_pt: Option<[f64; 3]> = None;
+            if let (Some(level), Some(pos)) = (level, pos) {
+                if let Some(players) = level.online_players(host) {
+                    let body_yaw = ent.rotation(host).map(|r| r[0]).unwrap_or(0.0);
+                    let head_y = pos[1] + if stage_at(host, id) >= 9 { 38.0 } else { 6.0 };
+                    let mut best = f64::MAX;
+                    for p in players {
+                        if let Some(pp) = p.entity().position(host) {
+                            let dx = pp[0] - pos[0];
+                            let dz = pp[2] - pos[2];
+                            let d2 = dx * dx + dz * dz;
+                            if d2 < best {
+                                best = d2;
+                                let target_yaw = dx.atan2(dz).to_degrees();
+                                look_yaw = ((target_yaw - body_yaw as f64 + 180.0).rem_euclid(360.0) - 180.0) as f32;
+                                let dy = pp[1] + 1.2 - head_y;
+                                look_pitch = dy.atan2(d2.sqrt().max(0.5)).to_degrees() as f32;
+                                target_pt = Some([pp[0], pp[1] + 1.2, pp[2]]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (stage, age, changed, bar_id, took_hit, roar_started, head_roar_ready) = {
+                let mut map = lock(&STORMS);
+                let Some(st) = map.get_mut(&id) else { continue };
+                st.age += 1;
+                let changed = false;
+                let took_hit = hp < st.last_hp - 0.25;
+                if took_hit {
+                    st.hurt = 8;
+                } else {
+                    st.hurt = st.hurt.saturating_sub(1);
+                }
+                st.last_hp = hp;
+                st.look_yaw = look_yaw;
+                st.look_pitch = look_pitch;
+                if let Some(tp) = target_pt { st.last_target_pos = Some(tp); }
+                // 原版咆哮节拍：阶段 ≥1 周期性张口咆哮（驱动 mouthAnim 0→2.0 再回落）。
+                st.roar = st.roar.saturating_sub(1);
+                st.bite = st.bite.saturating_sub(1);
+                st.eat_anim = st.eat_anim.saturating_sub(1);
+                st.evolve_anim = st.evolve_anim.saturating_sub(1);
+                st.shake = st.shake.saturating_sub(1);
+                st.next_roar = st.next_roar.saturating_sub(1);
+                let mut roar_started = false;
+                if st.stage >= 1 && st.roar == 0 && st.next_roar == 0 {
+                    st.roar = 45;
+                    let jitter = ((id as u64).wrapping_mul(31).wrapping_add(st.age.wrapping_mul(17)) % 140) as u16;
+                    st.next_roar = 170 + jitter;
+                    roar_started = true;
+                }
+                let mut head_roar_ready = [false; 3];
+                for i in 0..3 {
+                    st.head_injury[i] = st.head_injury[i].saturating_sub(1);
+                    st.head_atk_cd[i] = st.head_atk_cd[i].saturating_sub(1);
+                    st.head_roar_cd[i] = st.head_roar_cd[i].saturating_sub(1);
+                    if st.head_roar_cd[i] == 0 && st.stage >= 4 {
+                        let jitter = ((id as u64).wrapping_mul(53).wrapping_add(st.age.wrapping_mul(29)).wrapping_add(i as u64 * 11) % 600) as u16;
+                        st.head_roar_cd[i] = 400 + jitter;
+                        st.roar = st.roar.max(25);
+                        head_roar_ready[i] = true;
+                    }
+                }
+                (st.stage, st.age, changed, st.bar_id.clone(), took_hit, roar_started, head_roar_ready)
+            };
+
+            // 原版 phase>3 且 witherStormInvulnerability=true：每 20 tick 治疗 10 点。
+            if stage >= 9 && age % 20 == 0 {
+                let is_dying = lock(&STORMS).get(&id).map(|s| s.dying).unwrap_or(false);
+                if !is_dying {
+                    if let Some(living) = host.living(ent) {
+                        let cur = living.health(host).unwrap_or(0.0);
+                        let mx = living.max_health(host).unwrap_or(BASE_HEALTH).max(1.0);
+                        let _ = living.set_health(host, (cur + 10.0).min(mx));
+                    }
+                }
+            }
+            if roar_started {
+                if let Some(level) = level {
+                    if let Some(p) = pos {
+                        play_sound(host, level, "wither_storm:wither_storm_roar", [p[0], p[1] + if stage >= 9 { 30.0 } else { 6.0 }, p[2]], 4.0, if stage >= 9 { 0.5 } else { 0.75 });
+                    }
+                }
+            }
+
+            if took_hit {
+                if let Some(level) = level {
+                    sync_state(host, id, stage, look_yaw, look_pitch, level);
+                }
+            }
+            // 腹腔核心受击：按血量播原版命令方块受击/开裂音效。
+            if let (Some(level), true) = (level, age % 10 == 0) {
+                if let Some(cid) = lock(&STORMS).get(&id).and_then(|s| s.core_id) {
+                    if let Some(cent) = host.entity(cid) {
+                        if let Some(k) = host.effect_key("minecraft:invisibility") {
+                            if let Some(living) = host.living(cent) {
+                                let _ = living.add_effect(host, &ActiveEffect::new(k, 300, 0, false, false, false));
+                            }
+                        }
+                        let chp = host.living(cent).and_then(|l| l.health(host)).unwrap_or(0.0);
+                        let cmax = host.living(cent).and_then(|l| l.max_health(host)).unwrap_or(1.0).max(1.0);
+                        let prev = lock(&STORMS).get(&id).map(|s| s.core_hp).unwrap_or(-1.0);
+                        if prev < 0.0 {
+                            if let Some(st) = lock(&STORMS).get_mut(&id) { st.core_hp = chp; }
+                        }
+                        if chp < prev - 0.2 {
+                            if let (Some(cp), Some(cl)) = (cent.position(host), cent.level(host)) {
+                                let ratio = chp / cmax;
+                                let snd = if ratio < 0.4 { "wither_storm:command_block_cracks" } else { "wither_storm:command_block_damage" };
+                                play_block_sound(host, cl, snd, cp, 3.0, 1.0);
+                                send_particles(host, cl, 1, [cp[0], cp[1] + 1.0, cp[2]], [0.8, 0.8, 0.8], 0.2, 10);
+                            }
+                            if let Some(st) = lock(&STORMS).get_mut(&id) { st.core_hp = chp; }
+                        }
+                    }
+                }
+            }
+            // 腐化：风暴经过的地表逐格转为腐化方块（原版 tainting）。
+            if age % 10 == 0 {
+                if let (Some(level), Some(p)) = (level, pos) {
+                    taint_around(host, level, p, stage, id);
+                }
+            }
+            if let Some(bar) = host.boss_bar(&bar_id) {
+                if changed {
+                    let _ = bar.set_name(host, Text::literal(stage_title(stage)));
+                }
+                // 原版：bossbar 始终直接显示实体当前生命值 / 最大值；启动期靠每 10 tick 回血自然填充。
+                let pct = ((hp / max_hp) * 100.0).round() as i32;
+                let _ = bar.set_value(host, pct.clamp(0, 100));
+            }
+
+            if changed {
+                if let Some(ent_ref) = host.entity(id) {
+                    let old = if stage == 0 { 0 } else { stage - 1 };
+                    set_stage_tag(host, ent_ref, old, stage);
+                    if let Some(living) = host.living(ent_ref) {
+                        let _ = living.set_attribute_base(host, "minecraft:max_health", max_health_for(stage) as f64);
+                        let _ = living.set_attribute_base(host, "minecraft:armor", armor_for(stage));
+                    }
+                }
+                if let Some(level) = level {
+                    let snd = if stage >= 9 { "minecraft:entity.lightning_bolt.thunder" } else { "minecraft:entity.wither.shoot" };
+                    if let Some(p) = pos { play_sound(host, level, snd, [p[0], p[1] + 8.0, p[2]], 6.0, 0.6); }
+                    if let Some(bar) = host.boss_bar(&bar_id) { let _ = bar.set_name(host, Text::literal(stage_title(stage))); }
+                }
+            }
+
+            let mut gained: u64 = 0;
+            if let Some(level) = level {
+                if age % 20 == 0 {
+                    let cur_consumed = lock(&STORMS).get(&id).map(|s| s.consumed).unwrap_or(0);
+                    let title = stage_title_progress(stage, cur_consumed);
+                    if let Some(er) = host.entity(id) {
+                        let _ = er.set_custom_name(host, Some(Text::literal(title.clone())));
+                    }
+                    if let Some(bar) = host.boss_bar(&bar_id) {
+                        let _ = bar.set_name(host, Text::literal(title));
+                    }
+                }
+                if changed || age % 2 == 0 {
+                    sync_state(host, id, stage, look_yaw, look_pitch, level);
+                    if let Some(players) = level.online_players(host) {
+                        if let Some(bar) = host.boss_bar(&bar_id) {
+                            for p in players {
+                                let _ = bar.add_player(host, p);
+                            }
+                        }
+                    }
+                }
+                if let Some(pos) = pos {
+                    // 原版启动期：静止无敌，命令方块反复充能；50 秒结束时爆炸苏醒。
+                    if stage == 0 && age <= STARTUP_TICKS {
+                        // 原版 makeInvulnerable：血量从 1 开始，每 10 tick 治疗 (maxHealth-1)/startingInvulTicks*10。
+                        if age % 10 == 0 {
+                            if let Some(living) = host.living(ent) {
+                                let cur = living.health(host).unwrap_or(1.0);
+                                let step = (max_health_for(0) - 1.0) / STARTUP_TICKS as f32 * 10.0;
+                                let _ = living.set_health(host, (cur + step).min(max_health_for(0)));
+                            }
+                        }
+                        if age % 40 == 0 {
+                            play_sound(host, level, "wither_storm:command_block_activates", [pos[0], pos[1] + 3.0, pos[2]], 5.0, 0.7);
+                            send_particles(host, level, 0, [pos[0], pos[1] + 4.0, pos[2]], [2.0, 3.0, 2.0], 0.3, 24);
+                        }
+                        if age == STARTUP_TICKS {
+                            // 原版：末 tick 以风暴为中心、半径 7.0、mobGriefing 交互等级 MOB 生成真实爆炸。
+                            let eye_y = ent.position(host).map(|p| p[1]).unwrap_or(pos[1] + 3.0) + 3.0;
+                            let _ = level.explode(
+                                host,
+                                Some(ent),
+                                [pos[0], eye_y, pos[2]],
+                                7.0,
+                                false,
+                                ExplosionInteraction::Mob,
+                                ExplosionSettings::default(),
+                            );
+                            play_sound(host, level, "minecraft:entity.generic.explode", [pos[0], eye_y, pos[2]], 6.0, 0.6);
+                            play_sound(host, level, "wither_storm:command_block_destruct", [pos[0], eye_y, pos[2]], 5.0, 0.7);
+                            send_particles(host, level, 0, [pos[0], eye_y, pos[2]], [5.0, 5.0, 5.0], 0.8, 60);
+                            for p in level.online_players(host).unwrap_or_default() {
+                                let _ = p.action_bar(host, Text::literal("凋零风暴已经苏醒！"));
+                            }
+                        }
+                    } else {
+                    // 原版 phase7：consumed 达到 2,125,000 自动撕裂暴露腹腔；
+                    // 或玩家背包持有命令方块工具，倒计时 tillShouldShowHole(默认6分钟)+0~4分钟随机后开洞。
+                    // 只有在腹部洞口打开后才生成命令方块核心；本体在核心存活时完全无敌。
+                    let hole_ready = if stage >= 15 && !lock(&STORMS).get(&id).map(|s| s.dying).unwrap_or(true) {
+                        let tool_present = if age % 10 == 0 {
+                            let ps = level.online_players(host).unwrap_or_default();
+                            has_command_block_tool_in_inventory(host, &ps)
+                        } else { false };
+                        let mut map = lock(&STORMS);
+                        if let Some(st) = map.get_mut(&id) {
+                            if st.final_torn || stage >= 16 { st.hole_open = true; }
+                            if !st.hole_open && st.hole_need == 0 && tool_present {
+                                let r = rnd64(st.age.wrapping_mul(13) ^ id as u64);
+                                st.hole_need = (6u32 * 1200) + (r % 4800) as u32;
+                            }
+                            if !st.hole_open && st.hole_need > 0 {
+                                st.hole_timer = st.hole_timer.saturating_add(1);
+                                if st.hole_timer >= st.hole_need { st.hole_open = true; }
+                            }
+                            st.hole_open
+                        } else { false }
+                    } else { false };
+                    let need_core = stage >= 15 && hole_ready && age % 20 == 0 && lock(&STORMS).get(&id).map(|s| s.core_id.is_none()).unwrap_or(false);
+                    if need_core {
+                        if let Some(bl) = host.level(BOWELS_DIM) {
+                            place_bowels_podium(host, bl);
+                            let first = { let mut g = lock(&BOWELS_PLAN); if g.is_none() { *g = Some(build_bowels_plan()); true } else { false } };
+                            process_bowels_plan(host, bl, if first { 768 } else { 256 });
+                        }
+                        let core_pos = [8.5, 141.0, 8.5];
+                        if let Some(cid) = summon_storm_core(host, id, core_pos, BOWELS_DIM) {
+                            if let Some(st) = lock(&STORMS).get_mut(&id) {
+                                st.core_id = Some(cid);
+                                st.core_hp = 100.0;
+                            }
+                            play_sound(host, level, "wither_storm:command_block_summon", [pos[0], pos[1] + 20.0, pos[2]], 6.0, 0.8);
+                            send_particles(host, level, 0, [pos[0], pos[1] + 25.0, pos[2]], [6.0, 8.0, 6.0], 0.5, 60);
+                            if let Some(players) = level.online_players(host) {
+                                for p in players {
+                                    let _ = p.action_bar(host, Text::literal("风暴腹腔已暴露！设法进入风暴内部，摧毁腹腔里的命令方块核心"));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(cid) = lock(&STORMS).get(&id).and_then(|s| s.core_id) {
+                        tick_core_fight(host, id, cid);
+                    }
+                    // 原版 WitherStormEntity.doFlying：所有阶段都会飞行/悬停/朝终极目标移动。
+                    // phase<=3: slow_flying_speed 0.02、悬停高度 10、ascendSpeed 0.02、水平距离²>12000 才推进；
+                    // phase>3 : normal 0.02（距离>205 时 +0.03）、悬停高度 75、ascendSpeed 0.005、水平距离²>6000 才推进；
+                    // 目标静止且距离>122 时追击速度 min(0.4, dist*0.001)。速度积分按原版 0.6 阻尼 + 附加项。
+                    let phase_now = STAGE_PHASE[stage.min(16) as usize];
+                    let big = phase_now > 3;
+                    let body_yaw_deg = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
+                    let mut chosen: Option<(u32, f64, f64, f64, f64)> = None;
+                    if let Some(players) = level.online_players(host) {
+                        let mut best = f64::MAX;
+                        for p in players {
+                            if let Some(pp) = p.entity().position(host) {
+                                let dx = pp[0] - pos[0];
+                                let dz = pp[2] - pos[2];
+                                let d2 = dx * dx + dz * dz;
+                                if d2 < best && d2 < 512.0 * 512.0 {
+                                    best = d2;
+                                    chosen = Some((p.entity().id(), dx, dz, d2.sqrt(), d2));
+                                }
+                            }
+                        }
+                    }
+                    let (mut target_id_now, mut speed, mut move_dx, mut move_dz, mut can_move) = (None, 0.0f64, 0.0f64, 0.0f64, false);
+                    let mut shot_target: Option<[f64; 3]> = None;
+                    let mut shot_dist = f64::MAX;
+                    if let Some((pid, dx, dz, dist, d2)) = chosen {
+                        let tp = host.entity(pid).and_then(|e| e.position(host)).unwrap_or(pos);
+                        shot_target = Some(tp);
+                        shot_dist = dist;
+                        let (stationary, _) = {
+                            let mut map = lock(&STORMS);
+                            let Some(st) = map.get_mut(&id) else { continue };
+                            let changed = st.target_id != Some(pid);
+                            if changed {
+                                st.target_id = Some(pid);
+                                st.stationary_ticks = 0;
+                                st.last_target_pos = Some(tp);
+                            }
+                            // 原版 UltimateTargetManager 默认：targetStationaryMinutes=30（36000 tick）、
+                            // targetStationaryChunkRadius=8、usePhaseAsDistanceMultiplier=true、distanceMultiplier=1。
+                            let chunk_boundary = 8.0 * 16.0;
+                            if d2 <= chunk_boundary * chunk_boundary {
+                                let dist_ticks = (dist * (phase_now as f64 * 0.2 + 1.0)) as u32;
+                                let stationary_ticks_cfg = 30u32 * 1200;
+                                let threshold = stationary_ticks_cfg.saturating_sub(dist_ticks).max(2400);
+                                st.stationary_ticks = st.stationary_ticks.saturating_add(1).min(stationary_ticks_cfg);
+                                (st.stationary_ticks > threshold, changed)
+                            } else {
+                                st.stationary_ticks = 0;
+                                (false, changed)
+                            }
+                        };
+                        target_id_now = Some(pid);
+                        let min_dist_sq = if big { 6000.0 } else { 20.0 * 20.0 };
+                        if big {
+                            let chase = stationary && dist > 122.0;
+                            speed = if chase {
+                                (dist * 0.001).min(0.4)
+                            } else if dist > 205.0 {
+                                0.02 + 0.03
+                            } else {
+                                0.02
+                            };
+                        } else {
+                            // 原版 phase<4 getTarget：水平距离 >20 时用完整 3D 方向以 0.3 速度追目标。
+                            speed = 0.3;
+                        }
+                        if d2 > min_dist_sq && dist > 0.001 {
+                            let dy = tp[1] - pos[1];
+                            move_dx = dx / dist;
+                            move_dz = dz / dist;
+                            let _ = dy;
+                            can_move = true;
+                        }
+                    }
+                    // 原版高度：由机身宽度*1.5 半径扫描最高地表（此处用中心±半径5点采样保持性能），
+                    // yToStart=min(levelHeight-1, bbox.maxY)，phase<=3 悬停 +10 格，phase>3 悬停 +75 格。
+                    let gx = pos[0].floor() as i32;
+                    let gz = pos[2].floor() as i32;
+                    let height_r = if big { 40i32 } else { 8i32 };
+                    let highest = {
+                        let cached = lock(&GROUND_CACHE).get(&id).copied()
+                            .filter(|(at, _)| age >= *at && age - *at < 10).map(|(_, y)| y);
+                        if let Some(y) = cached { y } else {
+                            let y_start = (pos[1].floor() as i32 + 2).min(318);
+                            let mut h = -1i32;
+                            for (ox, oz) in [(0i32, 0i32), (height_r, 0), (-height_r, 0), (0, height_r), (0, -height_r)] {
+                                let y = column_top_solid(host, level, gx + ox, y_start, gz + oz, big);
+                                if y > h { h = y; }
+                            }
+                            lock(&GROUND_CACHE).insert(id, (age, h));
+                            h
+                        }
+                    };
+                    // 原版默认 phase4+ 为 75 格，叠加地表后实际落在 140+ 高度，实机过高；
+                    // 改为 early 20 / late 35，并允许下降修正（旧实现只会上升，召唤在高空会永远停在 100+）。
+                    let hover = if big { 35.0 } else { 20.0 };
+                    let ascend_speed = if big { 0.005 } else { 0.02 };
+                    let target_y = if highest >= 0 { highest as f64 + 1.0 + hover } else { pos[1] };
+                    let (mut nvx, mut nvy, mut nvz) = {
+                        let map = lock(&STORMS);
+                        match map.get(&id) {
+                            Some(st) => (st.vx, st.vy, st.vz),
+                            None => continue,
+                        }
+                    };
+                    // 原版 doFlying：X/Z 不做 0.6 衰减；Y 先乘 0.6，再加目标速度 - 当前速度*0.6。
+                    nvy *= 0.6;
+                    if can_move {
+                        nvx = nvx * 0.4 + move_dx * speed;
+                        nvz = nvz * 0.4 + move_dz * speed;
+                    } else {
+                        nvx *= 0.4;
+                        nvz *= 0.4;
+                    }
+                    let dy_goal = target_y - pos[1];
+                    if dy_goal.abs() > 0.05 {
+                        nvy = (dy_goal * ascend_speed).clamp(-0.22, 0.45);
+                    } else {
+                        nvy = 0.0;
+                    }
+                    let (nx, ny, nz) = (pos[0] + nvx, pos[1] + nvy, pos[2] + nvz);
+                    {
+                        let mut map = lock(&STORMS);
+                        if let Some(st) = map.get_mut(&id) {
+                            st.vx = nvx;
+                            st.vy = nvy;
+                            st.vz = nvz;
+                            st.target_id = target_id_now;
+                        }
+                    }
+                    let yaw_out = if can_move && chosen.is_some() {
+                        chosen.map(|(_, dx, dz, _, _)| [dx.atan2(dz).to_degrees() as f32, 0.0])
+                    } else { None };
+                    let _ = body_yaw_deg;
+                    if (nx - pos[0]).abs() > 1e-7 || (nz - pos[2]).abs() > 1e-7
+                        || (ny - pos[1]).abs() > 1e-7
+                    {
+                        let _ = ent.teleport_to(host, [nx, ny, nz], yaw_out);
+                    } else if let Some(y) = yaw_out {
+                        let _ = ent.teleport_to(host, [pos[0], pos[1], pos[2]], Some(y));
+                    }
+                    // 原版头部远程攻击：
+                    // phase<=1（stage 0-3）主头无牵引光束，每 40~60 tick 向目标发射普通凋灵头颅；
+                    // phase>3（stage 9+）各头部锚点每 60 tick 齐射凋灵头颅。
+                    if age > STARTUP_TICKS {
+                        if phase_now <= 1 {
+                            let cd = {
+                                let mut m = lock(&STORMS);
+                                match m.get_mut(&id) {
+                                    Some(st) => { if st.shot_cd > 0 { st.shot_cd -= 1; } st.shot_cd }
+                                    None => 0,
+                                }
+                            };
+                            if cd == 0 {
+                                let mut fired = false;
+                                if let Some(tp) = shot_target {
+                                    if shot_dist <= 64.0 {
+                                        let cur_pos = [nx, ny, nz];
+                                        let yaw_cur = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(body_yaw_deg);
+                                        let apexes = head_anchors(cur_pos, yaw_cur, stage);
+                                        let dim = lock(&STORMS).get(&id).map(|s| s.dimension.clone()).unwrap_or_default();
+                                        let aim = [tp[0], tp[1] + 1.0, tp[2]];
+                                        if let Some(apex) = apexes.first().copied() {
+                                            spawn_normal_skull(host, level, &dim, id, apex, aim);
+                                            fired = true;
+                                        }
+                                    }
+                                }
+                                let next_cd = if fired {
+                                    let r = rnd64(age.wrapping_mul(131) ^ id as u64 ^ 0x51ed270b);
+                                    (40 + (r % 21) as u16).max(40)
+                                } else { 10 };
+                                if let Some(st) = lock(&STORMS).get_mut(&id) { st.shot_cd = next_cd; }
+                            }
+                        }
+                        if stage >= 9 && age % 1800 == 20 {
+                            if let Some(tp) = shot_target {
+                                if shot_dist <= 128.0 {
+                                    let dim = lock(&STORMS).get(&id).map(|s| s.dimension.clone()).unwrap_or_default();
+                                    let yaw_cur = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(body_yaw_deg);
+                                    let anchors = head_anchors([nx, ny, nz], yaw_cur, stage);
+                                    let mut first = [nx, ny, nz];
+                                    let aim = [tp[0], tp[1] + 1.0, tp[2]];
+                                    for (i, apex) in anchors.iter().enumerate() {
+                                        if i == 0 { first = *apex; }
+                                        spawn_normal_skull(host, level, &dim, id, *apex, aim);
+                                        send_particles(host, level, 1, *apex, [0.6, 0.6, 0.6], 0.15, 8);
+                                    }
+                                    play_sound(host, level, "wither_storm:wither_storm_shoot", first, 5.0, 0.9);
+                                }
+                            }
+                        }
+                    }
+                    if stage == 0 && age < 100 && age % 20 == 0 {
+                        play_sound(host, level, "wither_storm:command_block_activates", [pos[0], pos[1] + 3.0, pos[2]], 5.0, 0.7);
+                        send_particles(host, level, 0, [pos[0], pos[1] + 4.0, pos[2]], [2.0, 3.0, 2.0], 0.3, 24);
+                    }
+                    if took_hit && age % 4 == 0 {
+                        play_sound(host, level, "wither_storm:wither_storm_hurt", [pos[0], pos[1] + 6.0, pos[2]], 4.0, 0.8);
+                        send_particles(host, level, 1, [pos[0], pos[1] + 6.0, pos[2]], [3.0, 4.0, 3.0], 0.15, 18);
+                    }
+                    // 近战反击：命中本体也能累计“击中光束头部”，让玩家有反制手段。
+                    if took_hit && phase_now > 1 {
+                        let yaw_hit = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(body_yaw_deg);
+                        let apex_hit = head_anchors(pos, yaw_hit, stage).into_iter().next().unwrap_or(pos);
+                        let dim_hit = lock(&STORMS).get(&id).map(|s| s.dimension.clone()).unwrap_or_default();
+                        let aim_hit = shot_target.unwrap_or([apex_hit[0] + 1.0, apex_hit[1] - 2.0, apex_hit[2]]);
+                        injure_head_hit(host, level, &dim_hit, id, stage, 0, apex_hit, aim_hit);
+                    }
+                    // 原版各头独立咆哮节拍（200-400 tick）：激活光束的头朝最近玩家吐出火焰凋灵头颅。
+                    if head_roar_ready.iter().any(|b| *b) {
+                        if let Some(players) = level.online_players(host) {
+                            let mut target: Option<[f64; 3]> = None;
+                            let mut best = 128.0f64 * 128.0;
+                            for p in players {
+                                if let Some(pp) = p.entity().position(host) {
+                                    let dx = pp[0] - pos[0]; let dz = pp[2] - pos[2];
+                                    let d2 = dx * dx + dz * dz;
+                                    if d2 < best { best = d2; target = Some([pp[0], pp[1] + 1.0, pp[2]]); }
+                                }
+                            }
+                            if let Some(tp) = target {
+                                let yaw = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
+                                let apexes = head_anchors(pos, yaw, stage);
+                                let dim = lock(&STORMS).get(&id).map(|s| s.dimension.clone()).unwrap_or_default();
+                                for (i, ready) in head_roar_ready.iter().enumerate() {
+                                    if !*ready || i >= apexes.len() { continue; }
+                                    if !head_beam_active(stage, i, injuries_now_for(id, i), false) { continue; }
+                                    spawn_flaming_skull(host, level, &dim, id, apexes[i], tp, false);
+                                }
+                            }
+                        }
+                    }
+                    tick_flaming_skulls(host, level, id, age);
+                    // 原版方块簇来源（Hunchback / Default / Small）每 tick 独立调度，
+                    // 到达风暴时按方块数量 1:1 计入 consumed；没有任何自定义倍率。
+                    {
+                        let cur_consumed = lock(&STORMS).get(&id).map(|s| s.consumed).unwrap_or(0);
+                        let phase_now = STAGE_PHASE[stage.min(16) as usize];
+                        let body_yaw_now = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
+                        // 原版牵引光束沿视线吸方块：每个头独立节拍，phase2 起主头、phase4 起三头。
+                        let injury_now = injuries_now_for(id, 0);
+                        let mut inj = [injury_now, injuries_now_for(id, 1), injuries_now_for(id, 2)];
+                        let dying_now = lock(&STORMS).get(&id).map(|s| s.dying).unwrap_or(false);
+                        let _ = &mut inj;
+                        let beam_taken = if stage >= 4 {
+                            // 原版每个头每 tick 检查自己的 nextClusterPickup；冷却在函数内按头独立维护。
+                            beam_pickup_original(host, level, id, pos, body_yaw_now, stage, age, inj, dying_now)
+                        } else { 0 };
+                        let _ = beam_taken; // 光束挖掉的方块已由返回的簇实体/延迟队列计入，不重复加
+                        let (ready, removed_now) = tick_cluster_sources(host, level, pos, id, phase_now, cur_consumed, age);
+                        let job_removed = tick_block_jobs(host, level, age, phase_now);
+                        // 删块即计入进度（block_display 仅视觉），避免飞行/上限导致永远卡在某一阶段。
+                        gained += ready + removed_now + job_removed + tick_clusters(host, level, pos, id, stage, body_yaw_now, age);
+                        if removed_now + job_removed > 0 {
+                            if let Some(st) = lock(&STORMS).get_mut(&id) { st.eat_anim = 26; }
+                        }
+                        // 移动端进化节奏：真实方块删除保持 1:1，吞噬进度按倍率折算。
+                        gained = gained.saturating_mul(consume_scale(phase_now));
+                    }
+                    // 腹腔：阶段 ≥14 站进风暴体内会被卷进去，视线受阻、视线扭曲并持续掉血。
+                    if stage >= 15 && age % 20 == 0 {
+                        bowels_tick(host, level, pos, stage, id);
+                    }
+                    // 凋零病：阶段 ≥3 时对风暴范围内的玩家逐级加重。
+                    if stage >= 3 && age % 20 == 0 {
+                        spread_sickness(host, level, pos, stage);
+                    }
+                    // 凋零感染：阶段 ≥6 把半径内的生物改造成共生体（对应原版 infected mob）。
+                    if stage >= 6 && age % 60 == 0 {
+                        infect_nearby(host, level, pos, ent, stage);
+                    }
+                    // 原版 phase>3 牵引光束会从地表/水体中抽水抽岩浆（每 5 tick 处理一次）。
+                    if stage >= 9 && age % 40 == 0 {
+                        let yaw = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
+                        remove_fluid_from_look(host, level, pos, yaw, stage, age);
+                    }
+                    if age % 100 == 0 {
+                        play_sound(host, level, "wither_storm:wither_storm_ambient", [pos[0], pos[1] + 10.0, pos[2]], 3.0, 0.55);
+                        let h = if stage >= 9 { 34.0 } else { 9.0 };
+                        send_particles(host, level, 0, [pos[0], pos[1] + h, pos[2]], [4.0, 4.0, 4.0], 0.1, if stage >= 9 { 24 } else { 8 });
+                    }
+                    // 原版实体吸取：tracked 物品/史莱姆按 0.5 朝吸收点拉；牵引光束内生物按 0.15~0.25 拉；
+                    // 进入吸收盒后物品按堆叠数、生物按 1 计入 consumed。
+                    if phase_now <= 3 || age % 6 == 0 {
+                        gained += pull_entities_original(host, level, pos, ent, id, stage, age);
+                    }
+                    }
+                }
+            }
+            // 吞噬量与阶段推进：达到 STAGE_REQ[stage+1] 时进化一个视觉子阶段。
+            if gained > 0 {
+                let mut map = lock(&STORMS);
+                if let Some(st) = map.get_mut(&id) {
+                    st.consumed = st.consumed.saturating_add(gained);
+                }
+            }
+            let mut evolve = false;
+            let mut just_torn = false;
+            let mut consumed_now = 0u64;
+            let mut tagged_now = 0u64;
+            {
+                let mut map = lock(&STORMS);
+                if let Some(st) = map.get_mut(&id) {
+                    if st.stage + 1 < STAGE_COUNT && st.consumed >= STAGE_REQ[(st.stage + 1) as usize] {
+                        st.stage += 1;
+                        st.tagged_consumed = st.consumed;
+                        st.evolve_anim = 34;
+                        evolve = true;
+                    }
+                    if !st.final_torn && st.consumed >= FINAL_REQ {
+                        st.final_torn = true;
+                        just_torn = true;
+                    }
+                    consumed_now = st.consumed;
+                    tagged_now = st.tagged_consumed;
+                }
+            }
+            if just_torn {
+                if let Some(level) = level {
+                    if let Some(p) = pos {
+                        play_sound(host, level, "wither_storm:wither_storm_splits", [p[0], p[1] + 20.0, p[2]], 8.0, 0.4);
+                        play_sound(host, level, "wither_storm:wither_storm_death", [p[0], p[1] + 10.0, p[2]], 8.0, 0.5);
+                        send_particles(host, level, 0, [p[0], p[1] + 25.0, p[2]], [12.0, 12.0, 12.0], 1.0, 120);
+                    }
+                    if let Some(players) = level.online_players(host) {
+                        for p in players {
+                            let _ = p.action_bar(host, Text::literal("凋零风暴已吞噬 2,125,000 单位 — 风暴内核完全暴露，它开始被撕碎"));
+                        }
+                    }
+                }
+            }
+            if evolve {
+                let new_stage = stage + 1;
+                if let Some(ent_ref) = host.entity(id) {
+                    set_stage_tag(host, ent_ref, stage, new_stage);
+                    if let Some(living) = host.living(ent_ref) {
+                        let _ = living.set_attribute_base(host, "minecraft:max_health", max_health_for(new_stage) as f64);
+                        let _ = living.set_attribute_base(host, "minecraft:armor", armor_for(new_stage));
+                    }
+                    let _ = ent_ref.remove_tag(host, &format!("ws_c_{tagged_now}"));
+                    let _ = ent_ref.add_tag(host, &format!("ws_c_{consumed_now}"));
+                }
+                if let Some(level) = level {
+                    let snd = if new_stage >= 9 { "wither_storm:wither_storm_evolves" } else { "wither_storm:wither_storm_thump" };
+                    if let Some(p) = pos { play_sound(host, level, snd, [p[0], p[1] + 8.0, p[2]], 6.0, 0.6); }
+                    // 进入完全体（阶段 14）时切入原版最终 BOSS 主题曲。
+                    if new_stage == 14 {
+                        if let Some(p) = pos { play_music(host, level, "wither_storm:wither_storm_final_boss_theme", [p[0], p[1] + 20.0, p[2]], 0.8, 1.0); }
+                    }
+                    // 每阶段推进播放一次血肉蠕动/震颤底噪，强化体量变化。
+                    if let Some(p) = pos { play_block_sound(host, level, "wither_storm:block_cluster_shake", [p[0], p[1] + 2.0, p[2]], 3.0, 0.8); }
+                }
+                if let Some(bar) = host.boss_bar(&bar_id) {
+                    let _ = bar.set_name(host, Text::literal(stage_title(new_stage)));
+                }
+                if let Some(level) = level {
+                    sync_state(host, id, new_stage, look_yaw, look_pitch, level);
+                }
+            } else if consumed_now != tagged_now {
+                // 每 5 秒持久化一次当前吞噬量
+                if age % 100 == 0 {
+                    if let Some(ent_ref) = host.entity(id) {
+                        let _ = ent_ref.remove_tag(host, &format!("ws_c_{tagged_now}"));
+                        let _ = ent_ref.add_tag(host, &format!("ws_c_{consumed_now}"));
+                    }
+                    if let Some(st) = lock(&STORMS).get_mut(&id) {
+                        st.tagged_consumed = consumed_now;
+                    }
+                }
+            }
+        }
+        tick_symbionts(host, now);
+    }
+}
+
+fn rot_y(v: [f64; 3], yaw_deg: f64) -> [f64; 3] {
+    let a = -yaw_deg.to_radians();
+    [v[0] * a.cos() + v[2] * a.sin(), v[1], -v[0] * a.sin() + v[2] * a.cos()]
+}
+
+/// 与 draw_tractor_beams 相同的原版头部锚点（世界坐标），主头在前。
+fn head_anchors(pos: [f64; 3], body_yaw: f64, stage: u8) -> Vec<[f64; 3]> {
+    let single = stage <= 8;
+    let only_main = single || stage == 13;
+    let count = if only_main { 1 } else { 3 };
+    let defs: [(f64, f64, f64); 3] = if single {
+        [(0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]
+    } else {
+        [(0.0, -32.0, -23.0), (-22.0, -65.0, -40.0), (32.0, -60.0, -24.0)]
+    };
+    let scale = if single { if stage <= 3 { 1.0 } else { 0.7 } } else { 3.0 };
+    let mut out = Vec::new();
+    for d in defs.iter().take(count) {
+        let local = [d.0 / 8.0 * scale, -(d.1 - 8.0) / 8.0 * scale, -d.2 / 8.0 * scale];
+        let r = rot_y(local, body_yaw);
+        out.push([pos[0] + r[0], pos[1] + r[1], pos[2] + r[2]]);
+    }
+    out
+}
+
+fn injuries_now_for(storm_id: u32, idx: usize) -> u16 {
+    lock(&STORMS).get(&storm_id).map(|s| s.head_injury[idx]).unwrap_or(0)
+}
+
+/// 原版 healFromChomp：吞噬非玩家生物时，风暴回复其最大生命的一半。
+fn heal_storm_from_chomp(host: &mut dyn ServerHost, storm: EntityRef, victim: Option<LivingRef>) {
+    let Some(v) = victim else { return };
+    let Some(vmax) = v.max_health(host) else { return };
+    let Some(sl) = host.living(storm) else { return };
+    let Some(cur) = sl.health(host) else { return };
+    let Some(smax) = sl.max_health(host) else { return };
+    let _ = sl.set_health(host, (cur + vmax * 0.5).min(smax));
+}
+
+fn active_head_slots(stage: u8) -> usize {
+    let single = stage <= 8;
+    let only_main = single || stage == 13;
+    if only_main { 1 } else { 3 }
+}
+
+/// 原版 tractorBeamActive(index)：phase>1；phase2-3 仅主头；stage13 仅主头；头部受伤期间熄灭。
+fn head_beam_active(stage: u8, idx: usize, injury: u16, dying: bool) -> bool {
+    if dying || idx >= active_head_slots(stage) { return false; }
+    if STAGE_PHASE[stage.min(16) as usize] <= 1 { return false; }
+    injury == 0
+}
+
+/// 原版 FlamingWitherSkull / BlueFlamingWitherSkull 发射：沿目标方向 0.1*方向*速度修正
+/// (默认 flamingSkullSpeedModifier=1.0)，这里以适合手感的 0.85 格/tick 直线飞行并记录尾焰。
+fn storm_skull_nbt(owner: Option<u128>, apex: [f64; 3], target: [f64; 3], speed: f64, blue: bool, tracked: bool) -> Compound {
+    let mut v = [target[0] - apex[0], target[1] - apex[1], target[2] - apex[2]];
+    let len = (v[0]*v[0] + v[1]*v[1] + v[2]*v[2]).sqrt().max(0.001);
+    v = [v[0]/len*speed, v[1]/len*speed, v[2]/len*speed];
+    let mut nbt = Compound::new();
+    nbt.insert("Motion".into(), Tag::List(vec![
+        Tag::Double(v[0].to_bits()),
+        Tag::Double(v[1].to_bits()),
+        Tag::Double(v[2].to_bits()),
+    ]));
+    // 引擎 NBT 字段名是 `dangerous`（小写）与 `Owner`；缺 Owner 的头颅只造成 5 点无来源魔法伤害，
+    // 带 Owner 才是原版 8 点 wither_skull 伤害与正确的爆炸归属。
+    if blue { nbt.insert("dangerous".into(), Tag::Byte(1)); }
+    nbt.insert("LeftOwner".into(), Tag::Byte(1));
+    nbt.insert("HasBeenShot".into(), Tag::Byte(1));
+    if let Some(u) = owner {
+        let uu = [(u >> 96) as i32, (u >> 64) as i32, (u >> 32) as i32, u as i32];
+        nbt.insert("Owner".into(), Tag::IntArray(uu.to_vec()));
+    }
+    if tracked { nbt.insert("Tags".into(), Tag::List(vec![Tag::String("ws_flaming_skull".into())])); }
+    nbt
+}
+
+fn spawn_normal_skull(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    dim: &str,
+    storm_id: u32,
+    apex: [f64; 3],
+    target: [f64; 3],
+) {
+    let owner: Option<u128> = None; // API 暂未向 ServerHost 暴露实体 UUID 读取
+    let nbt = storm_skull_nbt(owner, apex, target, 1.05, false, false);
+    // 朝目标方向前移 2.2 格再生成，避免无 Owner 的头颅第一 tick 撞进风暴自身碰撞箱。
+    let mut dir = [target[0]-apex[0], target[1]-apex[1], target[2]-apex[2]];
+    let dl = (dir[0]*dir[0] + dir[1]*dir[1] + dir[2]*dir[2]).sqrt().max(0.001);
+    dir = [dir[0]/dl, dir[1]/dl, dir[2]/dl];
+    let spawn = [apex[0] + dir[0]*2.2, apex[1] + dir[1]*2.2, apex[2] + dir[2]*2.2];
+    let _ = host.summon(dim, "minecraft:wither_skull", spawn, nbt);
+    play_sound(host, level, "wither_storm:wither_storm_shoot", apex, 4.0, 1.0);
+}
+
+fn spawn_flaming_skull(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    dim: &str,
+    storm_id: u32,
+    apex: [f64; 3],
+    target: [f64; 3],
+    blue: bool,
+) {
+    let owner: Option<u128> = None; // API 暂未向 ServerHost 暴露实体 UUID 读取
+    let spd = if blue { 0.8 } else { 0.85 };
+    let nbt = storm_skull_nbt(owner, apex, target, spd, blue, true);
+    let mut dir = [target[0]-apex[0], target[1]-apex[1], target[2]-apex[2]];
+    let dl = (dir[0]*dir[0] + dir[1]*dir[1] + dir[2]*dir[2]).sqrt().max(0.001);
+    dir = [dir[0]/dl, dir[1]/dl, dir[2]/dl];
+    let spawn = [apex[0] + dir[0]*2.2, apex[1] + dir[1]*2.2, apex[2] + dir[2]*2.2];
+    if let Some(id) = host.summon(dim, "minecraft:wither_skull", spawn, nbt) {
+        lock(&FLAMING_SKULLS).insert(id, (storm_id, blue, 0, spawn));
+        play_sound(host, level, "wither_storm:wither_storm_shoot", apex, 4.0, if blue { 0.7 } else { 1.0 });
+    }
+}
+
+/// 原版 CheckForHeadHit + WitherStormHead.checkAndCountAttack：
+/// 每个头需要 1-2 次（phase<=3）或 3-5 次（phase>3）命中，受伤 180/720 tick，期间光束熄灭，
+/// 并立刻吐出一枚蓝色火焰凋灵头颅。
+fn injure_head_hit(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    dim: &str,
+    storm_id: u32,
+    stage: u8,
+    head_idx: usize,
+    apex: [f64; 3],
+    target: [f64; 3],
+) {
+    let phase = STAGE_PHASE[stage.min(16) as usize];
+    // 牵引光束已激活的阶段（phase>1，即 stage>=4）都可以用箭/三叉戟/雪球等击中头部使其受伤熄火，
+    // 给前期被烈焰头颅压制的玩家提供反制手段。
+    if phase <= 1 { return; }
+    let mut injured_now = false;
+    {
+        let mut map = lock(&STORMS);
+        let Some(st) = map.get_mut(&storm_id) else { return };
+        if st.head_injury[head_idx] > 0 || st.head_atk_cd[head_idx] > 0 || st.dying { return; }
+        if st.head_need[head_idx] == 0 {
+            let r = rnd64(st.age ^ (storm_id as u64) << 8 ^ head_idx as u64);
+            st.head_need[head_idx] = if phase > 3 { 3 + (r % 3) as u8 } else { 1 + (r % 2) as u8 };
+        }
+        st.head_hits[head_idx] = st.head_hits[head_idx].saturating_add(1);
+        st.head_atk_cd[head_idx] = 12;
+        st.roar = st.roar.max(20);
+        if st.head_hits[head_idx] >= st.head_need[head_idx] {
+            st.head_hits[head_idx] = 0;
+            let r = rnd64(st.age.wrapping_mul(31) ^ (storm_id as u64) << 12 ^ head_idx as u64);
+            st.head_need[head_idx] = if phase > 3 { 3 + (r % 3) as u8 } else { 1 + (r % 2) as u8 };
+            st.head_injury[head_idx] = if phase > 3 { 720 } else { 180 };
+            st.shake = 10;
+            st.roar = st.roar.max(40);
+            injured_now = true;
+        }
+    }
+    if injured_now {
+        spawn_flaming_skull(host, level, dim, storm_id, apex, target, true);
+        play_sound(host, level, "wither_storm:wither_storm_hurt", apex, 4.0, 0.8);
+        send_particles(host, level, 0, apex, [1.2, 1.2, 1.2], 0.3, 24);
+    } else {
+        play_sound(host, level, "wither_storm:wither_storm_shoot", apex, 2.0, 1.2);
+    }
+}
+
+/// 火焰头颅每 tick 的尾焰与落地反馈；实体消失说明已爆炸或命中，触发镜头震动与冲击音效。
+fn tick_flaming_skulls(host: &mut dyn ServerHost, level: LevelRef, storm_id: u32, age: u64) {
+    let entries: Vec<(u32, bool, u32, [f64; 3])> = lock(&FLAMING_SKULLS).iter()
+        .filter(|(_, (sid, _, _, _))| *sid == storm_id)
+        .map(|(eid, (_, blue, life, last))| (*eid, *blue, *life, *last)).collect();
+    for (eid, blue, life, last) in entries {
+        if let Some(e) = host.entity(eid) {
+            if let Some(p) = e.position(host) {
+                if life % 2 == 0 {
+                    send_particles(host, level, if blue { 1 } else { 0 }, p, [0.18, 0.18, 0.18], 0.02, 3);
+                }
+                lock(&FLAMING_SKULLS).insert(eid, (storm_id, blue, life + 1, p));
+                if life > 240 {
+                    let _ = e.discard(host);
+                    lock(&FLAMING_SKULLS).remove(&eid);
+                }
+            }
+        } else {
+            lock(&FLAMING_SKULLS).remove(&eid);
+            if age > 0 {
+                play_sound(host, level, "wither_storm:flaming_skull_impact", last, 5.0, if blue { 0.8 } else { 1.0 });
+                send_particles(host, level, 2, last, [2.0, 2.0, 2.0], 0.5, if blue { 30 } else { 16 });
+                if let Some(st) = lock(&STORMS).get_mut(&storm_id) { st.shake = 8; }
+            }
+        }
+    }
+}
+
+fn point_segment_distance(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> (f64, f64) {
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    if len2 < 1e-9 { return (((p[0]-a[0]).powi(2)+(p[1]-a[1]).powi(2)+(p[2]-a[2]).powi(2)).sqrt(), 0.0); }
+    let t = (((p[0]-a[0])*ab[0] + (p[1]-a[1])*ab[1] + (p[2]-a[2])*ab[2]) / len2).clamp(0.0, 1.0);
+    let q = [a[0] + ab[0]*t, a[1] + ab[1]*t, a[2] + ab[2]*t];
+    (((p[0]-q[0]).powi(2)+(p[1]-q[1]).powi(2)+(p[2]-q[2]).powi(2)).sqrt(), t * len2.sqrt())
+}
+
+/// 按原版 WitherStormEntity 的实体吸取逻辑实现（不扩大范围、不额外加分）：
+/// 1. 物品/史莱姆：在 consumptionRadius+50 (+100 phase>=6) 内被 tracked，0.5 格/tick 拉向吸收点，
+///    进入吸收盒后物品按堆叠数量、史莱姆按 1 计入 consumed；
+/// 2. 牵引光束：3 个头各一条 90 格光束（phase<=1 未激活；phase2-3 仅主头；stage13 仅主头），
+///    光束锥宽容差 = 4.0 * ((距头距离+30) * 0.014)，与原版 TractorBeamHelper 一致；
+///    生物被拉速度 0.15~0.25（玩家 0.2），距离 clamp(0.1, 1.0)；
+/// 3. 光束内距头 <20 的非玩家生物转为 tracked，以 0.5 拉向吸收点，进入吸收盒 +1 并吞噬。
+fn pull_entities_original(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [f64; 3],
+    storm: EntityRef,
+    id: u32,
+    stage: u8,
+    age: u64,
+) -> u64 {
+    let phase = STAGE_PHASE[stage.min(16) as usize];
+    let giant = stage >= 9;
+    let center_y = pos[1] + if giant { 34.0 } else { 6.0 };
+    let absorption = [pos[0], center_y, pos[2]];
+    let (width, half_h) = if stage >= 13 { (15.0f64, 44.0f64) } else if giant { (10.0, 40.0) } else { (4.0, 7.0) };
+    let absorb_r = width * 1.15;
+    let consumed = lock(&STORMS).get(&id).map(|s| s.consumed).unwrap_or(0);
+    let consumption_radius = if phase > 3 { 80.0 } else { (12.0 + (consumed as f64 * 0.00445).round()).min(48.0) };
+    // 原版：consumptionRadius 内才加入 tracked；searchBox 额外 +50（phase>=6 再 +100）只用于垃圾清理。
+    let track_dist = consumption_radius;
+    // 性能：原版 searchBox 半径 230/高度 255 在 wasm 侧会一次返回数百实体并逐个体 host 查询；
+    // 实际吞噬/牵引只需要吸收半径(80) + 头部附近，收缩到 96×110 足够且实体量下降一个数量级。
+    let search_r = if phase > 3 { 80.0 } else { 60.0 };
+    let search_y = if phase > 3 { 88.0 } else { 80.0 };
+
+    let mut gained = 0u64;
+    let players = level.online_players(host).unwrap_or_default();
+    let player_ids: Vec<u32> = players.iter().map(|p| p.entity().id()).collect();
+    let player_pts: Vec<(u32, [f64; 3])> = players.iter()
+        .filter_map(|p| p.entity().position(host).map(|pp| (p.entity().id(), pp))).collect();
+    // 性能：先做一次 AABB 实体查询，后面的掉落物、生物、投射物与头部命中检查全部复用这份列表。
+    // 旧实现每 tick 调两次 level.item_entities（每次内部都全维度 all_entities）再调一次 all_entities。
+    let ents: Vec<EntityRef> = level.entities_in(
+        host,
+        [pos[0] - search_r, (pos[1] - search_y - 60.0).max(-64.0), pos[2] - search_r],
+        [pos[0] + search_r, (pos[1] + search_y + 60.0).min(320.0), pos[2] + search_r],
+    ).unwrap_or_default();
+    let mut item_counts: HashMap<u32, u32> = HashMap::new();
+    let mut item_ids: HashMap<u32, String> = HashMap::new();
+    for e in &ents {
+        if let Some(ie) = host.item_entity(*e) {
+            if let Some(st) = ie.stack(host) {
+                item_counts.insert(e.id(), st.count());
+                item_ids.insert(e.id(), st.item().id(host).to_string());
+            }
+        }
+    }
+
+    // 主目标（最近玩家）作为三个头的瞄准点；原版头部目标也是最近玩家。
+    let mut target_pos: Option<[f64; 3]> = None;
+    let mut target_pid: Option<u32> = None;
+    let mut best = f64::MAX;
+    for (pid, pp) in &player_pts {
+        let d2 = (pp[0]-pos[0]).powi(2) + (pp[2]-pos[2]).powi(2);
+        if d2 < best && d2 <= search_r * search_r {
+            best = d2;
+            target_pos = Some([pp[0], pp[1] + 1.0, pp[2]]);
+            target_pid = Some(*pid);
+        }
+    }
+
+    // 牵引光束头锚点：与渲染器 draw_tractor_beams 完全相同。原版 tractorBeamActive：
+    // phase<4 仅主头且 phase>1；phase>3 全部未伤头部（stage13 仅主头）。
+    let body_yaw = storm.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
+    let all_anchors: Vec<[f64; 3]> = if phase > 1 { head_anchors(pos, body_yaw, stage) } else { Vec::new() };
+    let (injuries, dying_now) = lock(&STORMS).get(&id).map(|s| (s.head_injury, s.dying)).unwrap_or(([0; 3], false));
+    // 原版 tractorBeamActive：受伤头部本轮熄灭，不再牵引/咬合/发射头颅。
+    let anchors: Vec<[f64; 3]> = all_anchors.iter().enumerate()
+        .filter(|(i, _)| head_beam_active(stage, *i, injuries[*i], dying_now))
+        .map(|(_, a)| *a).collect();
+    // 原版每个头独立持有目标：phase>=4 每个头选离自己最近的玩家；phase<4 只追主目标。
+    let anchor_targets: Vec<Option<[f64; 3]>> = anchors.iter().map(|a| {
+        if phase < 4 { return target_pos; }
+        let mut best_d = f64::MAX;
+        let mut tp: Option<[f64; 3]> = None;
+        for (_, pp) in &player_pts {
+            let d2 = (pp[0]-a[0]).powi(2) + (pp[1]+1.0-a[1]).powi(2) + (pp[2]-a[2]).powi(2);
+            if d2 < best_d && d2 <= 200.0 * 200.0 {
+                best_d = d2;
+                tp = Some([pp[0], pp[1] + 1.0, pp[2]]);
+            }
+        }
+        tp
+    }).collect();
+    // 原版 TractorBeamHelper：从头部沿视线投射，命中实心方块的交点即 cutoff（未命中则不截断）。
+    // 每 tick 每个头只做一次 clip；逐实体检测复用该结果，避免 O(实体数×头数) 次 200 格射线检测。
+    let mut beam_geoms: Vec<([f64; 3], [f64; 3], f64, f64)> = Vec::new();
+    for (ai, a) in anchors.iter().enumerate() {
+        let Some(tp) = anchor_targets.get(ai).copied().flatten() else { continue };
+        let v = [tp[0]-a[0], tp[1]-a[1], tp[2]-a[2]];
+        let vl = (v[0]*v[0]+v[1]*v[1]+v[2]*v[2]).sqrt();
+        if vl < 1e-5 { continue; }
+        let dir = [v[0]/vl, v[1]/vl, v[2]/vl];
+        let far = [a[0] + dir[0] * 200.0, a[1] + dir[1] * 200.0, a[2] + dir[2] * 200.0];
+        let cutoff = match level.clip(host, *a, far, ClipBlock::Collider, ClipFluid::None) {
+            Some(hit) if !hit.miss => {
+                ((hit.location[0]-a[0]).powi(2) + (hit.location[1]-a[1]).powi(2)
+                    + (hit.location[2]-a[2]).powi(2)).sqrt()
+            }
+            _ => 200.0,
+        };
+        let head_dist = ((tp[0]-a[0]).powi(2)+(tp[1]-a[1]).powi(2)+(tp[2]-a[2]).powi(2)).sqrt();
+        beam_geoms.push((*a, dir, cutoff, head_dist));
+    }
+    let inside_beam = |ep: [f64; 3]| -> Option<([f64; 3], f64)> {
+        for (a, dir, cutoff, head_dist) in &beam_geoms {
+            let dh = ((ep[0]-a[0]).powi(2)+(ep[1]-a[1]).powi(2)+(ep[2]-a[2]).powi(2)).sqrt();
+            let t = head_dist.min(*cutoff);
+            let closest = [a[0] + dir[0] * t, a[1] + dir[1] * t, a[2] + dir[2] * t];
+            let perp = ((ep[0]-closest[0]).powi(2)+(ep[1]-closest[1]).powi(2)+(ep[2]-closest[2]).powi(2)).sqrt();
+            let tol = 4.0 * ((dh + 30.0) * 0.014);
+            if perp <= tol && dh > 0.01 { return Some((*a, dh)); }
+        }
+        None
+    };
+    let in_absorb = |ep: [f64; 3]| -> bool {
+        let dx = ep[0] - absorption[0];
+        let dz = ep[2] - absorption[2];
+        dx * dx + dz * dz <= absorb_r * absorb_r && (ep[1] - absorption[1]).abs() <= half_h
+    };
+
+    // 玩家：原版通过牵引光束/头部目标以 0.2 拉向头部；进入头 BB（x±2, y-4..+2, z±2）
+    // 会被咬合造成原版 AttackDamage=3.5 伤害，而不是被吸收盒吞噬。
+    if target_pos.is_some() {
+        for p in &players {
+            let pe = p.entity();
+            let Some(pp) = pe.position(host) else { continue };
+            let pid = pe.id();
+            if Some(pid) == target_pid {
+                if let Some(a) = anchors.first().copied() {
+                    if phase < 4 || inside_beam(pp).is_some() {
+                        let d = [a[0]-pp[0], a[1]-pp[1], a[2]-pp[2]];
+                        let dl = (d[0]*d[0]+d[1]*d[1]+d[2]*d[2]).sqrt().max(0.001);
+                        let sp = 0.2 * dl.clamp(0.1, 1.0);
+                        let _ = pe.set_velocity(host, [d[0]/dl*sp, d[1]/dl*sp, d[2]/dl*sp]);
+                    }
+                }
+            } else if let Some((a, _)) = inside_beam(pp) {
+                let d = [a[0]-pp[0], a[1]-pp[1], a[2]-pp[2]];
+                let dl = (d[0]*d[0]+d[1]*d[1]+d[2]*d[2]).sqrt().max(0.001);
+                let sp = 0.2 * dl.clamp(0.1, 1.0);
+                let _ = pe.set_velocity(host, [d[0]/dl*sp, d[1]/dl*sp, d[2]/dl*sp]);
+            }
+            let mut chomped = false;
+            for a in &anchors {
+                if (pp[0] - a[0]).abs() <= 2.3 && (pp[2] - a[2]).abs() <= 2.3
+                    && pp[1] + 1.8 >= a[1] - 4.0 && pp[1] <= a[1] + 2.0
+                {
+                    chomped = true;
+                    let _ = pe.hurt(host, "minecraft:mob_attack", 3.5, Some(storm), Some(storm));
+                    break;
+                }
+            }
+            if chomped {
+                if let Some(st) = lock(&STORMS).get_mut(&id) { st.bite = 10; }
+                if (age as u32 + pid) % 6 == 0 {
+                    play_sound(host, level, "wither_storm:wither_storm_bite", pp, 2.0, 0.9);
+                }
+            }
+        }
+    }
+    // 原版 CheckForHeadHit：箭/三叉戟/雪球/蛋/末影珍珠命中激活光束的头部时计数受伤；
+    // 满次数后头部进入 180/720 tick 受伤状态并吐出蓝色火焰凋灵头颅。
+    let mut proj_hits: Vec<(usize, u32, [f64; 3])> = Vec::new();
+    for other in &ents {
+        let Some(kind) = other.kind(host) else { continue };
+        let kid = kind.id(host);
+        let short = kid.strip_prefix("minecraft:").unwrap_or(&kid);
+        if !matches!(short, "arrow" | "spectral_arrow" | "trident" | "snowball" | "egg" | "ender_pearl" | "experience_bottle") { continue; }
+        let Some(pp) = other.position(host) else { continue };
+        if STAGE_PHASE[stage.min(16) as usize] <= 1 { continue; }
+        for (hi, a) in all_anchors.iter().enumerate() {
+            if !head_beam_active(stage, hi, injuries[hi], dying_now) { continue; }
+            if (pp[0]-a[0]).abs() <= 2.4 && (pp[1]-a[1]).abs() <= 2.8 && (pp[2]-a[2]).abs() <= 2.4 {
+                if proj_hits.iter().any(|(x, _, _)| *x == hi) { continue; }
+                let mut target = [a[0], a[1], a[2] + 6.0];
+                let mut best_d = 64.0f64;
+                for (_, tp) in &player_pts {
+                    let d2 = (tp[0]-a[0]).powi(2)+(tp[1]-a[1]).powi(2)+(tp[2]-a[2]).powi(2);
+                    if d2 < best_d { best_d = d2; target = [tp[0], tp[1]+1.0, tp[2]]; }
+                }
+                proj_hits.push((hi, other.id(), pp));
+                let dim = lock(&STORMS).get(&id).map(|s| s.dimension.clone()).unwrap_or_default();
+                injure_head_hit(host, level, &dim, id, stage, hi, *a, target);
+                let _ = other.discard(host);
+                break;
+            }
+        }
+    }
+    for other in ents {
+        let oid = other.id();
+        if oid == id || player_ids.contains(&oid) { continue; }
+        let Some(op) = other.position(host) else { continue };
+        let dx = op[0] - pos[0];
+        let dy = op[1] - pos[1];
+        let dz = op[2] - pos[2];
+        if dx * dx + dz * dz > search_r * search_r || dy.abs() > search_y + 60.0 { continue; }
+        if other.kind(host).map(|k| k.id(host) == "minecraft:block_display").unwrap_or(false) { continue; }
+        if other.tags(host).map(|t| t.iter().any(|x| x == "ws_core" || x == "ws_minion" || x == "ws_infected" || x == "ws_flaming_skull" || x == "ws_cluster")).unwrap_or(false) { continue; }
+        let living = host.living(other);
+        let name = other.name(host).unwrap_or_default();
+        let is_item = item_counts.contains_key(&oid);
+        let item_id = item_ids.get(&oid).map(|s| s.as_str()).unwrap_or("");
+        let short = item_id.strip_prefix("minecraft:").unwrap_or(item_id);
+        // 原版 ABSORBABLE 排除 TNT；PICKABLE 道具过滤：垃圾在附近无玩家时删除；不可食物品仅在近距离才拉。
+        if name.to_lowercase().contains("tnt") || item_id.ends_with(":tnt") { continue; }
+        let junk = matches!(short, "kelp" | "stick" | "bamboo" | "cocoa_beans" | "wheat_seeds"
+            | "ink_sac" | "dirt" | "moss_carpet" | "egg" | "sapling" | "oak_sapling" | "spruce_sapling"
+            | "birch_sapling" | "jungle_sapling" | "acacia_sapling" | "dark_oak_sapling"
+            | "cherry_sapling" | "cod" | "salmon" | "pufferfish" | "tropical_fish"
+            | "dandelion" | "poppy" | "blue_orchid" | "allium" | "azure_bluet" | "red_tulip"
+            | "orange_tulip" | "white_tulip" | "pink_tulip" | "oxeye_daisy" | "cornflower"
+            | "lily_of_the_valley" | "wither_rose" | "sunflower" | "lilac" | "rose_bush" | "peony");
+        if is_item && phase > 3 && junk {
+            let near_player = player_pts.iter().any(|(_, pp)| {
+                (pp[0]-op[0]).powi(2) + (pp[1]-op[1]).powi(2) + (pp[2]-op[2]).powi(2) <= 8.0 * 8.0
+            });
+            if !near_player {
+                let _ = other.hurt(host, "minecraft:out_of_world", 100000.0, Some(storm), Some(storm));
+                continue;
+            }
+        }
+        let unappetizing = matches!(short, "wither_rose" | "wither_skeleton_skull" | "ender_pearl"
+            | "ender_eye" | "withered_flesh" | "withered_bone" | "super_tnt" | "formidibomb"
+            | "golden_apple_stew" | "withered_nether_star") || item_id.contains("command_block_");
+        if is_item && unappetizing {
+            let lim = if phase > 3 { 35.0 } else { 2.0 };
+            let d = ((op[0]-pos[0]).powi(2)+(op[1]-pos[1]).powi(2)+(op[2]-pos[2]).powi(2)).sqrt();
+            if d >= lim { continue; }
+        }
+        let is_slime = living.is_some() && (name.contains("史莱姆") || name.to_lowercase().contains("slime") || name.contains("岩浆怪"));
+        let ep3 = [op[0], op[1] + 0.5, op[2]];
+
+        // 1. tracked 物品/史莱姆：consumptionRadius+50(+100) 内，以 0.5 拉向吸收点。
+        if is_item || is_slime {
+            let d2 = (op[0]-pos[0]).powi(2) + (op[2]-pos[2]).powi(2);
+            if d2 <= track_dist * track_dist && (op[1] - center_y).abs() <= track_dist + 60.0 {
+                if in_absorb(ep3) {
+                    let count = if is_item { item_counts.get(&oid).copied().unwrap_or(1) as u64 } else { 1 };
+                    if living.is_some() { heal_storm_from_chomp(host, storm, living); }
+                    let _ = other.hurt(host, "minecraft:out_of_world", 100000.0, Some(storm), Some(storm));
+                    gained += count;
+                    if let Some(st) = lock(&STORMS).get_mut(&id) { st.bite = 10; }
+                    if (age as u32 + oid) % 8 == 0 {
+                        play_sound(host, level, "wither_storm:wither_storm_bite", op, 2.0, 0.9);
+                        send_particles(host, level, 0, op, [0.5, 0.5, 0.5], 0.25, 10);
+                    }
+                    continue;
+                }
+                let d = [absorption[0]-op[0], absorption[1]-op[1]-0.5, absorption[2]-op[2]];
+                let dl = (d[0]*d[0]+d[1]*d[1]+d[2]*d[2]).sqrt().max(0.001);
+                if dl >= 320.0 {
+                    let _ = other.teleport_to(host, absorption, None);
+                } else {
+                    let _ = other.set_velocity(host, [d[0]/dl*0.5, d[1]/dl*0.5, d[2]/dl*0.5]);
+                }
+                continue;
+            }
+            // 掉落物/史莱姆不在 tracked 范围时，仍可能落在牵引光束里被拉。
+        }
+
+        // 2. 牵引光束内的生物。
+        let Some((anchor, head_dist)) = inside_beam(ep3) else { continue };
+        let pullable_nonliving = name.contains("船") || name.to_lowercase().contains("boat")
+            || name.contains("矿车") || name.to_lowercase().contains("minecart");
+        if living.is_none() && !pullable_nonliving { continue; } // 原版 TRACTOR_BEAM_PULLABLE：船/矿车 0.4
+        if living.is_none() {
+            let d = [anchor[0]-op[0], anchor[1]-op[1]-0.5, anchor[2]-op[2]];
+            let dl = (d[0]*d[0]+d[1]*d[1]+d[2]*d[2]).sqrt().max(0.001);
+            let sp = 0.4 * dl.clamp(0.1, 1.0);
+            let _ = other.set_velocity(host, [d[0]/dl*sp, d[1]/dl*sp, d[2]/dl*sp]);
+            continue;
+        }
+        if head_dist < 20.0 {
+            // 进入距头 20 格：加入 tracked，以 0.5 拉向吸收点，进入吸收盒后 +1。
+            if in_absorb(ep3) {
+                heal_storm_from_chomp(host, storm, living);
+                let _ = other.hurt(host, "minecraft:out_of_world", 100000.0, Some(storm), Some(storm));
+                gained += 1;
+                if let Some(st) = lock(&STORMS).get_mut(&id) { st.bite = 10; }
+                if (age as u32 + oid) % 8 == 0 {
+                    play_sound(host, level, "wither_storm:wither_storm_bite", op, 2.2, 0.9);
+                    send_particles(host, level, 0, op, [0.5, 0.5, 0.5], 0.25, 12);
+                }
+            } else {
+                let d = [absorption[0]-op[0], absorption[1]-op[1]-0.5, absorption[2]-op[2]];
+                let dl = (d[0]*d[0]+d[1]*d[1]+d[2]*d[2]).sqrt().max(0.001);
+                if dl >= 320.0 {
+                    let _ = other.teleport_to(host, absorption, None);
+                } else {
+                    let _ = other.set_velocity(host, [d[0]/dl*0.5, d[1]/dl*0.5, d[2]/dl*0.5]);
+                }
+            }
+            // 头BB 近距离咬合。
+            if head_dist < 4.5 {
+                heal_storm_from_chomp(host, storm, living);
+                let _ = other.hurt(host, "minecraft:out_of_world", 100000.0, Some(storm), Some(storm));
+                gained += 1;
+            }
+        } else {
+            // 原版非玩家生物拉速：defaultSpeed(0.2) - 0.05 + rand(entity.id)*0.1 → 0.15~0.25。
+            let speed = 0.15 + rnd01(oid as u64) * 0.1;
+            let d = [anchor[0]-op[0], anchor[1]-op[1]-0.5, anchor[2]-op[2]];
+            let dl = (d[0]*d[0]+d[1]*d[1]+d[2]*d[2]).sqrt().max(0.001);
+            let sp = speed * dl.clamp(0.1, 1.0);
+            let _ = other.set_velocity(host, [d[0]/dl*sp, d[1]/dl*sp, d[2]/dl*sp]);
+        }
+    }
+    gained
+}
+
+/// 凋零感染：让风暴附近的生物变成凋零共生体——带有德紫光、加速与抗性的标记，
+/// 死亡时掉落污浊粉；同一时刻只改造少量目标，避免整片生物群一次性变异。
+fn infect_nearby(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], storm: EntityRef, stage: u8) {
+    // 性能：只查询风暴周围 24 格范围实体，不再全维度 all_entities（后期实体多时每次都会卡顿）。
+    let ents = level.entities_in(host, [pos[0]-24.0, pos[1]-24.0, pos[2]-24.0], [pos[0]+24.0, pos[1]+24.0, pos[2]+24.0]).unwrap_or_default();
+    let player_ids: Vec<u32> = level.online_players(host)
+        .unwrap_or_default()
+        .iter()
+        .map(|p| p.entity().id())
+        .collect();
+    let glow = host.effect_key("minecraft:glowing");
+    let slow = host.effect_key("minecraft:slowness");
+    let weak = host.effect_key("minecraft:weakness");
+    let max_infect = if stage >= 14 { 4 } else { 2 };
+    let mut infected = 0u32;
+    for other in ents {
+        if infected >= max_infect { break; }
+        let oid = other.id();
+        if oid == storm.id() || player_ids.contains(&oid) { continue; }
+        if STORMS.lock().map(|m| m.contains_key(&oid)).unwrap_or(false) { continue; }
+        let tags = other.tags(host).unwrap_or_default();
+        if tags.iter().any(|t| t == "ws_core" || t == "ws_infected" || t == "ws_minion") { continue; }
+        if host.living(other).and_then(|l| l.health(host)).map(|h| h <= 0.0).unwrap_or(true) { continue; }
+        let Some(op) = other.position(host) else { continue };
+        let (dx, dy, dz) = (op[0] - pos[0], op[1] - pos[1], op[2] - pos[2]);
+        if dx * dx + dy * dy + dz * dz > 24.0 * 24.0 { continue; }
+        let _ = other.add_tag(host, "ws_infected");
+        // 原版 sickened_* 近似：改名为「患病的X」、最大生命降到 70%、缓慢 I + 虚弱 I。
+        let base_name = other.name(host).unwrap_or_default();
+        let base_name = base_name.strip_prefix("患病的").unwrap_or(&base_name).to_string();
+        if !base_name.is_empty() {
+            let _ = other.set_custom_name(host, Some(Text::literal(format!("患病的{base_name}"))));
+            let _ = other.set_custom_name_visible(host, true);
+        }
+        if let Some(living) = host.living(other) {
+            if let Some(k) = glow { let _ = living.add_effect(host, &ActiveEffect::new(k, 1200, 0, false, true, false)); }
+            if let Some(k) = slow { let _ = living.add_effect(host, &ActiveEffect::new(k, 1200, 0, false, false, false)); }
+            if let Some(k) = weak { let _ = living.add_effect(host, &ActiveEffect::new(k, 1200, 0, false, false, false)); }
+            let mx = living.max_health(host).unwrap_or(20.0) as f64;
+            if mx > 0.0 {
+                let _ = other.add_tag(host, &format!("ws_mx_{mx}"));
+                let target = mx * 0.7;
+                let _ = living.set_attribute_base(host, "minecraft:max_health", target);
+                let _ = living.set_health(host, target as f32);
+            }
+        }
+        play_sound(host, level, "wither_storm:mob_infected", op, 2.5, 0.9);
+        send_particles(host, level, 1, [op[0], op[1] + 1.0, op[2]], [0.6, 0.9, 0.6], 0.2, 12);
+        infected += 1;
+    }
+}
+
+/// 凋零病：靠近风暴的玩家会逐级感染（I→III），等级越高凋零效果越强、并伴随周期伤害；
+/// 远离风暴 10 秒后逐级消退（冷却在 server_tick 里统一递减）。
+fn spread_sickness(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], stage: u8) {
+    let Some(players) = level.online_players(host) else { return };
+    let radius = (20.0 + stage as f64 * 2.0).min(56.0);
+    let radius2 = radius * radius;
+    let dim_id = level.dimension_id();
+    let token = lock(&SICKNESS_TOKEN).clone();
+    let mut sends: Vec<(PlayerRef, u8)> = Vec::new();
+    for p in players {
+        let pe = p.entity();
+        let pid = pe.id();
+        let Some(pp) = pe.position(host) else { continue };
+        let Some(pl) = pe.level(host) else { continue };
+        if pl.dimension_id() != dim_id { continue; }
+        let (dx, dy, dz) = (pp[0] - pos[0], pp[1] - pos[1], pp[2] - pos[2]);
+        let near = dx * dx + dy * dy + dz * dz <= radius2;
+        let lvl_before = lock(&SICKNESS).get(&pid).copied().unwrap_or(0);
+        let lvl = {
+            let mut st = lock(&SICKNESS_PROX);
+            let e = st.entry(pid).or_insert((0, 0, 0, 0));
+            if near {
+                e.0 = (e.0 + 20).min(12000); // 原版 requiredProximityTicks 600 秒
+                e.3 = 0;
+            } else if e.1 == 0 {
+                e.0 = e.0.saturating_sub(20);
+            }
+            // 感染后 applicationDelay 720 秒继续计时（原版 delayTicks 不要求一直在附近）。
+            if e.0 >= 12000 && e.1 < 14400 { e.1 += 20; }
+            let mut m = lock(&SICKNESS);
+            if e.1 >= 14400 {
+                let had = m.get(&pid).copied().unwrap_or(0);
+                if had == 0 { m.insert(pid, 1); }
+            }
+            if e.0 == 0 && e.1 == 0 {
+                e.3 = (e.3 + 20).min(9600); // cureDelay 480 秒
+                if e.3 >= 9600 { m.remove(&pid); }
+            }
+            let cur = m.get(&pid).copied().unwrap_or(0);
+            if cur > 0 {
+                // 原版 WitherSicknessEffect：amp0 每 7200 tick、amp1 每 3600、amp2+ 每 1800 掉 1 血。
+                let interval_calls = match cur { 1 => 360u32, 2 => 180u32, _ => 90u32 };
+                e.2 = e.2.saturating_add(1);
+                if e.2 >= interval_calls {
+                    e.2 = 0;
+                    let _ = pe.hurt(host, "minecraft:wither", 1.0, None, None);
+                    send_particles(host, level, 2, [pp[0], pp[1] + 1.0, pp[2]], [0.4, 0.7, 0.4], 0.04, 3);
+                }
+            }
+            cur
+        };
+        if lvl != lvl_before {
+            sends.push((p, lvl));
+            if lvl > lvl_before {
+                play_sound(host, level, "wither_storm:mob_infected", pp, 1.2, 0.85);
+            }
+        }
+    }
+    if let Some(token) = token {
+        for (p, lvl) in sends {
+            let _ = token.send(host, p, &lvl.to_string());
+        }
+    }
+}
+
+/// 凋零病消退：每 10 秒检查一次，按原版 cureDelay(480 秒) 在远离风暴后清除。
+fn decay_sickness(_host: &mut dyn ServerHost, level: LevelRef) {
+    let Some(players) = level.online_players(_host) else { return };
+    let active: Vec<u32> = players.iter().map(|p| p.entity().id()).collect();
+    let mut st = lock(&SICKNESS_PROX);
+    st.retain(|k, _| active.contains(k));
+}
+
+/// 触手鞭打：风暴身周的触手横扫玩家，造成魔法伤害并把玩家推开，
+/// 播放原版触手尖刺音效与粒子（每 2 秒最多一次，按阶段决定范围与伤害）。
+/// 原版 WitherStormEntity.removeFluidFromLook：phase>3 时每根激活的光束沿视线命中方块/流体后，
+/// 在命中点 13×13×13 内清掉水/岩浆（仅 y>63 的原版 tractorBeamFluidRemovalHeight 默认值）。
+fn remove_fluid_from_look(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], body_yaw: f64, stage: u8, age: u64) {
+    let anchors = head_anchors(pos, body_yaw, stage);
+    let players: Vec<[f64; 3]> = level.online_players(host).unwrap_or_default().iter()
+        .filter_map(|p| p.entity().position(host)).collect();
+    let mut air_state: Option<BlockState> = None;
+    // 每 20 tick 只处理一个头；射线落点不是水/岩浆时直接返回，避免对着陆地白扫 13³ 方块。
+    let pick = ((age / 40) as usize) % anchors.len().max(1);
+    for a in anchors.iter().skip(pick).take(1) {
+        let mut best_d = f64::MAX;
+        let mut tp: Option<[f64; 3]> = None;
+        for pp in &players {
+            let d2 = (pp[0]-a[0]).powi(2) + (pp[1]+1.0-a[1]).powi(2) + (pp[2]-a[2]).powi(2);
+            if d2 < best_d { best_d = d2; tp = Some([pp[0], pp[1] + 1.0, pp[2]]); }
+        }
+        let Some(tp) = tp else { continue };
+        let v = [tp[0]-a[0], tp[1]-a[1], tp[2]-a[2]];
+        let l = (v[0]*v[0]+v[1]*v[1]+v[2]*v[2]).sqrt();
+        if l < 1e-4 { continue; }
+        let end = [a[0] + v[0]/l*200.0, a[1] + v[1]/l*200.0, a[2] + v[2]/l*200.0];
+        let Some(hit) = level.clip(host, *a, end, ClipBlock::Collider, ClipFluid::Any) else { continue };
+        if hit.miss { continue; }
+        let hp = hit.block;
+        if hp[1] <= 63 { continue; }
+        let hit_is_fluid = level.block(host, hp).map(|k| {
+            let n = k.id(host);
+            n == "minecraft:water" || n == "minecraft:lava" || n.contains("water")
+        }).unwrap_or(false);
+        if !hit_is_fluid { continue; }
+        if air_state.is_none() {
+            let mut sy = hp[1] + 20;
+            while sy < 319 {
+                if let Some(k) = level.block(host, [hp[0], sy, hp[2]]) {
+                    if k.id(host).ends_with("air") {
+                        air_state = level.block_state(host, [hp[0], sy, hp[2]]);
+                        break;
+                    }
+                }
+                sy += 4;
+            }
+            if air_state.is_none() {
+                air_state = level.block_state(host, [hp[0], hp[1] + 100, hp[2]]);
+            }
+        }
+        let Some(air) = air_state else { continue };
+        let air_key = level.block(host, [hp[0], hp[1] + 100, hp[2]]).map(|k| k.id(host)).unwrap_or_default();
+        let _ = air_key;
+        for dx in -4..=4i32 {
+            for dy in -4..=4i32 {
+                for dz in -4..=4i32 {
+                    let p = [hp[0] + dx, hp[1] + dy, hp[2] + dz];
+                    if let Some(k) = level.block(host, p) {
+                        let n = k.id(host);
+                        if n == "minecraft:water" || n == "minecraft:lava" {
+                            let _ = level.set_block(host, p, air, BlockUpdateFlags::CLIENTS | BlockUpdateFlags::NEIGHBORS);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn tentacle_lash(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], storm: EntityRef, stage: u8) {
+    let Some(players) = level.online_players(host) else { return };
+    let radius = if stage >= 9 { 22.0 } else { 12.0 };
+    let radius2 = radius * radius;
+    let dim_id = level.dimension_id();
+    let dmg = 3.0 + stage as f32 * 0.35;
+    let mut hits = 0;
+    for p in players {
+        if hits >= 4 { break; }
+        let pe = p.entity();
+        let Some(pp) = pe.position(host) else { continue };
+        let Some(pl) = pe.level(host) else { continue };
+        if pl.dimension_id() != dim_id { continue; }
+        let (dx, dy, dz) = (pp[0] - pos[0], pp[1] - pos[1], pp[2] - pos[2]);
+        if dx * dx + dz * dz > radius2 { continue; }
+        // 只打风暴体量覆盖的高度范围，避免隔空扫到地面以下的玩家。
+        let top = if stage >= 9 { 40.0 } else { 14.0 };
+        if dy < -6.0 || dy > top { continue; }
+        let flat = (dx * dx + dz * dz).sqrt().max(0.001);
+        let _ = pe.set_velocity(host, [dx / flat * 1.6, 0.75, dz / flat * 1.6]);
+        let _ = pe.hurt(host, "minecraft:magic", dmg, Some(storm), Some(storm));
+        play_sound(host, level, "wither_storm:tentacle_spike_stab", pp, 2.2, 0.9);
+        send_particles(host, level, 1, [pp[0], pp[1] + 1.0, pp[2]], [0.7, 0.9, 0.7], 0.25, 14);
+        hits += 1;
+    }
+}
+
+/// 风暴腹腔：阶段 ≥14 时，玩家进入本体内侧会被真正“吞下”——传送到独立维度
+/// `wither_storm:bowels`（原版 flat 硬化血肉地面 + 原版腹腔生物群系），压黑/反胃、
+/// 播放腹腔循环音并周期性受到凋零伤害；风暴被击败或超过 60 秒后送回原位置。
+const BOWELS_DIM: &str = "wither_storm:bowels";
+const BOWELS_SPAWN: [f64; 3] = [8.5, 128.0, 26.5];
+static BOWELS_RETURN: LazyLock<Mutex<HashMap<u32, ([f64; 3], String, u64)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 腹腔维度地形：原版是整片硬化血肉里挖出的洞穴，这里分 tick 在出生点/基座周围
+/// 生成封闭的血肉洞窟（两层实心地面、穹顶、洞壁、肉柱、骨堆与顶灯），避免传送进去
+/// 只看到虚空并直接掉下去。方块类型索引：0 硬化血肉、1 感染血肉、2 腐化血肉、
+/// 3 凋灵痰块、4 萤石、5 腐化骨堆。
+struct BowelsPlan {
+    blocks: Vec<([i32; 3], u8)>,
+    cursor: usize,
+}
+static BOWELS_PLAN: LazyLock<Mutex<Option<BowelsPlan>>> = LazyLock::new(|| Mutex::new(None));
+
+fn bowels_hash(x: i32, z: i32, y: i32) -> u32 {
+    let mut h = (x as u32).wrapping_mul(374761393)
+        ^ (z as u32).wrapping_mul(668265263)
+        ^ (y as u32).wrapping_mul(2147483647);
+    h ^= h >> 13;
+    h = h.wrapping_mul(1274126177);
+    h ^ (h >> 16)
+}
+
+fn bowels_floor_kind(x: i32, z: i32) -> u8 {
+    match bowels_hash(x, z, 127) % 100 {
+        0..=11 => 1,
+        12..=19 => 2,
+        20..=21 => 3,
+        _ => 0,
+    }
+}
+
+fn bowels_shell_kind(x: i32, z: i32, y: i32) -> u8 {
+    match bowels_hash(x, z, y) % 100 {
+        0..=7 => 1,
+        8..=13 => 2,
+        14..=15 => 3,
+        _ => 0,
+    }
+}
+
+fn bowels_dome_top(x: i32, z: i32) -> i32 {
+    let dx = (x - 8) as f64 / 28.0;
+    let dz = (z - 16) as f64 / 28.0;
+    let d = (dx * dx + dz * dz).sqrt();
+    if d > 1.0 { return 0; }
+    140 + (6.0 * (1.0 - d * d).max(0.0).sqrt()).round() as i32
+}
+
+fn build_bowels_plan() -> BowelsPlan {
+    let (cx, cz) = (8i32, 16i32);
+    let rx = 28.0f64;
+    let rz = 28.0f64;
+    let spawn = [8.0f64, 26.0f64];
+    let mut floor_cols: Vec<(i32, i32, f64)> = Vec::new();
+    for x in (cx - 28)..=(cx + 28) {
+        for z in (cz - 28)..=(cz + 28) {
+            let dx = (x - cx) as f64 / rx;
+            let dz = (z - cz) as f64 / rz;
+            let d = (dx * dx + dz * dz).sqrt();
+            if d > 1.0 { continue; }
+            let ds = (x as f64 - spawn[0]).powi(2) + (z as f64 - spawn[1]).powi(2);
+            floor_cols.push((x, z, ds));
+        }
+    }
+    floor_cols.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    let mut blocks: Vec<([i32; 3], u8)> = Vec::with_capacity(22000);
+    // 先铺基座与出生点脚下的安全地面，再按离出生点由近到远铺满整层地面。
+    for x in 0..=16 {
+        for z in 0..=16 {
+            blocks.push(([x, 127, z], bowels_floor_kind(x, z)));
+            blocks.push(([x, 126, z], 0));
+        }
+    }
+    for (x, z, _) in &floor_cols {
+        blocks.push(([*x, 127, *z], bowels_floor_kind(*x, *z)));
+        blocks.push(([*x, 126, *z], 0));
+    }
+    // 穹顶、洞壁与穹顶垂下的肉瘤/石钟乳，按离出生点距离排序，近处先成形。
+    let mut shell: Vec<([i32; 3], u8, f64)> = Vec::new();
+    for x in (cx - 28)..=(cx + 28) {
+        for z in (cz - 28)..=(cz + 28) {
+            let dx = (x - cx) as f64 / rx;
+            let dz = (z - cz) as f64 / rz;
+            let d = (dx * dx + dz * dz).sqrt();
+            if d > 1.0 { continue; }
+            let top = bowels_dome_top(x, z);
+            if top <= 0 { continue; }
+            let ds = (x as f64 - spawn[0]).powi(2) + (z as f64 - spawn[1]).powi(2);
+            if d > 0.84 {
+                for y in 128..=(top + 2) {
+                    shell.push(([x, y, z], bowels_shell_kind(x, z, y), ds));
+                }
+            } else {
+                for y in top..=(top + 2) {
+                    shell.push(([x, y, z], bowels_shell_kind(x, z, y), ds));
+                }
+                // 穹顶向内垂下的短肉刺，增加洞窟轮廓。
+                if d < 0.78 && bowels_hash(x, z, 7) % 19 == 0 {
+                    shell.push(([x, top - 1, z], 1, ds));
+                    if bowels_hash(x, z, 9) % 3 == 0 {
+                        shell.push(([x, top - 2, z], 0, ds));
+                    }
+                }
+            }
+        }
+    }
+    shell.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    for (p, k, _) in shell { blocks.push((p, k)); }
+    // 四根连接地面与穹顶的血肉支柱（避开中央基座与出生点）。
+    for (px, pz) in [(22i32, 30i32), (-6, 30), (22, 2), (-6, 2)] {
+        let top = bowels_dome_top(px, pz).max(136);
+        for x in px..=(px + 1) {
+            for z in pz..=(pz + 1) {
+                for y in 128..top {
+                    let k = match (x + z + y) % 7 { 0 => 1, 1 => 2, 2 => 3, _ => 0 };
+                    blocks.push(([x, y, z], k));
+                }
+            }
+        }
+    }
+    // 穹顶照明：中央与四角嵌入萤石，照亮整座洞窟。
+    for (gx, gz) in [(8i32, 16i32), (0, 8), (16, 8), (0, 24), (16, 24), (8, 34), (8, 0)] {
+        let top = bowels_dome_top(gx, gz);
+        if top > 0 {
+            blocks.push(([gx, top, gz], 4));
+        }
+    }
+    // 地面散落几处原版腐化骨堆作为洞窟地标。
+    for (bx, bz) in [(1i32, 20i32), (15, 35), (2, 33), (15, 21)] {
+        blocks.push(([bx, 128, bz], 5));
+    }
+    BowelsPlan { blocks, cursor: 0 }
+}
+
+fn bowels_state<'a>(host: &dyn ServerHost, keys: &'a HashMap<String, BlockKey>) -> [Option<BlockState>; 6] {
+    [
+        palette_state(host, "wither_storm:hardened_flesh_block", keys),
+        palette_state(host, "wither_storm:infected_flesh_block", keys),
+        palette_state(host, "wither_storm:tainted_flesh_block", keys),
+        palette_state(host, "wither_storm:withered_phlegm_block", keys),
+        palette_state(host, "minecraft:glowstone", keys),
+        palette_state(host, "wither_storm:tainted_bone_pile", keys),
+    ]
+}
+
+fn process_bowels_plan(host: &mut dyn ServerHost, level: LevelRef, budget: usize) {
+    let Some(plan) = lock(&BOWELS_PLAN).take() else { return };
+    let mut plan = plan;
+    if plan.cursor >= plan.blocks.len() {
+        return;
+    }
+    let keys: HashMap<String, BlockKey> = lock(&STRUCT_KEYS).clone();
+    let states = bowels_state(host, &keys);
+    let mut placed = 0usize;
+    while placed < budget && plan.cursor < plan.blocks.len() {
+        let (p, k) = plan.blocks[plan.cursor];
+        if !level.is_loaded(host, p) { break; }
+        plan.cursor += 1;
+        placed += 1;
+        if let Some(state) = states[k as usize] {
+            let _ = level.set_block(host, p, state, BlockUpdateFlags::CLIENTS);
+        }
+    }
+    if plan.cursor < plan.blocks.len() {
+        *lock(&BOWELS_PLAN) = Some(plan);
+    }
+}
+
+fn bowels_safety_floor(host: &mut dyn ServerHost, level: LevelRef, x: i32, z: i32) {
+    let keys: HashMap<String, BlockKey> = lock(&STRUCT_KEYS).clone();
+    let states = bowels_state(host, &keys);
+    let Some(state) = states[0] else { return };
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            for y in 126..=127 {
+                let p = [x + dx, y, z + dz];
+                let _ = level.set_block(host, p, state, BlockUpdateFlags::CLIENTS);
+            }
+        }
+    }
+}
+
+/// 每 tick 检查：只要玩家在腹腔维度、或腹腔核心/洞口已出现，就铺基座并推进洞窟建造；
+/// 同时兜底防止玩家落在尚未建好的地面上方掉进虚空。
+fn bowels_ensure(host: &mut dyn ServerHost) {
+    let mut bowels_level: Option<LevelRef> = None;
+    let players = host.players().server_players().to_vec();
+    for p in players {
+        let ent = p.entity();
+        let (Some(lvl), Some(pp)) = (ent.level(host), ent.position(host)) else { continue };
+        if lvl.dimension_id() != BOWELS_DIM { continue; }
+        bowels_level = Some(lvl);
+        if pp[1] < 126.5 {
+            let bx = pp[0].floor() as i32;
+            let bz = pp[2].floor() as i32;
+            bowels_safety_floor(host, lvl, bx, bz);
+            if pp[1] < 122.0 {
+                let _ = ent.teleport_to_level(host, BOWELS_DIM, [pp[0], 128.6, pp[2]], None);
+            }
+        }
+    }
+    let storm_needs = lock(&STORMS).values().any(|s| s.core_id.is_some() || (s.stage >= 15 && s.hole_open));
+    if bowels_level.is_none() && !storm_needs { return; }
+    let Some(lvl) = bowels_level.or_else(|| host.level(BOWELS_DIM)) else { return; };
+    place_bowels_podium(host, lvl);
+    let first = {
+        let mut g = lock(&BOWELS_PLAN);
+        if g.is_none() {
+            *g = Some(build_bowels_plan());
+            true
+        } else {
+            false
+        }
+    };
+    // 首 tick 直接把基座/出生点周围近处地面铺好，之后每 tick 256 块推进，约 3 秒完成整座洞窟。
+    process_bowels_plan(host, lvl, if first { 768 } else { 256 });
+}
+
+fn bowels_tick(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], stage: u8, storm_id: u32) {
+    if stage < 15 { return; }
+    let hole_open = lock(&STORMS).get(&storm_id).map(|s| s.hole_open).unwrap_or(false);
+    if !hole_open { return; }
+    let dim_id = level.dimension_id();
+    let age = *lock(&TICK_COUNTER);
+    let half = if stage >= 15 { 9.0 } else { 6.5 };
+    // 1) 吞噬：站在本体内侧的玩家被传送进腹腔维度。
+    let mut swallow: Vec<(u32, [f64; 3])> = Vec::new();
+    if let Some(players) = level.online_players(host) {
+        for p in players {
+            let pe = p.entity();
+            let Some(pp) = pe.position(host) else { continue };
+            let Some(pl) = pe.level(host) else { continue };
+            if pl.dimension_id() != dim_id { continue; }
+            let (dx, dy, dz) = (pp[0] - pos[0], pp[1] - pos[1], pp[2] - pos[2]);
+            if dx * dx + dz * dz > half * half { continue; }
+            if dy < -8.0 || dy > 30.0 { continue; }
+            swallow.push((pe.id(), pp));
+        }
+    }
+    for (pid, pp) in swallow {
+        if lock(&BOWELS_RETURN).contains_key(&pid) { continue; }
+        let Some(ent) = host.entity(pid) else { continue };
+        if ent.teleport_to_level(host, BOWELS_DIM, BOWELS_SPAWN, None) {
+            lock(&BOWELS_RETURN).insert(pid, (pp, dim_id.to_string(), age));
+            play_sound(host, level, "wither_storm:bowels_transport", pp, 3.0, 0.9);
+            if let Some(p) = level.online_players(host).and_then(|ps| ps.iter().find(|x| x.entity().id() == pid).copied()) {
+                let _ = p.action_bar(host, Text::literal("你被卷进了凋零风暴的腹腔…"));
+            }
+        }
+    }
+    // 2) 腹腔内：持续效果、环境音、凋零伤害与送回。
+    let entries: Vec<(u32, ([f64; 3], String, u64))> =
+        lock(&BOWELS_RETURN).iter().map(|(k, v)| (*k, v.clone())).collect();
+    let storm_alive = lock(&STORMS).values().any(|s| s.stage >= 15 && !s.dying);
+    for (pid, (ret_pos, ret_dim, t0)) in entries {
+        let Some(player) = host.players().server_players().iter().copied()
+            .find(|p| p.entity().id() == pid) else {
+            lock(&BOWELS_RETURN).remove(&pid);
+            continue;
+        };
+        let ent = player.entity();
+        let inside_level = ent.level(host).filter(|l| l.dimension_id() == BOWELS_DIM);
+        let Some(bl) = inside_level else {
+            lock(&BOWELS_RETURN).remove(&pid);
+            let _ = player.action_bar(host, Text::literal("你从风暴腹腔里爬了出来"));
+            continue;
+        };
+        place_bowels_podium(host, bl);
+        if let Some(living) = host.living(ent) {
+            if let Some(k) = host.effect_key("minecraft:darkness") {
+                let _ = living.add_effect(host, &ActiveEffect::new(k, 120, 0, false, false, false));
+            }
+            if let Some(k) = host.effect_key("minecraft:nausea") {
+                let _ = living.add_effect(host, &ActiveEffect::new(k, 120, 0, false, false, false));
+            }
+        }
+        let bp = ent.position(host).unwrap_or(BOWELS_SPAWN);
+        if age % 60 == 0 {
+            play_sound(host, bl, "wither_storm:bowels_loop", [bp[0], bp[1] + 1.0, bp[2]], 2.2, 1.0);
+        }
+        if age % 120 == 0 {
+            play_sound(host, bl, "wither_storm:bowels_tremble", [bp[0], bp[1] + 1.0, bp[2]], 2.6, 0.9);
+        }
+        if age % 40 == 0 {
+            play_sound(host, bl, "wither_storm:bowels_mood", [bp[0], bp[1] + 1.0, bp[2]], 1.8, 1.0);
+            let _ = ent.hurt(host, "minecraft:wither", 1.5, None, None);
+        }
+        // 送到腹腔里超过 60 秒，或风暴已被击败，送回原位置。
+        if !storm_alive || age.saturating_sub(t0) > 1200 {
+            if ent.teleport_to_level(host, &ret_dim, ret_pos, None) {
+                lock(&BOWELS_RETURN).remove(&pid);
+                let _ = player.action_bar(host, Text::literal("你从风暴腹腔里爬了出来"));
+            }
+        }
+    }
+}
+
+// ===== 腐化（tainting）：风暴经过的地表逐格转成原版腐化方块 =====
+// 原版用 52 条 tainting 数据映射（石/土/沙/圆石/木板/原木/树叶/玻璃/南瓜/蘑菇/砂岩/火把）。
+// 这里把常用方块归成 14 类，注册期缓存目标方块 key，运行时直接写 BlockState。
+static TAINT_KEYS: LazyLock<Mutex<HashMap<&'static str, BlockKey>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static STRUCT_KEYS: LazyLock<Mutex<HashMap<String, BlockKey>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static PODIUM_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TAINT_RNG: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0x2545F4914F6CDD1D);
+
+fn taint_rand() -> u64 {
+    let mut y = TAINT_RNG.load(std::sync::atomic::Ordering::Relaxed);
+    y ^= y << 13;
+    y ^= y >> 7;
+    y ^= y << 17;
+    TAINT_RNG.store(y, std::sync::atomic::Ordering::Relaxed);
+    y
+}
+
+fn tainted_state(kind: &'static str) -> Option<BlockState> {
+    let key = *lock(&TAINT_KEYS).get(kind)?;
+    Some(BlockState::from(BlockStateRecord::new(key, 0)))
+}
+
+/// 原版方块 → 腐化类别的映射（按原版 tainting/block 数据归纳）。
+fn taint_kind(name: &str) -> Option<&'static str> {
+    let n = name.strip_prefix("minecraft:").unwrap_or(name);
+    if n.ends_with("_planks") { return Some("planks"); }
+    if n.ends_with("_log") || n.ends_with("_wood") || n.ends_with("_stem") || n.ends_with("_hyphae") {
+        return Some("log");
+    }
+    if n.ends_with("_leaves") { return Some("leaves"); }
+    if n.ends_with("_sandstone") { return Some("sandstone"); }
+    Some(match n {
+        "stone" | "granite" | "diorite" | "andesite" | "deepslate" | "cobbled_deepslate" | "tuff"
+        | "calcite" | "stone_bricks" | "smooth_stone" | "gravel" | "basalt" | "blackstone"
+        | "dripstone_block" | "pointed_dripstone" => "stone",
+        "dirt" | "grass_block" | "podzol" | "coarse_dirt" | "rooted_dirt" | "mud" | "mycelium"
+        | "farmland" | "dirt_path" | "snow_block" | "moss_block" => "dirt",
+        "sand" | "red_sand" | "suspicious_sand" => "sand",
+        "cobblestone" | "mossy_cobblestone" | "cobblestone_slab" | "cobblestone_stairs"
+        | "cobblestone_wall" => "cobblestone",
+        "glass" | "glass_pane" => "glass",
+        "pumpkin" => "pumpkin",
+        "carved_pumpkin" => "carved_pumpkin",
+        "jack_o_lantern" => "jack_o_lantern",
+        "sandstone" | "cut_sandstone" | "chiseled_sandstone" | "smooth_sandstone" => "sandstone",
+        "brown_mushroom" | "red_mushroom" | "brown_mushroom_block" | "red_mushroom_block" => "mushroom",
+        "torch" | "wall_torch" => "torch",
+        _ => return None,
+    })
+}
+
+fn taint_one(host: &mut dyn ServerHost, level: LevelRef, p: [i32; 3]) -> bool {
+    let Some(key) = level.block(host, p) else { return false };
+    let name = key.id(host);
+    let Some(kind) = taint_kind(&name) else { return false };
+    let Some(state) = tainted_state(kind) else { return false };
+    level.set_block(host, p, state, BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS).unwrap_or(false)
+}
+
+/// 腐化风暴周围的地表：每 10 tick 采样一批柱状位置，找到第一块固体后向下腐化 1-3 格。
+fn taint_around(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], stage: u8, storm_id: u32) {
+    if stage < 2 { return; }
+    // 没人在附近看就别刷腐化：腐化是观赏性效果，无观察者时跳过以省 CPU。
+    let watched = level.online_players(host).map(|ps| {
+        ps.iter().any(|p| {
+            p.entity().position(host).map(|pp| {
+                let (dx, dz) = (pp[0] - pos[0], pp[2] - pos[2]);
+                dx * dx + dz * dz < 96.0 * 96.0
+            }).unwrap_or(false)
+        })
+    }).unwrap_or(false);
+    if !watched { return; }
+    let radius = (14.0 + stage as f64 * 4.0).min(64.0);
+    let samples = (12 + stage as u32 * 2).min(44);
+    let cx = pos[0].floor() as i32;
+    let cy = pos[1].floor() as i32;
+    let cz = pos[2].floor() as i32;
+    let gy = lock(&GROUND_CACHE).get(&storm_id).map(|(_, y)| *y).unwrap_or(cy);
+    let scan_top = (cy + 8).min(gy + 20).min(318);
+    let scan_bottom = (gy - 30).max(-64);
+    for _ in 0..samples {
+        let r = taint_rand();
+        let ang = (r & 0xFFFF) as f64 / 65535.0 * std::f64::consts::TAU;
+        let dist = ((r >> 20) & 0xFFFF) as f64 / 65535.0 * radius;
+        let x = cx + (ang.cos() * dist).round() as i32;
+        let z = cz + (ang.sin() * dist).round() as i32;
+        let top = column_top_solid(host, level, x, scan_top, z, false);
+        let mut hit = false;
+        if top > -64 && top >= scan_bottom {
+            let y = top;
+            if let Some(key) = level.block(host, [x, y, z]) {
+                let name = key.id(host);
+                if !(name.contains("water") || name.contains("lava") || name.contains("bedrock")
+                    || name.contains("barrier") || name.contains("wither_storm:")) {
+                    // 首块固体及其下面 1-2 格（同一类才继续），形成有厚度的腐化层。
+                    for dy in 0..3 {
+                        if !taint_one(host, level, [x, y - dy, z]) {
+                            break;
+                        }
+                    }
+                    hit = true;
+                }
+            }
+        }
+        let _ = hit;
+    }
+}
+
+/// `/witherstorm taint`：以玩家为中心强制腐化一片区域，用于调试与演示。
+fn taint_manual(host: &mut dyn ServerHost, radius: i32) {
+    let Some(player) = host.players().server_players().first().copied() else { return };
+    let (Some(pp), Some(level)) = (player.entity().position(host), player.entity().level(host)) else { return };
+    let cx = pp[0].floor() as i32;
+    let cy = pp[1].floor() as i32;
+    let cz = pp[2].floor() as i32;
+    let mut n = 0;
+    for dx in -radius..=radius {
+        for dz in -radius..=radius {
+            if dx * dx + dz * dz > radius * radius { continue; }
+            for y in (cy - 12)..=(cy + 12) {
+                if taint_one(host, level, [cx + dx, y, cz + dz]) { n += 1; }
+            }
+        }
+    }
+    let _ = host.commands().feedback(Text::literal(format!("已腐化 {n} 个方块（半径 {radius}）")));
+    play_block_sound(host, level, "wither_storm:wither_storm_ambient", pp, 3.0, 1.0);
+}
+
+/// 结构方块表的方块状态：用方块自己的默认状态（`Block.defaultBlockState`），
+/// 不能拿 ordinal 0——带 `waterlogged` 的方块排列里第一项可能就是 waterlogged=true，
+/// 铺下去整屋都会变成水源。
+fn default_state(host: &dyn ServerHost, key: BlockKey) -> BlockState {
+    host.block_state_default(key)
+        .unwrap_or_else(|| BlockState::from(BlockStateRecord::new(key, 0)))
+}
+
+/// 在 Compound 里按字符串键取值（JavaString 是 UTF-16，不在 mod 导出面里）。
+fn comp_get<'a>(c: &'a Compound, key: &str) -> Option<&'a Tag> {
+    c.iter().find(|(k, _)| k.to_string_lossy() == key).map(|(_, v)| v)
+}
+
+fn comp_int(c: &Compound, key: &str) -> Option<i32> {
+    match comp_get(c, key)? {
+        Tag::Int(v) => Some(*v),
+        _ => None,
+    }
+}
+
+fn comp_remove(c: &mut Compound, key: &str) -> Option<Tag> {
+    let found = c.keys().find(|k| k.to_string_lossy() == key).cloned();
+    found.and_then(|k| c.remove(&k))
+}
+
+/// 玩家存档里记着的小屋：(屋心, 结构原点, 维度, 标记方块坐标)。放在 `PlayerPersisted` 子 compound 里，
+/// 死亡重生/首次离开末地时也会跟着走。
+fn read_saved_hut(host: &dyn ServerHost, p: PlayerRef) -> Option<([i32; 3], [i32; 3], String, [i32; 3])> {
+    let data = p.persistent_data(host)?;
+    let Tag::Compound(persisted) = comp_get(&data, "PlayerPersisted")? else { return None };
+    let Tag::Compound(hut) = comp_get(persisted, HUT_SAVE_KEY)? else { return None };
+    let Tag::String(dim) = comp_get(hut, "dim")? else { return None };
+    Some((
+        [comp_int(hut, "cx")?, comp_int(hut, "cy")?, comp_int(hut, "cz")?],
+        [comp_int(hut, "ox")?, comp_int(hut, "oy")?, comp_int(hut, "oz")?],
+        dim.to_string_lossy(),
+        [comp_int(hut, "mx")?, comp_int(hut, "my")?, comp_int(hut, "mz")?],
+    ))
+}
+
+/// 把小屋位置写进玩家持久化数据（保留 PlayerPersisted 里其它键）。
+fn write_saved_hut(host: &mut dyn ServerHost, p: PlayerRef, center: [i32; 3], origin: [i32; 3], dim: &str, mark: Option<[i32; 3]>) {
+    let mut data = p.persistent_data(host).unwrap_or_default();
+    let mut persisted = match comp_remove(&mut data, "PlayerPersisted") {
+        Some(Tag::Compound(c)) => c,
+        _ => Compound::new(),
+    };
+    let mut hut = Compound::new();
+    hut.insert("cx".into(), Tag::Int(center[0]));
+    hut.insert("cy".into(), Tag::Int(center[1]));
+    hut.insert("cz".into(), Tag::Int(center[2]));
+    hut.insert("ox".into(), Tag::Int(origin[0]));
+    hut.insert("oy".into(), Tag::Int(origin[1]));
+    hut.insert("oz".into(), Tag::Int(origin[2]));
+    let m = mark.unwrap_or([origin[0] + 6, origin[1] + 1, origin[2] + 6]);
+    hut.insert("mx".into(), Tag::Int(m[0]));
+    hut.insert("my".into(), Tag::Int(m[1]));
+    hut.insert("mz".into(), Tag::Int(m[2]));
+    hut.insert("dim".into(), Tag::String(dim.into()));
+    persisted.insert(HUT_SAVE_KEY.into(), Tag::Compound(hut));
+    data.insert("PlayerPersisted".into(), Tag::Compound(persisted));
+    let _ = p.set_persistent_data(host, data);
+}
+
+/// 小屋还在原地：模板里那块命令方块还在（各变体位置不同，所以按 build 时记下的坐标查）。
+fn hut_intact(host: &dyn ServerHost, level: LevelRef, mark: [i32; 3]) -> bool {
+    match level.block(host, mark) {
+        Some(key) => key.id(host).ends_with("command_block"),
+        None => false,
+    }
+}
+
+fn is_command_block_id(n: &str) -> bool {
+    n == "minecraft:command_block" || n == "minecraft:repeating_command_block" || n == "minecraft:chain_command_block"
+}
+fn is_summon_base_id(n: &str) -> bool {
+    n == "minecraft:soul_sand" || n == "minecraft:soul_soil"
+}
+fn is_wither_skull_id(n: &str) -> bool {
+    n.ends_with("wither_skeleton_skull") || n.ends_with("wither_skeleton_wall_skull")
+}
+fn is_air_id(n: &str) -> bool {
+    n == "minecraft:air" || n == "minecraft:cave_air" || n == "minecraft:void_air"
+}
+fn block_is(host: &dyn ServerHost, level: LevelRef, p: [i32; 3], f: fn(&str) -> bool) -> bool {
+    level.block(host, p).map(|k| f(&k.id(host))).unwrap_or(false)
+}
+
+/// 原版祭坛召唤（CWSM `WitherStormPatternChecker`）：
+/// 玩家把凋灵骷髅头放到 `^^^ / #$# / ~#~` 祭坛的最后一个空位（顶排中间或两侧）时，
+/// 清空 3×3 图案，在底排中间魂土上方生成凋零风暴并广播命令方块激活音效。
+fn try_altar_summon(host: &mut dyn ServerHost, level: LevelRef, dimension: &str, skull_pos: [i32; 3], placer: PlayerRef) -> bool {
+    let mut found: Option<([i32; 3], [i32; 3], bool)> = None; // (命令方块, 顶排中心, 是否沿 X)
+    'outer: for axis_x in [true, false] {
+        let (ux, uz) = if axis_x { (1, 0) } else { (0, 1) };
+        for d in [-1i32, 0, 1] {
+            // 落点骷髅是顶排三格中的第 d 格，反推顶排中心 t
+            let t = [skull_pos[0] - d * ux, skull_pos[1], skull_pos[2] - d * uz];
+            let c = [t[0], t[1] - 1, t[2]];
+            if !block_is(host, level, c, is_command_block_id) { continue; }
+            let mut ok = true;
+            // 顶排 ^^^：三只凋灵骷髅头（落点那格马上会被放下，当作已有）
+            for k in [-1i32, 0, 1] {
+                let q = [t[0] + k * ux, t[1], t[2] + k * uz];
+                if q == skull_pos { continue; }
+                if !block_is(host, level, q, is_wither_skull_id) { ok = false; break; }
+            }
+            // 中排 #$#：命令方块两侧是魂土/魂沙
+            if ok {
+                for k in [-1i32, 1] {
+                    if !block_is(host, level, [c[0] + k * ux, c[1], c[2] + k * uz], is_summon_base_id) { ok = false; break; }
+                }
+            }
+            // 底排 ~#~：中间魂土/魂沙，两侧空气
+            if ok && !block_is(host, level, [c[0], c[1] - 1, c[2]], is_summon_base_id) { ok = false; }
+            if ok {
+                for k in [-1i32, 1] {
+                    if !block_is(host, level, [c[0] + k * ux, c[1] - 1, c[2] + k * uz], is_air_id) { ok = false; break; }
+                }
+            }
+            if ok { found = Some((c, t, axis_x)); break 'outer; }
+        }
+    }
+    let Some((c, t, axis_x)) = found else { return false };
+    let (ux, uz) = if axis_x { (1, 0) } else { (0, 1) };
+    // 清空 3×3 图案（落点骷髅还没写入，放下一 tick 清单里清，同时消耗玩家手里的头颅）。
+    for row in 0..3 {
+        for k in [-1i32, 0, 1] {
+            let q = [t[0] + k * ux, t[1] - row, t[2] + k * uz];
+            if q == skull_pos { continue; }
+            let _ = level.remove_block(host, q, true);
+            send_particles(host, level, 1, [q[0] as f64 + 0.5, q[1] as f64 + 0.5, q[2] as f64 + 0.5], [0.25, 0.25, 0.25], 0.1, 8);
+        }
+    }
+    lock(&PENDING_ALTAR_CLEAR).push((dimension.to_string(), skull_pos));
+    // 用的是自动生成那座小屋的祭坛：小屋已经用掉，重进世界也不再重建。
+    if *lock(&HUT_MARK) == Some(c) {
+        *lock(&HUT) = None;
+        HUT_SEALED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    // 原版在底排中间魂土上方 0.55 格生成风暴本体。
+    let spawn_pos = [c[0] as f64 + 0.5, (c[1] - 1) as f64 + 0.55, c[2] as f64 + 0.5];
+    play_sound(host, level, "wither_storm:command_block_activates", spawn_pos, 4.0, 1.0);
+    let players: Vec<PlayerRef> = level.online_players(host).unwrap_or_default();
+    let mut nbt = Compound::new();
+    nbt.insert("CustomName".into(), text_component("凋零风暴"));
+    nbt.insert("Tags".into(), Tag::List(vec![
+        Tag::String("wither_storm".into()),
+        Tag::String("ws_stage_0".into()),
+    ]));
+    nbt.insert("NoAI".into(), Tag::Byte(1));
+    nbt.insert("NoGravity".into(), Tag::Byte(1));
+    nbt.insert("Invulnerable".into(), Tag::Byte(0));
+    nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
+    nbt.insert("Silent".into(), Tag::Byte(1));
+    nbt.insert("Health".into(), Tag::Float(BASE_HEALTH.to_bits()));
+    let mut attr = Compound::new();
+    attr.insert("id".into(), Tag::String("minecraft:max_health".into()));
+    attr.insert("base".into(), Tag::Double((BASE_HEALTH as f64).to_bits()));
+    attr.insert("modifiers".into(), Tag::List(vec![]));
+    let mut follow = Compound::new();
+    follow.insert("id".into(), Tag::String("minecraft:follow_range".into()));
+    follow.insert("base".into(), Tag::Double(0.0f64.to_bits()));
+    follow.insert("modifiers".into(), Tag::List(vec![]));
+    nbt.insert("Attributes".into(), Tag::List(vec![Tag::Compound(attr), Tag::Compound(follow)]));
+    let Some(id) = host.summon(dimension, "wither_storm:wither_storm", spawn_pos, nbt) else { return true };
+    if let Some(ent) = host.entity(id) {
+        if let Some(living) = host.living(ent) {
+            let _ = living.set_attribute_base(host, "minecraft:max_health", BASE_HEALTH as f64);
+            let _ = living.set_health(host, 1.0);
+        }
+    }
+    let bar_id = format!("wither_storm:bar_{id}");
+    let bar_players: Vec<PlayerRef> = if players.is_empty() { vec![placer] } else { players };
+    setup_boss_bar(host, &bar_id, 0, &bar_players);
+    lock(&STORMS).insert(
+        id,
+        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, roar: 0, next_roar: 120, bite: 0, eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+    );
+    lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
+    sync_stage(host, id, 0, level);
+    true
+}
+
+/// 下一 tick 清掉祭坛召唤时放下的那只骷髅（此时它已被原版放置，顺带消耗了玩家的头颅）。
+fn process_altar_cleanup(host: &mut dyn ServerHost) {
+    let list: Vec<(String, [i32; 3])> = {
+        let mut q = lock(&PENDING_ALTAR_CLEAR);
+        if q.is_empty() { return; }
+        std::mem::take(&mut *q)
+    };
+    for (dim, pos) in list {
+        let level = {
+            let players = host.players();
+            let mut lv = None;
+            for p in players.server_players() {
+                if p.dimension(host).map(|d| d.to_string()).as_deref() == Some(dim.as_str()) {
+                    lv = p.entity().level(host);
+                    break;
+                }
+            }
+            lv
+        };
+        let Some(level) = level else {
+            lock(&PENDING_ALTAR_CLEAR).push((dim, pos));
+            continue;
+        };
+        if block_is(host, level, pos, is_wither_skull_id) {
+            let _ = level.remove_block(host, pos, true);
+            send_particles(host, level, 1, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], [0.25, 0.25, 0.25], 0.1, 8);
+        }
+    }
+}
+
+/// 调色板状态串（`name[k=v,...]`）转 BlockState：走原版 NBT 读状态（容错保留合法属性，
+/// 未知/非法属性回落默认值），读不出来再退回该方块的默认状态。
+fn palette_state(host: &dyn ServerHost, spec: &str, keys: &HashMap<String, BlockKey>) -> Option<BlockState> {
+    let (base, props) = match spec.find('[') {
+        Some(i) if spec.ends_with(']') => (&spec[..i], Some(&spec[i + 1..spec.len() - 1])),
+        _ => (spec, None),
+    };
+    if let Some(inner) = props {
+        let mut props_nbt = Compound::new();
+        for pair in inner.split(',') {
+            if let Some((k, v)) = pair.split_once('=') {
+                props_nbt.insert(k.into(), Tag::String(v.into()));
+            }
+        }
+        let mut nbt = Compound::new();
+        nbt.insert("Name".into(), Tag::String(base.into()));
+        nbt.insert("Properties".into(), Tag::Compound(props_nbt));
+        if let Some(state) = host.block_state_from_nbt(&nbt) {
+            return Some(state);
+        }
+    }
+    let key = keys.get(base).copied()?;
+    Some(default_state(host, key))
+}
+
+/// 把一张结构方块表铺到 `origin`（表的 (0,0,0) 对齐到 origin），只发客户端更新。
+fn place_table(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    origin: [i32; 3],
+    blocks: &[[i16; 4]],
+    palette: &[&str],
+) -> u32 {
+    let keys: HashMap<String, BlockKey> = lock(&STRUCT_KEYS).clone();
+    let mut placed = 0;
+    for b in blocks {
+        let Some(spec) = palette.get(b[3] as usize) else { continue };
+        let Some(state) = palette_state(host, spec, &keys) else { continue };
+        let p = [origin[0] + b[0] as i32, origin[1] + b[1] as i32, origin[2] + b[2] as i32];
+        if level.set_block(host, p, state, BlockUpdateFlags::CLIENTS).unwrap_or(false) {
+            placed += 1;
+        }
+    }
+    placed
+}
+
+/// 只在风暴脚下铺平台的“地面那一层”（模板 y<=2 的方块），
+/// 不把小屋的墙和屋顶盖到风暴头上——那正是之前模型被埋掉的原因。
+fn place_platform_floor(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3]) {
+    let (blocks, palette, size) = platform_for_biome(host, level, pos);
+    let cx = pos[0].floor() as i32;
+    let cy = pos[1].floor() as i32 - 1;
+    let cz = pos[2].floor() as i32;
+    let origin = [cx - size[0] / 2, cy, cz - size[2] / 2];
+    let keys: HashMap<String, BlockKey> = lock(&STRUCT_KEYS).clone();
+    for b in blocks {
+        if b[1] > 2 { continue; }
+        let Some(spec) = palette.get(b[3] as usize) else { continue };
+        let Some(state) = palette_state(host, spec, &keys) else { continue };
+        let p = [origin[0] + b[0] as i32, origin[1] + b[1] as i32, origin[2] + b[2] as i32];
+        let _ = level.set_block(host, p, state, BlockUpdateFlags::CLIENTS);
+    }
+}
+
+/// 从 `from` 往下找第一块地面（跳过空气/水/岩浆/水生植物/冰/树叶），用于把小屋摆在地表。
+fn surface_y(host: &dyn ServerHost, level: LevelRef, x: i32, z: i32, from: i32) -> Option<i32> {
+    // 只认玩家脚边这一层附近的地面，别把海底/洞底当成地表。
+    for y in (from - 18..=from + 20).rev() {
+        let Some(key) = level.block(host, [x, y, z]) else { continue };
+        let name = key.id(host);
+        if name.ends_with("air")
+            || name == "minecraft:water" || name == "minecraft:lava" || name == "minecraft:bubble_column"
+            || name.contains("ice")
+            || name == "minecraft:seagrass" || name == "minecraft:tall_seagrass"
+            || name == "minecraft:kelp" || name == "minecraft:kelp_plant"
+            || name.ends_with("_leaves") || name == "minecraft:vine"
+            || name.ends_with("_log") || name.ends_with("_wood") || name.ends_with("_stem")
+            || name == "minecraft:bamboo_block"
+        {
+            continue;
+        }
+        return Some(y);
+    }
+    None
+}
+
+/// `(x, gy, z)` 这一柱是不是“干地”：地面往上的三层里不能有水/岩浆/冰/水生植物。
+fn column_dry(host: &dyn ServerHost, level: LevelRef, x: i32, gy: i32, z: i32) -> bool {
+    for dy in 1..=3 {
+        let Some(k) = level.block(host, [x, gy + dy, z]) else { return false };
+        let n = k.id(host);
+        if n == "minecraft:water" || n == "minecraft:lava" || n.contains("ice")
+            || n == "minecraft:bubble_column"
+            || n == "minecraft:seagrass" || n == "minecraft:tall_seagrass"
+            || n == "minecraft:kelp" || n == "minecraft:kelp_plant"
+            || n.ends_with("_leaves")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// 让风暴从小屋里破壳：以屋心为中轴掏空屋身与屋顶，屋基与四角残墙保留。
+fn carve_hut(host: &mut dyn ServerHost, level: LevelRef, feet: [i32; 3]) {
+    let floor_y = feet[1] - 1;
+    for dx in -6..=6i32 {
+        for dz in -6..=6i32 {
+            if dx * dx + dz * dz > 42 { continue; }
+            for dy in 1..=18i32 {
+                let bp = [feet[0] + dx, floor_y + dy, feet[2] + dz];
+                let Some(key) = level.block(host, bp) else { continue };
+                let name = key.id(host);
+                if name.ends_with("air") || name == "minecraft:bedrock" || name == "minecraft:barrier" {
+                    continue;
+                }
+                let _ = level.remove_block(host, bp, true);
+            }
+        }
+    }
+}
+
+/// 原版 storm_spawn_platform：启动分 tick 任务，逐 tick 检测地形、清障并放置小屋。
+fn place_storm_hut(host: &mut dyn ServerHost, level: LevelRef, feet: [f64; 3], dimension: &str, player: PlayerRef) -> bool {
+    if lock(&HUT_JOB).is_some() { return false; }
+    let storm_pos: Vec<[f64; 3]> = {
+        let ids: Vec<u32> = lock(&STORMS).keys().copied().collect();
+        ids.into_iter()
+            .filter_map(|id| host.entity(id).and_then(|e| e.position(host)))
+            .collect()
+    };
+    let (blocks, palette, size) = platform_for_biome(host, level, feet);
+    let budget = 32u32;
+    *lock(&HUT_JOB) = Some(HutJob {
+        player,
+        dim: dimension.to_string(),
+        feet,
+        fx: feet[0].floor() as i32,
+        fy: feet[1].floor() as i32,
+        fz: feet[2].floor() as i32,
+        blocks, palette, size, storm_pos,
+        phase: 0, candidate: 0, fallback: None, origin: [0; 3],
+        cursor: 0, total: 0, budget, ops: 0, placed: 0, mark: None, center: [0; 3], stall: 0,
+    });
+    {
+        let mut d = lock(&DIAG);
+        if d.hut_start_tick.is_none() { d.hut_start_tick = Some(*lock(&TICK_COUNTER) as u64); }
+    }
+    true
+}
+
+/// 推进小屋分 tick 任务：每 tick 最多处理 budget 个方块，按实际完成量动态升降预算（8..=96）。
+fn progress_storm_hut(host: &mut dyn ServerHost) -> Option<HutResult> {
+    let mut job = lock(&HUT_JOB).take()?;
+    let Some(level) = job.player.entity().level(host) else { return None };
+    if job.player.dimension(host).map(|d| d.to_string()).as_deref() != Some(job.dim.as_str()) {
+        // 玩家切维度/退出世界：放弃任务，不写存档标记。
+        return None;
+    }
+    let before = (job.phase, job.candidate, job.cursor);
+    let candidates: [(i32, i32); 16] = [
+        (26, 0), (-26, 0), (0, 26), (0, -26),
+        (40, 22), (-40, 22), (40, -22), (-40, -22),
+        (56, 0), (-56, 0), (0, 56), (0, -56),
+        (64, 40), (-64, 40), (64, -40), (-64, -40),
+    ];
+    let mut finished: Option<HutResult> = None;
+    let mut keep = true;
+    loop {
+        match job.phase {
+            0 => {
+                if job.candidate >= candidates.len() {
+                    if let Some(origin) = job.fallback.take() {
+                        job.origin = origin;
+                        job.phase = 1;
+                        job.cursor = 0;
+                        job.total = ((job.size[0] + 2).max(1) * (job.size[2] + 2).max(1) * 20) as usize;
+                        job.ops = 0;
+                        continue;
+                    }
+                    finished = Some(HutResult { center: job.center, origin: job.origin, dim: job.dim.clone(), mark: job.mark, placed: 0 });
+                    keep = false;
+                    break;
+                }
+                let (ox, oz) = candidates[job.candidate];
+                job.candidate += 1;
+                let bx = job.fx + ox;
+                let bz = job.fz + oz;
+                if job.storm_pos.iter().any(|p| (p[0] - bx as f64).abs() < 40.0 && (p[2] - bz as f64).abs() < 40.0) {
+                    continue;
+                }
+                // 不强制加载区块：中心/四角任一区块未加载就换下一个候选点。
+                let sx = job.size[0] / 2; let sz = job.size[2] / 2;
+                let probe = [[bx, job.fy, bz], [bx + sx, job.fy, bz + sz], [bx - sx, job.fy, bz - sz],
+                             [bx + sx, job.fy, bz - sz], [bx - sx, job.fy, bz + sz]];
+                if probe.iter().any(|p| !level.is_loaded(host, *p)) { continue; }
+                let Some(gy) = surface_y(host, level, bx, bz, job.fy) else { continue };
+                if !column_dry(host, level, bx, gy, bz) { continue; }
+                let mut hs: Vec<i32> = Vec::new();
+                let mut corners_dry = true;
+                for (dx, dz) in [(0, 0), (sx, sz), (-sx, -sz), (sx, -sz), (-sx, sz)] {
+                    if let Some(h) = surface_y(host, level, bx + dx, bz + dz, job.fy) {
+                        if !column_dry(host, level, bx + dx, h, bz + dz) { corners_dry = false; }
+                        hs.push(h);
+                    }
+                }
+                if hs.is_empty() || !corners_dry { continue; }
+                let flat = hs.iter().max().unwrap() - hs.iter().min().unwrap() <= 4;
+                let origin = [bx - sx, gy, bz - sz];
+                if flat {
+                    job.origin = origin;
+                    job.phase = 1;
+                    job.cursor = 0;
+                    job.total = ((job.size[0] + 2).max(1) * (job.size[2] + 2).max(1) * 20) as usize;
+                    job.ops = 0;
+                } else if job.fallback.is_none() {
+                    job.fallback = Some(origin);
+                }
+                // 每 tick 只检测一个候选点，避免卡服。
+                break;
+            }
+            1 => {
+                let w = (job.size[0] + 2).max(1);
+                let dpt = (job.size[2] + 2).max(1);
+                while (job.ops < job.budget) && (job.cursor < job.total) {
+                    let i = job.cursor;
+                    job.cursor += 1;
+                    let dx = (i % w as usize) as i32 - 1;
+                    let t = i / w as usize;
+                    let dz = (t % dpt as usize) as i32 - 1;
+                    let dy = (t / dpt as usize) as i32 + 1;
+                    let bp = [job.origin[0] + dx, job.origin[1] + dy, job.origin[2] + dz];
+                    if !level.is_loaded(host, bp) { job.cursor = i; break; }
+                    job.ops += 1;
+                    let Some(key) = level.block(host, bp) else { continue };
+                    let name = key.id(host);
+                    if name.ends_with("air") || name == "minecraft:bedrock" || name == "minecraft:barrier" { continue; }
+                    let _ = level.remove_block(host, bp, true);
+                }
+                if job.cursor >= job.total {
+                    job.phase = 2;
+                    job.cursor = 0;
+                    job.ops = 0;
+                    break;
+                }
+                // 达到预算说明本 tick 已饱和：轻微降速；未饱和则回升。
+                if job.ops >= job.budget { job.budget = (job.budget * 3 / 4).max(8); }
+                else { job.budget = (job.budget + 8).min(96); }
+                break;
+            }
+            2 => {
+                let keys: HashMap<String, BlockKey> = lock(&STRUCT_KEYS).clone();
+                let mut blocked = false;
+                while (job.ops < job.budget) && (job.cursor < job.blocks.len()) {
+                    let idx = job.cursor;
+                    job.cursor += 1;
+                    let b = job.blocks[idx];
+                    let bp = [job.origin[0] + b[0] as i32, job.origin[1] + b[1] as i32, job.origin[2] + b[2] as i32];
+                    if !level.is_loaded(host, bp) { blocked = true; job.cursor = idx; break; }
+                    job.ops += 1;
+                    let Some(spec) = job.palette.get(b[3] as usize) else { continue };
+                    let Some(state) = palette_state(host, spec, &keys) else { continue };
+                    if level.set_block(host, bp, state, BlockUpdateFlags::CLIENTS).unwrap_or(false) {
+                        job.placed += 1;
+                    }
+                }
+                if blocked { break; }
+                if job.cursor >= job.blocks.len() {
+                    let center = [job.origin[0] + job.size[0] / 2, job.origin[1] + 1, job.origin[2] + job.size[2] / 2];
+                    let mark = job.blocks.iter().find_map(|b| {
+                        let spec = job.palette.get(b[3] as usize)?;
+                        let name = spec.split('[').next().unwrap_or(spec);
+                        name.ends_with("command_block")
+                            .then_some([job.origin[0] + b[0] as i32, job.origin[1] + b[1] as i32, job.origin[2] + b[2] as i32])
+                    });
+                    job.center = center;
+                    job.mark = mark;
+                    if job.placed > 0 {
+                        let mut hut = lock(&HUT);
+                        let mut mk = lock(&HUT_MARK);
+                        *hut = Some((center, job.origin, job.dim.clone()));
+                        *mk = mark;
+                    }
+                    finished = Some(HutResult { center, origin: job.origin, dim: job.dim.clone(), mark, placed: job.placed });
+                    keep = false;
+                    break;
+                }
+                if job.ops >= job.budget { job.budget = (job.budget * 3 / 4).max(8); }
+                else { job.budget = (job.budget + 8).min(96); }
+                break;
+            }
+            _ => { keep = false; break; }
+        }
+    }
+    if keep {
+        // 长时间完全无进展（区块始终未加载/玩家走远）则放弃本次任务，之后可重试。
+        if (job.phase, job.candidate, job.cursor) == before { job.stall = job.stall.saturating_add(1); }
+        else { job.stall = 0; }
+        if job.stall > 1200 { keep = false; }
+    }
+    if keep { *lock(&HUT_JOB) = Some(job); }
+    finished
+}
+
+/// 按当地生物群系选原版对应的召唤平台变体。
+fn platform_for_biome(host: &dyn ServerHost, level: LevelRef, pos: [f64; 3]) -> (&'static [[i16; 4]], &'static [&'static str], [i32; 3]) {
+    let p = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+    let biome = level.biome_at(host, p).unwrap_or_default();
+    let short = biome.strip_prefix("minecraft:").unwrap_or(&biome);
+    match short {
+        "desert" | "badlands" | "eroded_badlands" | "wooded_badlands" => {
+            (&PLATFORM_DESERT_BLOCKS, &PLATFORM_DESERT_PALETTE, PLATFORM_DESERT_SIZE)
+        }
+        "snowy_plains" | "snowy_taiga" | "snowy_slopes" | "ice_spikes" | "frozen_peaks" => {
+            (&PLATFORM_SNOWY_BLOCKS, &PLATFORM_SNOWY_PALETTE, PLATFORM_SNOWY_SIZE)
+        }
+        "jungle" | "sparse_jungle" | "bamboo_jungle" => {
+            (&PLATFORM_JUNGLE_BLOCKS, &PLATFORM_JUNGLE_PALETTE, PLATFORM_JUNGLE_SIZE)
+        }
+        "taiga" | "old_growth_pine_taiga" | "old_growth_spruce_taiga" => {
+            (&PLATFORM_TAIGA_BLOCKS, &PLATFORM_TAIGA_PALETTE, PLATFORM_TAIGA_SIZE)
+        }
+        "savanna" | "savanna_plateau" | "windswept_savanna" => {
+            (&PLATFORM_SAVANNA_BLOCKS, &PLATFORM_SAVANNA_PALETTE, PLATFORM_SAVANNA_SIZE)
+        }
+        "forest" | "flower_forest" | "birch_forest" | "dark_forest" | "old_growth_birch_forest" => {
+            (&PLATFORM_FOREST_BLOCKS, &PLATFORM_FOREST_PALETTE, PLATFORM_FOREST_SIZE)
+        }
+        _ => (&PLATFORM_BLOCKS, &PLATFORM_PALETTE, PLATFORM_SIZE),
+    }
+}
+
+/// 铺出与原版一致的召唤平台（按生物群系选变体）。
+fn place_platform(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3]) {
+    let (blocks, palette, size) = platform_for_biome(host, level, pos);
+    let cx = pos[0].floor() as i32;
+    let cy = pos[1].floor() as i32 - 1;
+    let cz = pos[2].floor() as i32;
+    let origin = [cx - size[0] / 2, cy, cz - size[2] / 2];
+    place_table(host, level, origin, blocks, palette);
+}
+
+/// 在腹腔维度铺原版 bowels_podium 基座（进程内只铺一次，锚点 (8, 128, 8)）。
+fn place_bowels_podium(host: &mut dyn ServerHost, level: LevelRef) {
+    if PODIUM_PLACED.swap(true, std::sync::atomic::Ordering::Relaxed) { return; }
+    let origin = [8 - PODIUM_SIZE[0] / 2, 128, 8 - PODIUM_SIZE[2] / 2];
+    place_table(host, level, origin, &PODIUM_BLOCKS, &PODIUM_PALETTE);
+}
+
+/// `/witherstorm beacon <no|supports|max>`：在脚下生成对应档位的超级信标金字塔。
+fn place_beacon(host: &mut dyn ServerHost, tier: &str) -> u32 {
+    let Some(p) = host.players().server_players().first().copied() else { return 0 };
+    let (Some(pp), Some(level)) = (p.entity().position(host), p.entity().level(host)) else { return 0 };
+    let (blocks, palette, size): (&'static [[i16; 4]], &'static [&'static str], [i32; 3]) = match tier {
+        "no" => (&BEACON_NO_BLOCKS, &BEACON_NO_PALETTE, BEACON_NO_SIZE),
+        "supports" => (&BEACON_SUPPORTS_BLOCKS, &BEACON_SUPPORTS_PALETTE, BEACON_SUPPORTS_SIZE),
+        _ => (&BEACON_MAX_BLOCKS, &BEACON_MAX_PALETTE, BEACON_MAX_SIZE),
+    };
+    let origin = [
+        pp[0].floor() as i32 - size[0] / 2,
+        pp[1].floor() as i32 - 1,
+        pp[2].floor() as i32 - size[2] / 2,
+    ];
+    place_table(host, level, origin, blocks, palette)
+}
+
+/// 清出一块球形空腔（跳过空气、基岩与屏障），用于风暴成形与腹腔核心落地。
+fn clear_area(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], r: i32) {
+    let bx = pos[0].floor() as i32;
+    let by = pos[1].floor() as i32;
+    let bz = pos[2].floor() as i32;
+    let rr = r * r;
+    for dx in -r..=r {
+        for dy in -r..=r {
+            for dz in -r..=r {
+                if dx * dx + dy * dy + dz * dz > rr { continue; }
+                let bp = [bx + dx, by + dy, bz + dz];
+                let Some(key) = level.block(host, bp) else { continue };
+                let name = key.id(host);
+                if name.ends_with("air") || name == "minecraft:bedrock" || name == "minecraft:barrier" { continue; }
+                let _ = level.remove_block(host, bp, true);
+            }
+        }
+    }
+}
+
+fn process_blasts(host: &mut dyn ServerHost) {
+    let list: Vec<([i32; 3], bool)> = {
+        let mut q = lock(&PENDING_BLASTS);
+        if q.is_empty() { return; }
+        std::mem::take(&mut *q)
+    };
+    let Some(player) = host.players().server_players().first().copied() else {
+        lock(&PENDING_BLASTS).extend(list);
+        return;
+    };
+    let Some(level) = player.entity().level(host) else { return };
+    for (pos, formidi) in list {
+        let _ = level.remove_block(host, pos, true);
+        let c = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
+        let radius = if formidi { 22.0 } else { 14.0 };
+        let _ = level.explode(host, None, c, radius, true, ExplosionInteraction::Tnt, ExplosionSettings::default());
+        if formidi {
+            if let Some(ents) = level.all_entities(host) {
+                for ent in ents {
+                    if ent.tags(host).map(|t| t.iter().any(|x| x == "wither_storm")).unwrap_or(false) {
+                        let _ = ent.hurt(host, "minecraft:explosion", 2500.0, None, None);
+                    }
+                }
+            }
+            play_sound(host, level, "wither_storm:formidibomb_explosion", c, 8.0, 0.6);
+            if let Some(players) = level.online_players(host) {
+                for p in players { let _ = p.action_bar(host, Text::literal("最终炸弹引爆！风暴受到重创")); }
+            }
+        }
+    }
+}
+
+fn adopt_storms(host: &mut dyn ServerHost) {
+    let Some(player) = host.players().server_players().first().copied() else { return };
+    let Some(level) = player.entity().level(host) else { return };
+    let Some(dimension) = player.dimension(host) else { return };
+    let dimension = dimension.to_string();
+    let Some(ents) = level.all_entities(host) else { return };
+    for ent in ents {
+        let Some(tags) = ent.tags(host) else { continue };
+        if !tags.iter().any(|t| t == "wither_storm") { continue; }
+        let id = ent.id();
+        if lock(&STORMS).contains_key(&id) { continue; }
+        let kind_id = ent.kind(host).map(|k| k.id(host)).unwrap_or_default();
+        let stage = tags.iter()
+            .find_map(|t| t.strip_prefix("ws_stage_"))
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or(0)
+            .min(STAGE_COUNT - 1);
+        let consumed = tags.iter()
+            .filter_map(|t| t.strip_prefix("ws_c_").and_then(|s| s.parse::<u64>().ok()))
+            .max()
+            .unwrap_or(STAGE_REQ[stage as usize]);
+        let hp = host.living(ent).and_then(|l| l.health(host)).unwrap_or(BASE_HEALTH);
+        // 旧存档里的风暴本体是 minecraft:wither：迁移为新版自定义实体 ID，
+        // 保留阶段/吞噬量/血量/位置，之后不再借用原版凋灵实体类型。
+        let mut id = id;
+        if kind_id == "minecraft:wither" && host.entity_type_exists("wither_storm:wither_storm") {
+            if let Some(pos) = ent.position(host) {
+                let mut nbt = Compound::new();
+                nbt.insert("CustomName".into(), text_component("凋零风暴"));
+                nbt.insert("Tags".into(), Tag::List(tags.iter().map(|t| Tag::String(t.as_str().into())).collect()));
+                nbt.insert("NoAI".into(), Tag::Byte(1));
+                nbt.insert("NoGravity".into(), Tag::Byte(1));
+                nbt.insert("Invulnerable".into(), Tag::Byte(0));
+                nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
+                nbt.insert("Silent".into(), Tag::Byte(1));
+                let max_hp = max_health_for(stage);
+                nbt.insert("Health".into(), Tag::Float(hp.to_bits()));
+                let mut attr = Compound::new();
+                attr.insert("id".into(), Tag::String("minecraft:max_health".into()));
+                attr.insert("base".into(), Tag::Double((max_hp as f64).to_bits()));
+                attr.insert("modifiers".into(), Tag::List(vec![]));
+                nbt.insert("Attributes".into(), Tag::List(vec![Tag::Compound(attr)]));
+                if let Some(nid) = host.summon(&dimension, "wither_storm:wither_storm", pos, nbt) {
+                    if let Some(ne) = host.entity(nid) {
+                        if let Some(l) = host.living(ne) {
+                            let _ = l.set_attribute_base(host, "minecraft:max_health", max_hp as f64);
+                            let _ = l.set_attribute_base(host, "minecraft:armor", armor_for(stage));
+                            let _ = l.set_health(host, hp.min(max_hp));
+                        }
+                        if let Some(rot) = ent.rotation(host) {
+                            let _ = ne.set_rotation(host, rot[0], rot[1]);
+                        }
+                        let _ = ent.discard(host);
+                        id = nid;
+                    }
+                }
+            }
+        }
+        if id != ent.id() {
+            // 新实体已接替旧实体，下一轮 adopt_storms 会正常认领它。
+            continue;
+        }
+        {
+            // 原版风暴飞行期不受重力影响；认领旧存档实体时补写 NoGravity，避免升空后被拽回地面。
+            let mut g = Compound::new();
+            g.insert("NoGravity".into(), Tag::Byte(1));
+            let _ = ent.merge_nbt(host, g);
+        }
+        let bar_id = format!("wither_storm:bar_{id}");
+        let players = level.online_players(host).unwrap_or_default();
+        setup_boss_bar(host, &bar_id, stage, &players);
+        lock(&STORMS).insert(id, ServerStorm {
+            stage,
+            age: (stage as u64) * EVOLVE_TICKS + EVOLVE_TICKS / 2,
+            bar_id,
+            last_hp: hp,
+            dimension: dimension.clone(),
+            look_yaw: 0.0,
+            look_pitch: 0.0,
+            consumed,
+            tagged_consumed: consumed,
+            final_torn: consumed >= FINAL_REQ,
+            dying: false,
+            death_ticks: 0,
+            lethal_pending: false,
+            core_id: None,
+            hurt: 0,
+            core_hp: 0.0,
+            roar: 0,
+            next_roar: 120,
+            bite: 0,
+            eat_anim: 0,
+            evolve_anim: 0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            target_id: None,
+            last_target_pos: None,
+            stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0,
+            shot_cd: 20,
+            head_injury: [0; 3],
+            head_hits: [0; 3],
+            head_need: [2, 3, 3],
+            head_atk_cd: [0; 3],
+            head_roar_cd: [260, 360, 440],
+            pickup_cd: [0; 3],
+            shake: 0,
+        });
+        if let Some(ent_ref) = host.entity(id) {
+            let _ = ent_ref.set_render_bounding_box(host, Some([
+                [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+                [f64::INFINITY, f64::INFINITY, f64::INFINITY],
+            ]));
+            if let Some(living) = host.living(ent_ref) {
+                let _ = living.set_attribute_base(host, "minecraft:armor", armor_for(stage));
+                let _ = living.set_attribute_base(host, "minecraft:attack_damage", 3.5);
+                let _ = living.set_attribute_base(host, "minecraft:movement_speed", 0.0);
+                let _ = living.set_attribute_base(host, "minecraft:follow_range", 120.0);
+                let _ = living.set_attribute_base(host, "minecraft:knockback_resistance", 0.6);
+            }
+        }
+        sync_client_initial(host, id, stage, level);
+    }
+}

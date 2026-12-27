@@ -1,0 +1,8 @@
+{
+  "parent": "minecraft:block/outer_stairs",
+  "textures": {
+    "bottom": "wither_storm:block/tainted_sandstone_bottom",
+    "side": "wither_storm:block/tainted_sandstone_top",
+    "top": "wither_storm:block/tainted_sandstone_top"
+  }
+}

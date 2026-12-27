@@ -1,0 +1,6 @@
+{
+  "template": "minecraft:netherite_hoe",
+  "components": {
+    "minecraft:max_damage": 2031
+  }
+}

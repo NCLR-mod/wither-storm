@@ -1,0 +1,13 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "equipment",
+  "ingredients": [
+    "wither_storm:storm_core",
+    "minecraft:netherite_pickaxe",
+    "minecraft:obsidian"
+  ],
+  "result": {
+    "id": "wither_storm:command_block_pickaxe",
+    "count": 1
+  }
+}

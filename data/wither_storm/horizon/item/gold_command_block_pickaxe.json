@@ -1,0 +1,6 @@
+{
+  "template": "minecraft:golden_pickaxe",
+  "components": {
+    "minecraft:max_damage": 32
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "template": "minecraft:husk",
+  "width": 1.1,
+  "height": 3.3,
+  "eye_height": 2.7,
+  "shadow_radius": 0.8,
+  "fire_immune": true,
+  "allowed_in_peaceful": false,
+  "attributes": {
+    "minecraft:max_health": 60.0,
+    "minecraft:movement_speed": 0.15,
+    "minecraft:attack_damage": 16.0,
+    "minecraft:follow_range": 45.0
+  },
+  "sounds": {
+    "ambient": "wither_storm:withered_symbiont_ambient",
+    "hurt": "wither_storm:withered_symbiont_hurt",
+    "death": "wither_storm:withered_symbiont_death",
+    "step": "wither_storm:withered_symbiont_step",
+    "volume": 1.0,
+    "voice_pitch": 1.0,
+    "ambient_interval": 160
+  }
+}

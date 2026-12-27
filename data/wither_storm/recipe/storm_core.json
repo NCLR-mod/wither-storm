@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "OSO",
+    "SNS",
+    "OWO"
+  ],
+  "key": {
+    "O": "minecraft:obsidian",
+    "S": "minecraft:soul_sand",
+    "N": "minecraft:nether_star",
+    "W": "minecraft:wither_skeleton_skull"
+  },
+  "result": { "id": "wither_storm:storm_core" }
+}
