@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.14-preview"
-description = "凋零风暴移植 v1.64.14-preview：最终炸弹点火引信、可恢复炸弹实体、阶段 5.5 进度门槛、拆解恢复与标签保存修复。保留已有资源和模组 ID。"
+version = "1.64.15-preview"
+description = "凋零风暴移植 v1.64.15-preview：独立分体实体及物品栏引信，保留已有资源、模组 ID 和阶段存档。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "8b8b74c653ba47724a66c04a1b498fc571b2c0ff58dc663e382a9ae2507bd0459e535223ac5cf77a2b8e48774a7cfd82e3adbd5421dc2b64555f2e4bd5e60d37"
+sha512 = "1499833fb10e8a08ce361053f1eeadfacf56dacd7a6e717209ee88948b47cef35d425b65258bc4785079b354af92702e8049e996fcbb0956461b505910c9418e"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

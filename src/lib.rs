@@ -41,6 +41,13 @@ const TEX: f32 = 160.0;
 const STAGE_COUNT: u8 = 17;
 const EVOLVE_TICKS: u64 = 80;
 const MAX_STORMS: usize = 2;
+const MAX_FRAGMENTS: usize = MAX_STORMS * 2;
+const FRAGMENT_MARK: &str = "ws_fragment";
+const FRAGMENT_GROUP_PREFIX: &str = "ws_fragment_group_";
+const FRAGMENT_ROLE_PREFIX: &str = "ws_fragment_role_";
+const FRAGMENT_STAGE: u8 = 8;
+const FRAGMENT_HEALTH: f32 = 1024.0;
+static FRAGMENTS: LazyLock<Mutex<HashMap<u32, logic::FragmentIdentity>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 // 原版 phase 阈值 [0:100,1:400,2:1200,3:18800,4:195000,5:351400,6:580800,7:2125000]，
 // 原版 17 个视觉模型（phase0..phase7 及各自子阶段，没有额外的 1,000,000 自造阶段）：
 // phase0:0..100；phase1:100/150/250；phase2:400/800；phase3:1200/2350/3500；
@@ -4029,6 +4036,7 @@ impl Hooks for WitherStormMod {
             if let Some(ent) = host.entity(id) { save_bomb_fuse(host, ent, fuse.remaining); }
         }
         lock(&PENDING_BLASTS).clear();
+        lock(&FRAGMENTS).clear();
     }
 
     fn client_disconnecting(&self, _host: &dyn ClientHost, _event: &mut ClientDisconnectingEvent) {
@@ -4615,6 +4623,11 @@ impl Hooks for WitherStormMod {
         let id = event.entity as u32;
         let dmg_type = event.source.damage_type;
         let bypass = dmg_type == "minecraft:out_of_world" || dmg_type == "minecraft:generic_kill";
+        if lock(&FRAGMENTS).contains_key(&id) && !bypass {
+            event.container.set_new_damage(0.0);
+            event.container.set_post_attack_invulnerability_ticks(8);
+            return;
+        }
         // 原版凋零共生体：ATTACKING/SUMMONING 阶段完全无敌（m_6469_），只有 VULNERABLE 可受伤；
         // Boss 模式半血前受伤不会越过 50% 阈值（shouldNotGoOverHalfHealth）。
         if let Some(sy) = lock(&SYMBIONTS).get(&id).cloned() {
@@ -4683,6 +4696,26 @@ impl Hooks for WitherStormMod {
         // 腹腔命令方块核心被摧毁：解除本体无敌并触发拆解/崩解/撕裂死亡过场。
         if let Some(dead_ent) = host.entity(event.entity) {
             if let Some(tags) = dead_ent.tags(host) {
+                if tags.iter().any(|t| t == FRAGMENT_MARK) {
+                    lock(&FRAGMENTS).remove(&dead_ent.id());
+                    if let Some(identity) = parse_fragment(&tags) {
+                        let parent_ids: Vec<_> = lock(&STORMS).keys().copied().collect();
+                        for parent_id in parent_ids {
+                            if let Some(parent) = host.entity(parent_id) {
+                                if parent.uuid(host) == Some(identity.group) {
+                                    let _ = parent.remove_tag(host, &format!("ws_fragment_created_{}",identity.role));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    lock(&CLIENT_STORMS).remove(&dead_ent.id());
+                    if let (Some(p), Some(lv)) = (dead_ent.position(host), dead_ent.level(host)) {
+                        play_sound(host, lv, "wither_storm:wither_storm_death", p, 3.0, 0.9);
+                        send_particles(host, lv, 0, p, [2.0,2.0,2.0], 0.25, 20);
+                    }
+                    return Flow::Continue;
+                }
                 if tags.iter().any(|t| t == "ws_symbiont") {
                     let dead_sy = lock(&SYMBIONTS).remove(&(event.entity as u32));
                     if let Some(st) = dead_sy {
@@ -4755,6 +4788,9 @@ impl Hooks for WitherStormMod {
         let id = event.entity;
         let removed = { lock(&STORMS).remove(&id) };
         let Some(st) = removed else { return Flow::Continue };
+        if let Some(ent) = host.entity(id) {
+            if let Some(group) = ent.uuid(host) { retire_loaded_fragments(host, group); }
+        }
         lock(&CORE_FIGHTS).remove(&id);
         let sym_ids: Vec<u32> = lock(&SYMBIONTS).iter().filter(|(_, sy)| sy.storm_id == id).map(|(k, _)| *k).collect();
         for sid in sym_ids {
@@ -4850,8 +4886,12 @@ impl Hooks for WitherStormMod {
         if first_player_tick || now % 20 == 0 {
             adopt_storms(host);
             adopt_primed_bombs(host);
+            adopt_fragments(host);
+            ensure_fragments(host);
+            tick_inventory_bombs(host);
         }
         process_blasts(host);
+        if now % 2 == 0 { tick_fragments(host, now); }
         // 风暴已消散/被移除时，清掉它残留的方块簇展示实体与删块任务。
         if now % 20 == 0 {
             let alive_ids: Vec<u32> = lock(&STORMS).keys().copied().collect();
@@ -6149,7 +6189,7 @@ fn pull_entities_original(
         let dz = op[2] - pos[2];
         if dx * dx + dz * dz > search_r * search_r || dy.abs() > search_y + 60.0 { continue; }
         if other.kind(host).map(|k| k.id(host) == "minecraft:block_display").unwrap_or(false) { continue; }
-        if other.tags(host).map(|t| t.iter().any(|x| x == "ws_core" || x == "ws_minion" || x == "ws_infected" || x == "ws_flaming_skull" || x == "ws_cluster")).unwrap_or(false) { continue; }
+        if other.tags(host).map(|t| t.iter().any(|x| x == "wither_storm" || x == FRAGMENT_MARK || x == "ws_core" || x == "ws_minion" || x == "ws_infected" || x == "ws_flaming_skull" || x == "ws_cluster")).unwrap_or(false) { continue; }
         let living = host.living(other);
         let name = other.name(host).unwrap_or_default();
         let is_item = item_counts.contains_key(&oid);
@@ -6283,7 +6323,7 @@ fn infect_nearby(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], stor
         if oid == storm.id() || player_ids.contains(&oid) { continue; }
         if STORMS.lock().map(|m| m.contains_key(&oid)).unwrap_or(false) { continue; }
         let tags = other.tags(host).unwrap_or_default();
-        if tags.iter().any(|t| t == "ws_core" || t == "ws_infected" || t == "ws_minion") { continue; }
+        if tags.iter().any(|t| t == "wither_storm" || t == "ws_core" || t == "ws_infected" || t == "ws_minion") { continue; }
         if host.living(other).and_then(|l| l.health(host)).map(|h| h <= 0.0).unwrap_or(true) { continue; }
         let Some(op) = other.position(host) else { continue };
         let (dx, dy, dz) = (op[0] - pos[0], op[1] - pos[1], op[2] - pos[2]);
@@ -7593,28 +7633,96 @@ fn adopt_primed_bombs(host: &mut dyn ServerHost) {
     }
 }
 
-fn prime_bomb(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], formidi: bool) {
-    if lock(&PRIMED_BOMBS).len() >= MAX_PRIMED_BOMBS { return; }
-    let name = bomb_block(formidi);
-    if !level.block(host, pos).map(|k| k.id(host) == name).unwrap_or(false) { return; }
-    let fuse = logic::BombFuse::new(formidi);
+fn spawn_primed_display(host: &mut dyn ServerHost, level: LevelRef, p: [f64; 3], fuse: logic::BombFuse) -> Option<u32> {
+    if lock(&PRIMED_BOMBS).len() >= MAX_PRIMED_BOMBS { return None; }
     let mut nbt = Compound::new();
     let mut state = Compound::new();
-    state.insert("Name".into(), Tag::String(name.into()));
+    state.insert("Name".into(), Tag::String(bomb_block(fuse.formidi).into()));
     state.insert("Properties".into(), Tag::Compound(Compound::new()));
     nbt.insert("block_state".into(), Tag::Compound(state));
     let tag = format!("{BOMB_TIME_PREFIX}{}", fuse.remaining);
     let mut tags = vec![Tag::String(BOMB_TAG.into()), Tag::String(tag.as_str().into())];
-    if formidi { tags.push(Tag::String(BOMB_FORMIDI_TAG.into())); }
+    if fuse.formidi { tags.push(Tag::String(BOMB_FORMIDI_TAG.into())); }
     nbt.insert("Tags".into(), Tag::List(tags));
     nbt.insert("teleport_duration".into(), Tag::Int(1));
+    host.summon(level.dimension_id(), "minecraft:block_display", p, nbt)
+}
+
+fn prime_bomb(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], formidi: bool) {
+    let name = bomb_block(formidi);
+    if !level.block(host, pos).map(|k| k.id(host) == name).unwrap_or(false) { return; }
+    let fuse = logic::BombFuse::new(formidi);
     let p = [pos[0] as f64, pos[1] as f64, pos[2] as f64];
-    let Some(id) = host.summon(level.dimension_id(), "minecraft:block_display", p, nbt) else { return };
+    let Some(id) = spawn_primed_display(host, level, p, fuse) else { return };
     let Some(ent) = host.entity(id) else { return };
     if !level.remove_block(host, pos, true) { let _ = ent.discard(host); return; }
     lock(&PRIMED_BOMBS).insert(id, fuse);
     let c = [p[0]+0.5, p[1]+0.5, p[2]+0.5];
     play_block_sound(host, level, "wither_storm:super_tnt_fuse", c, 2.0, 1.0);
+}
+
+const INVENTORY_FUSE_KEY: &str = "ws_formidi_inventory_ticks";
+
+fn inventory_bomb_data(stack: &ItemStack) -> Compound {
+    stack.components().and_then(|c| comp_get(c.as_nbt(), "minecraft:custom_data")).and_then(|tag| {
+        if let Tag::Compound(d) = tag { Some(d.clone()) } else { None }
+    }).unwrap_or_default()
+}
+
+fn set_inventory_bomb_timer(stack: &mut ItemStack, mut data: Compound, ticks: u32) -> bool {
+    data.insert(INVENTORY_FUSE_KEY.into(), Tag::Int(ticks as i32));
+    let mut patch = Compound::new();
+    patch.insert("minecraft:custom_data".into(), Tag::Compound(data));
+    stack.apply_components(&patch).is_ok()
+}
+
+fn tick_inventory_bombs(host: &mut dyn ServerHost) {
+    for player in host.players().server_players().to_vec() {
+        // Creative and spectator inventories are exempt; unavailable mode is treated as exempt.
+        if player.is_creative(host).unwrap_or(true) || player.is_spectator(host).unwrap_or(true) { continue; }
+        let Some(slots) = player.inventory_slots(host) else { continue };
+        let mut earliest = None;
+        for (slot, mut stack) in slots {
+            if stack.item().id(host) != "wither_storm:formidibomb" { continue; }
+            let data = inventory_bomb_data(&stack);
+            let saved = match comp_get(&data, INVENTORY_FUSE_KEY) { Some(Tag::Int(n)) if *n >= 0 => Some(*n as u32), _ => None };
+            let ticks = logic::inventory_fuse_step(saved);
+            if ticks > logic::FORMIDI_FUSE {
+                if set_inventory_bomb_timer(&mut stack, data, ticks) && player.set_inventory_slot(host, slot, Some(stack)).is_ok() {
+                    earliest = Some(earliest.map_or(ticks, |v: u32| v.min(ticks)));
+                }
+                continue;
+            }
+            // Only remove the item if its primed entity is available. On a refused slot write, discard the provisional display.
+            let ent = player.entity();
+            let (Some(level), Some(pos)) = (ent.level(host), ent.position(host)) else { continue };
+            let cell = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+            if !level.is_loaded(host, cell) { continue; }
+            let p = [pos[0]-0.5, pos[1]+0.2, pos[2]-0.5];
+            let fuse = logic::BombFuse::new(true);
+            let Some(id) = spawn_primed_display(host, level, p, fuse) else { continue };
+            let Some(display) = host.entity(id) else { continue };
+            // Legacy stacked bombs are ejected one at a time; the rest get a new timer.
+            let remainder = if stack.count() > 1 {
+                if stack.set_count(stack.count()-1).is_err() || !set_inventory_bomb_timer(&mut stack, data, logic::INVENTORY_FUSE_TICKS) {
+                    let _ = display.discard(host); continue;
+                }
+                Some(stack)
+            } else { None };
+            if player.set_inventory_slot(host, slot, remainder).is_err() {
+                let _ = display.discard(host); continue;
+            }
+            lock(&PRIMED_BOMBS).insert(id, fuse);
+            play_block_sound(host, level, "wither_storm:super_tnt_fuse", pos, 2.0, 1.0);
+            let _ = player.action_bar(host, Text::literal("最终炸弹已自动掉出物品栏！30 秒后引爆"));
+        }
+        if let Some(ticks) = earliest {
+            let secs = ticks.div_ceil(20);
+            if secs <= 120 || secs % 30 == 0 {
+                let _ = player.action_bar(host, Text::literal(format!("最终炸弹不稳定：剩余 {:02}:{:02}", secs/60, secs%60)));
+            }
+        }
+    }
 }
 
 fn process_blasts(host: &mut dyn ServerHost) {
@@ -7724,6 +7832,146 @@ fn detonate_bomb(host: &mut dyn ServerHost, level: LevelRef, c: [f64; 3], formid
     }
 }
 
+fn parse_fragment(tags: &[String]) -> Option<logic::FragmentIdentity> {
+    if !tags.iter().any(|t| t == FRAGMENT_MARK) { return None; }
+    let group = tags.iter().find_map(|t| u128::from_str_radix(t.strip_prefix(FRAGMENT_GROUP_PREFIX)?, 16).ok())?;
+    let role = tags.iter().find_map(|t| t.strip_prefix(FRAGMENT_ROLE_PREFIX)?.parse::<u8>().ok())?;
+    logic::FragmentIdentity::new(group, role)
+}
+
+fn adopt_fragments(host: &mut dyn ServerHost) {
+    for level in online_levels(host) {
+        let Some(ents) = level.all_entities(host) else { continue };
+        for ent in ents {
+            if !ent.kind(host).map(|k| k.id(host) == "wither_storm:wither_storm").unwrap_or(false) { continue; }
+            let Some(tags) = ent.tags(host) else { continue };
+            let Some(identity) = parse_fragment(&tags) else { continue };
+            let matching: Vec<_> = lock(&FRAGMENTS).iter().filter(|(id, f)| **id != ent.id() && **f == identity).map(|(&id, _)| id).collect();
+            let duplicate = matching.into_iter().any(|id| host.entity(id).is_some());
+            if duplicate { let _ = ent.discard(host); continue; }
+            lock(&FRAGMENTS).insert(ent.id(), identity);
+        }
+    }
+}
+
+fn ensure_fragments(host: &mut dyn ServerHost) {
+    let parents: Vec<u32> = lock(&STORMS).iter().filter(|(_, st)| st.stage >= 13 && st.recovery_ticks == 0 && !st.dying && !st.lethal_pending).map(|(&id, _)| id).collect();
+    for parent_id in parents {
+        let Some(parent) = host.entity(parent_id) else { continue };
+        let (Some(group), Some(level), Some(pos)) = (parent.uuid(host), parent.level(host), parent.position(host)) else { continue };
+        let yaw = parent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
+        for role in 0..2u8 {
+            let Some(identity) = logic::FragmentIdentity::new(group, role) else { continue };
+            let done_tag = format!("ws_fragment_created_{role}");
+            let Some(tags) = parent.tags(host) else { continue };
+            if tags.iter().any(|t| t == &done_tag) { continue; }
+            if lock(&FRAGMENTS).values().any(|&f| f == identity) {
+                let _ = parent.add_tag(host, &done_tag); continue;
+            }
+            if lock(&FRAGMENTS).len() >= MAX_FRAGMENTS { continue; }
+            let offset = logic::fragment_spawn_offset(role, yaw);
+            let at = [pos[0]+offset[0], (pos[1]+offset[1]).min(310.0), pos[2]+offset[2]];
+            let bp = [at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32];
+            if !level.is_loaded(host, bp) { continue; }
+            // Reserve the slot first. A normal spawn refusal rolls it back; an unloaded child must not be recreated.
+            if !parent.add_tag(host, &done_tag) { continue; }
+            let group_tag = format!("{FRAGMENT_GROUP_PREFIX}{group:032x}");
+            let role_tag = format!("{FRAGMENT_ROLE_PREFIX}{role}");
+            let stage = stage_tag(FRAGMENT_STAGE);
+            let mut nbt = Compound::new();
+            nbt.insert("Tags".into(), Tag::List(vec![Tag::String("wither_storm".into()), Tag::String(FRAGMENT_MARK.into()), Tag::String(group_tag.as_str().into()), Tag::String(role_tag.as_str().into()), Tag::String(stage.as_str().into())]));
+            nbt.insert("CustomName".into(), text_component(if role == 0 { "凋零风暴·左侧分体" } else { "凋零风暴·右侧分体" }));
+            nbt.insert("NoAI".into(), Tag::Byte(1));
+            nbt.insert("NoGravity".into(), Tag::Byte(1));
+            nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
+            nbt.insert("Silent".into(), Tag::Byte(1));
+            nbt.insert("Health".into(), Tag::Float(FRAGMENT_HEALTH.to_bits()));
+            nbt.insert("Invulnerable".into(), Tag::Byte(1));
+            if let Some(id) = host.summon(level.dimension_id(), "wither_storm:wither_storm", at, nbt) {
+                lock(&FRAGMENTS).insert(id, identity);
+                if let Some(ent) = host.entity(id) {
+                    if let Some(living) = host.living(ent) {
+                        let _ = living.set_attribute_base(host, "minecraft:max_health", FRAGMENT_HEALTH as f64);
+                        let _ = living.set_attribute_base(host, "minecraft:armor", 6.0);
+                        let _ = living.set_health(host, FRAGMENT_HEALTH);
+                    }
+                    let _ = ent.set_rotation(host, yaw as f32, 0.0);
+                }
+                sync_stage(host, id, FRAGMENT_STAGE, level);
+                send_particles(host, level, 0, at, [2.0,2.0,2.0], 0.3, 20);
+            } else { let _ = parent.remove_tag(host, &done_tag); }
+        }
+    }
+}
+
+fn retire_loaded_fragments(host: &mut dyn ServerHost, group: u128) {
+    let ids: Vec<u32> = lock(&FRAGMENTS).iter().filter(|(_, f)| f.group == group).map(|(&id, _)| id).collect();
+    for id in ids {
+        if let Some(ent) = host.entity(id) {
+            if let (Some(p), Some(lv)) = (ent.position(host), ent.level(host)) {
+                send_particles(host, lv, 0, p, [2.0,2.0,2.0], 0.3, 30);
+            }
+            let _ = ent.discard(host);
+        }
+        lock(&FRAGMENTS).remove(&id);
+    }
+}
+
+fn tick_fragments(host: &mut dyn ServerHost, now: u64) {
+    let fragments: Vec<_> = lock(&FRAGMENTS).iter().map(|(&id, &f)| (id,f)).collect();
+    if fragments.is_empty() { return; }
+    let parent_ids: Vec<_> = lock(&STORMS).iter().filter(|(_, st)| st.stage >= 13 && st.recovery_ticks == 0 && !st.dying && !st.lethal_pending).map(|(&id, _)| id).collect();
+    let mut parents = HashMap::new();
+    for id in parent_ids {
+        if let Some(parent) = host.entity(id) {
+            if let (Some(group),Some(level),Some(pos)) = (parent.uuid(host),parent.level(host),parent.position(host)) {
+                parents.insert(group,(level.dimension_id().to_string(),pos,parent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0)));
+            }
+        }
+    }
+    for (id, identity) in fragments {
+        let Some(ent) = host.entity(id) else { lock(&FRAGMENTS).remove(&id); continue };
+        if ent.tags(host).and_then(|tags| parse_fragment(&tags)) != Some(identity) { lock(&FRAGMENTS).remove(&id); continue; }
+        let (Some(level), Some(pos)) = (ent.level(host), ent.position(host)) else { continue };
+        let Some((dimension, parent_pos, parent_yaw)) = parents.get(&identity.group) else { continue };
+        if dimension != level.dimension_id() { continue; }
+        let d = logic::fragment_motion(pos,*parent_pos,*parent_yaw,identity.role);
+        let next = [pos[0]+d[0],pos[1]+d[1],pos[2]+d[2]];
+        let cell = [next[0].floor() as i32,next[1].floor() as i32,next[2].floor() as i32];
+        if level.is_loaded(host,cell) { let _ = ent.teleport_to(host,next,None); }
+        let players = level.online_players(host).unwrap_or_default();
+        let target = players.iter().filter(|p| !p.is_creative(host).unwrap_or(true) && !p.is_spectator(host).unwrap_or(true))
+            .filter_map(|p| p.entity().position(host)).filter(|p| logic::in_range(pos,*p,128.0))
+            .min_by(|a,b| logic::distance_sq(pos,*a).total_cmp(&logic::distance_sq(pos,*b)));
+        let mut yaw = ent.rotation(host).map(|r| r[0]).unwrap_or(0.0);
+        let mut pitch = 0.0f32;
+        let mut target_pos = None;
+        if let Some(p) = target {
+            yaw = (-(p[0]-pos[0])).atan2(p[2]-pos[2]).to_degrees() as f32;
+            let horizontal = ((p[0]-pos[0]).powi(2)+(p[2]-pos[2]).powi(2)).sqrt().max(0.01);
+            pitch = (-(p[1]+1.0-pos[1])).atan2(horizontal).to_degrees() as f32;
+            let _ = ent.set_rotation(host,yaw,0.0);
+            target_pos = Some([p[0],p[1]+1.0,p[2]]);
+            if (now/2 + identity.role as u64*20) % 50 == 0 && logic::in_range(pos,p,72.0) {
+                let apex = [pos[0], pos[1]+3.0,pos[2]];
+                let target = target_pos.unwrap();
+                let owner = ent.uuid(host);
+                let nbt = storm_skull_nbt(owner, apex, target, 0.9, false, false);
+                let _ = host.summon(level.dimension_id(), "minecraft:wither_skull", apex, nbt);
+                play_sound(host, level, "wither_storm:wither_storm_shoot", apex, 2.0, 1.1);
+            }
+        }
+        if now % 10 == 0 {
+            if let Some(token) = lock(&SYNC_TOKEN).clone() {
+                // Full per-entity sync, no entry in STORMS: fragments cannot spawn another core or evolve into parents.
+                let msg = if let Some(t) = target_pos { format!("{id},{FRAGMENT_STAGE},0,{pitch:.3},0,0,0,0,{:.2},{:.2},{:.2},1",t[0],t[1],t[2]) } else { format!("{id},{FRAGMENT_STAGE},0,0,0,0,0,0,0,0,0,0") };
+                for p in players { let _ = token.send(host,p,&msg); }
+            }
+        }
+        let _ = yaw;
+    }
+}
+
 fn online_levels(host: &dyn ServerHost) -> Vec<LevelRef> {
     let mut levels: Vec<LevelRef> = Vec::new();
     for p in host.players().server_players() {
@@ -7742,7 +7990,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
     let Some(ents) = level.all_entities(host) else { continue };
     for ent in ents {
         let Some(tags) = ent.tags(host) else { continue };
-        if !tags.iter().any(|t| t == "wither_storm") { continue; }
+        if !tags.iter().any(|t| t == "wither_storm") || tags.iter().any(|t| t == FRAGMENT_MARK) { continue; }
         let id = ent.id();
         if lock(&STORMS).contains_key(&id) { continue; }
         let kind_id = ent.kind(host).map(|k| k.id(host)).unwrap_or_default();

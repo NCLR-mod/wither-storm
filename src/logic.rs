@@ -41,6 +41,35 @@ pub fn recovery_step(remaining: u32, nearby: bool) -> u32 {
     if nearby && remaining < RECOVERY_TICKS - 200 { 0 } else { remaining.saturating_sub(1) }
 }
 pub fn stale_sync(now: u64, last: u64) -> bool { now.saturating_sub(last) > 100 }
+pub const INVENTORY_FUSE_TICKS: u32 = 12000;
+pub fn inventory_fuse_step(saved: Option<u32>) -> u32 {
+    saved.map(|v| v.min(INVENTORY_FUSE_TICKS).saturating_sub(20)).unwrap_or(INVENTORY_FUSE_TICKS)
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FragmentIdentity { pub group: u128, pub role: u8 }
+impl FragmentIdentity {
+    pub fn new(group: u128, role: u8) -> Option<Self> {
+        (group != 0 && role < 2).then_some(Self { group, role })
+    }
+}
+pub fn distance_sq(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a.iter().zip(b).map(|(x,y)| (x-y).powi(2)).sum()
+}
+pub fn fragment_spawn_offset(role: u8, yaw: f64) -> [f64; 3] {
+    let a = yaw.to_radians();
+    let side = if role == 0 { -24.0 } else { 24.0 };
+    [side*a.cos(), 6.0, side*a.sin()]
+}
+pub fn fragment_motion(pos: [f64; 3], parent: [f64; 3], yaw: f64, role: u8) -> [f64; 3] {
+    if !yaw.is_finite() || pos.iter().chain(parent.iter()).any(|x| !x.is_finite()) { return [0.0; 3]; }
+    let offset = fragment_spawn_offset(role,yaw);
+    let desired = [parent[0]+offset[0], (parent[1]+offset[1]).clamp(-60.0,310.0), parent[2]+offset[2]];
+    let dx = desired[0]-pos[0];
+    let dz = desired[2]-pos[2];
+    if distance_sq(pos,desired) > 128.0*128.0 { return [dx,desired[1]-pos[1],dz]; }
+    let scale = (1.2/dx.hypot(dz).max(1.2)).min(1.0);
+    [dx*scale, (desired[1]-pos[1]).clamp(-0.65,0.65), dz*scale]
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +115,38 @@ mod tests {
         assert!(can_dismantle(12,false,0)); assert!(!can_dismantle(11,false,0));
         assert!(!can_dismantle(14,false,0)); assert!(!can_dismantle(12,true,0));
         assert!(!can_dismantle(12,false,1));
+    }
+    #[test] fn inventory_timer_initializes_and_reaches_ejection_boundary() {
+        assert_eq!(inventory_fuse_step(None),12000);
+        let mut ticks = 12000;
+        for _ in 0..570 { ticks = inventory_fuse_step(Some(ticks)); }
+        assert_eq!(ticks, FORMIDI_FUSE);
+        assert_eq!(inventory_fuse_step(Some(3)),0);
+        assert_eq!(inventory_fuse_step(Some(u32::MAX)),11980);
+    }
+    #[test] fn fragment_identity_distinguishes_groups_and_roles() {
+        assert_ne!(FragmentIdentity::new(1,0),FragmentIdentity::new(1,1));
+        assert_ne!(FragmentIdentity::new(1,0),FragmentIdentity::new(2,0));
+        assert_eq!(FragmentIdentity::new(0,0),None);
+        assert_eq!(FragmentIdentity::new(1,2),None);
+    }
+    #[test] fn fragment_spawn_offsets_are_opposed() {
+        for yaw in [0.0,90.0,180.0,270.0] {
+            let a = fragment_spawn_offset(0,yaw);
+            let b = fragment_spawn_offset(1,yaw);
+            assert!((a[0]+b[0]).abs()<0.001);
+            assert!((a[2]+b[2]).abs()<0.001);
+            assert!((a[0].hypot(a[2])-24.0).abs()<0.001);
+        }
+    }
+    #[test] fn fragment_motion_is_bounded_and_seeks_own_side() {
+        let a = fragment_motion([0.0;3],[0.0,10.0,0.0],0.0,0);
+        let b = fragment_motion([0.0;3],[0.0,10.0,0.0],0.0,1);
+        assert_eq!(a,[-1.2,0.65,0.0]);
+        assert_eq!(fragment_motion([0.0;3],[200.0,0.0,0.0],0.0,1),[224.0,6.0,0.0]);
+        assert_eq!(b,[1.2,0.65,0.0]);
+        assert_eq!(fragment_motion([24.0,106.0,0.0],[0.0,100.0,0.0],0.0,1),[0.0;3]);
+        assert_eq!(fragment_motion([f64::NAN,0.0,0.0],[0.0;3],0.0,0),[0.0;3]);
     }
     #[test] fn a_sync_packet_extends_lifetime() {
         assert!(!stale_sync(100,0));
