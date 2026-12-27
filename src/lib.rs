@@ -7,6 +7,7 @@
 //! v1.60：模型按需烘焙/注册（失败退避、独立缓存）、远端渲染 LOD、小屋分 tick 队列、
 //! 未加载区块保护、无风暴实体时跳过重负载逻辑、分阶段诊断（/witherstorm diag 可见）。
 
+mod logic;
 mod models;
 mod structures;
 mod symbiont_model;
@@ -98,6 +99,7 @@ struct ClientStorm {
     shake: u8,
     /// 服务端同步的主目标坐标（用于客户端按同一条射线绘制紫色牵引光束）。
     target: Option<[f32; 3]>,
+    last_sync: u64,
 }
 static CLIENT_STORMS: LazyLock<Mutex<HashMap<u32, ClientStorm>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 struct StormAnim {
@@ -1877,6 +1879,7 @@ struct ServerStorm {
     final_torn: bool,
     dying: bool,
     death_ticks: u64,
+    recovery_ticks: u32,
     lethal_pending: bool,
     core_id: Option<u32>,
     /// 受击闪红剩余 tick，随状态同步给客户端。
@@ -1942,7 +1945,7 @@ fn column_top_solid(host: &mut dyn ServerHost, level: LevelRef, cx: i32, y_start
     if y < -64 { -1 } else { y }
 }
 /// 被点燃的超级 TNT / 最终炸弹队列：([x,y,z], 是否最终炸弹)。
-static PENDING_BLASTS: LazyLock<Mutex<Vec<([i32; 3], bool)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static PENDING_BLASTS: LazyLock<Mutex<Vec<(String, [i32; 3], bool)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 /// 祭坛召唤时落点那个骷髅（事件触发时方块还没写入，下一 tick 再清掉，顺带消耗手里的头颅）。
 static PENDING_ALTAR_CLEAR: LazyLock<Mutex<Vec<(String, [i32; 3])>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 /// 超级信标/辅助信标的剩余冷却 tick，按方块坐标记录。
@@ -2350,7 +2353,7 @@ fn queue_large_cluster(
 }
 
 /// 每 tick 以固定预算处理分片方块删除任务（默认 160 格），完成后再生成展示簇实体。
-fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, age: u64, phase: u8) -> u64 {
+fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, id: u32, _age: u64, phase: u8) -> u64 {
     // 后期进度倍率已提高，物理删块数相应下降：phase4-5 每 tick 8 块、phase6 每 tick 5 块、phase7 每 tick 4 块，
     // 保持进化速度不变的同时把区块重建/方块更新压力降 50%~75%。
     let mut budget = if phase >= 7 { 16u32 } else if phase >= 6 { 12u32 } else if phase >= 4 { 8u32 } else { 16u32 };
@@ -2361,7 +2364,8 @@ fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, age: u64, phase: 
             let mut jobs = lock(&BLOCK_JOBS);
             // 风暴已不存在的任务直接丢弃。
             jobs.retain(|j| lock(&STORMS).contains_key(&j.id));
-            let Some(job) = jobs.first_mut() else { break; };
+            let Some(job_index) = jobs.iter().position(|j| j.id == id) else { break; };
+            let job = &mut jobs[job_index];
             while job.idx < job.candidates.len() && budget > 0 {
                 budget -= 1;
                 let bp = job.candidates[job.idx];
@@ -2386,7 +2390,7 @@ fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, age: u64, phase: 
             }
             if job.idx >= job.candidates.len() || budget == 0 && job.removed == 0 && job.idx >= job.candidates.len() {
                 if job.idx >= job.candidates.len() {
-                    finished = Some(jobs.remove(0));
+                    finished = Some(jobs.remove(job_index));
                 }
             }
         }
@@ -3384,6 +3388,7 @@ fn tick_core_fight(host: &mut dyn ServerHost, storm_id: u32, core_id: u32) {
     };
     let Some(level) = core.level(host) else { return };
     let Some(cpos) = core.position(host) else { return };
+    if level.online_players(host).map(|ps| ps.is_empty()).unwrap_or(true) { return; }
     let dim = level.dimension_id().to_string();
     let mut f = match lock(&CORE_FIGHTS).get(&storm_id).cloned() {
         Some(f) => f,
@@ -3452,6 +3457,28 @@ fn set_stage_tag(host: &mut dyn ServerHost, ent: EntityRef, old: u8, new: u8) {
     if old == new { return; }
     let _ = ent.remove_tag(host, &stage_tag(old));
     let _ = ent.add_tag(host, &stage_tag(new));
+}
+
+// Add the new value first so a failed write cannot erase the previous save.
+fn save_consumed_tag(host: &mut dyn ServerHost, ent: EntityRef, consumed: u64) -> bool {
+    let tag = format!("ws_c_{consumed}");
+    let old = ent.tags(host).unwrap_or_default();
+    if !old.iter().any(|t| t == &tag) && !ent.add_tag(host, &tag) { return false; }
+    for t in old {
+        if t.starts_with("ws_c_") && t != tag { let _ = ent.remove_tag(host, &t); }
+    }
+    true
+}
+
+fn save_recovery_tag(host: &mut dyn ServerHost, ent: EntityRef, remaining: u32) {
+    let tag = format!("ws_recover_{remaining}");
+    let old = ent.tags(host).unwrap_or_default();
+    if remaining > 0 && !old.iter().any(|t| t == &tag) && !ent.add_tag(host, &tag) { return; }
+    for t in old {
+        if t.starts_with("ws_recover_") && (remaining == 0 || t != tag) {
+            let _ = ent.remove_tag(host, &t);
+        }
+    }
 }
 
 fn setup_boss_bar(_host: &mut dyn ServerHost, _bar_id: &str, _stage: u8, _players: &[PlayerRef]) {
@@ -3591,7 +3618,7 @@ impl ItemPart for StormCore {
         setup_boss_bar(host, &bar_id, 0, &[player_ref]);
         lock(&STORMS).insert(
             id,
-            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, roar: 0, next_roar: 120, bite: 0, eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, roar: 0, next_roar: 120, bite: 0, eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
         );
         lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
         if burst {
@@ -3621,6 +3648,7 @@ fn handle_sync(msg: String, _context: &mut dyn IPayloadContext) -> Result<(), St
             let mut map = lock(&CLIENT_STORMS);
             let entry = map.entry(id).or_default();
             entry.stage = stage.min(STAGE_COUNT - 1);
+            entry.last_sync = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
             if parts.len() >= 4 {
                 if let (Ok(y), Ok(p)) = (parts[2].parse::<f32>(), parts[3].parse::<f32>()) {
                     entry.yaw = y;
@@ -3978,6 +4006,24 @@ fn refresh_held_items(host: &mut dyn ServerHost) {
 
 #[mod_api::horizon_mod]
 impl Hooks for WitherStormMod {
+    fn server_stopping(&self, host: &mut dyn ServerHost, _event: &mut ServerStoppingEvent) {
+        let states: Vec<(u32, u64, u32)> = lock(&STORMS).iter().map(|(id, st)| (*id, st.consumed, st.recovery_ticks)).collect();
+        for (id, consumed, recovery) in states {
+            if let Some(ent) = host.entity(id) {
+                save_consumed_tag(host, ent, consumed);
+                save_recovery_tag(host, ent, recovery);
+            }
+        }
+    }
+
+    fn client_disconnecting(&self, _host: &dyn ClientHost, _event: &mut ClientDisconnectingEvent) {
+        lock(&CLIENT_STORMS).clear();
+        lock(&STORM_ANIM).clear();
+        *lock(&AMBIENCE) = (1.0, 1.0, 0);
+        *lock(&SHAKE_CLIENT) = (0, 0, 0.0);
+        CLIENT_SICKNESS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
         submit_world_debris_rings(host, &event.view, event.draw);
         submit_world_tractor_beams(host, &event.view, event.draw);
@@ -3988,6 +4034,16 @@ impl Hooks for WitherStormMod {
         {
             let mut d = lock(&DIAG);
             if d.first_client_tick.is_none() { d.first_client_tick = Some(ct); }
+        }
+        // Server-side removal does not mutate a remote client's WASM state.
+        if ct % 20 == 0 {
+            let expired: Vec<u32> = lock(&CLIENT_STORMS).iter()
+                .filter(|(_, s)| logic::stale_sync(ct, s.last_sync))
+                .map(|(id, _)| *id).collect();
+            for id in expired {
+                lock(&CLIENT_STORMS).remove(&id);
+                lock(&STORM_ANIM).remove(&id);
+            }
         }
         // 没有风暴实体时绝不烘焙/注册任何风暴模型。
         if !lock(&CLIENT_STORMS).is_empty() {
@@ -4320,6 +4376,7 @@ impl Hooks for WitherStormMod {
         event.commands.push(Command::op("witherstorm stage <stage:integer>", 2));
         event.commands.push(Command::op("witherstorm kill", 2));
         event.commands.push(Command::op("witherstorm status", 2));
+        event.commands.push(Command::op("witherstorm diag", 2));
         event.commands.push(Command::op("witherstorm consume <amount:integer>", 2));
         event.commands.push(Command::op("witherstorm taint <radius:integer>", 2));
         event.commands.push(Command::op("witherstorm exit", 0));
@@ -4364,18 +4421,19 @@ impl Hooks for WitherStormMod {
                     return Flow::Cancel;
                 };
                 let new = stage_i.clamp(0, (STAGE_COUNT - 1) as i32) as u8;
-                if let Some((id, old, bar_id, old_consumed)) = target {
+                if let Some((id, old, bar_id, _old_consumed)) = target {
                     let new_consumed = STAGE_REQ[new as usize];
                     if let Some(st) = lock(&STORMS).get_mut(&id) {
                         st.stage = new;
+                        st.recovery_ticks = 0;
                         st.age = (new as u64) * EVOLVE_TICKS + EVOLVE_TICKS / 2;
                         st.consumed = new_consumed;
                         st.tagged_consumed = new_consumed;
                     }
                     if let Some(ent) = host.entity(id) {
                         set_stage_tag(host, ent, old, new);
-                        let _ = ent.remove_tag(host, &format!("ws_c_{old_consumed}"));
-                        let _ = ent.add_tag(host, &format!("ws_c_{new_consumed}"));
+                        save_consumed_tag(host, ent, new_consumed);
+                        save_recovery_tag(host, ent, 0);
                         if let Some(living) = host.living(ent) {
                             let _ = living.set_attribute_base(host, "minecraft:max_health", max_health_for(new) as f64);
                             let _ = living.set_attribute_base(host, "minecraft:armor", armor_for(new));
@@ -4463,12 +4521,15 @@ impl Hooks for WitherStormMod {
             }
             "exit" => {
                 let mut done = false;
-                for p in host.players().server_players().iter().copied() {
+                for p in inv.player().into_iter() {
                     let ent = p.entity();
                     let id = ent.id();
-                    let Some((ret_pos, ret_dim, _)) = lock(&BOWELS_RETURN).get(&id).cloned() else { continue };
+                    if ent.level(host).map(|l| l.dimension_id() != BOWELS_DIM).unwrap_or(true) { continue; }
+                    let cached = { lock(&BOWELS_RETURN).get(&id).cloned() };
+                    let Some((ret_pos, ret_dim)) = cached.map(|(p,d,_)| (p,d)).or_else(|| saved_bowels_return(host, p)) else { continue };
                     if ent.teleport_to_level(host, &ret_dim, ret_pos, None) {
                         lock(&BOWELS_RETURN).remove(&id);
+                        save_bowels_return(host, p, None);
                         let _ = p.action_bar(host, Text::literal("你从风暴腹腔里爬了出来"));
                         done = true;
                     }
@@ -4513,11 +4574,11 @@ impl Hooks for WitherStormMod {
         if let Some(state) = level.block_state(p) {
             let name = level.state_block(state).unwrap_or("").to_string();
             if name == "wither_storm:super_tnt" {
-                lock(&PENDING_BLASTS).push((p, false));
+                lock(&PENDING_BLASTS).push((event.dimension.key().id().to_string(), p, false));
                 return Flow::Cancel;
             }
             if name == "wither_storm:formidibomb" {
-                lock(&PENDING_BLASTS).push((p, true));
+                lock(&PENDING_BLASTS).push((event.dimension.key().id().to_string(), p, true));
                 return Flow::Cancel;
             }
         }
@@ -4563,8 +4624,8 @@ impl Hooks for WitherStormMod {
             let allowed = event.source.causing > 0 && lock(&HELD_ITEMS)
                 .get(&(event.source.causing as u32))
                 .map(|n| {
-                    n.contains("command_block_") || n.ends_with(":eye_of_the_storm")
-                        || n.ends_with(":formidi_blade")
+                    n.starts_with("wither_storm:") && (n.contains("command_block_") && !n.ends_with("_book")
+                        || n.ends_with(":eye_of_the_storm") || n.ends_with(":formidi_blade"))
                 })
                 .unwrap_or(false);
             if !allowed {
@@ -4679,7 +4740,8 @@ impl Hooks for WitherStormMod {
             }
         }
         let id = event.entity;
-        let Some(st) = lock(&STORMS).remove(&id) else { return Flow::Continue };
+        let removed = { lock(&STORMS).remove(&id) };
+        let Some(st) = removed else { return Flow::Continue };
         lock(&CORE_FIGHTS).remove(&id);
         let sym_ids: Vec<u32> = lock(&SYMBIONTS).iter().filter(|(_, sy)| sy.storm_id == id).map(|(k, _)| *k).collect();
         for sid in sym_ids {
@@ -4719,15 +4781,6 @@ impl Hooks for WitherStormMod {
                 }
                 let _ = host.commands().run_command("say 凋零风暴已被击败，风暴核心与凋零战利品已掉落。");
             }
-        }
-        Flow::Continue
-    }
-
-    /// 旧版 v1.52 曾把未清理的 ws_cluster block_display 写进存档；读档时直接拒绝它们加入世界。
-    /// 不在 chunk load 阶段读取实体标签，避免重入或海量 NBT 查询拖死主线程。
-    fn entity_join_level(&self, _host: &mut dyn ServerHost, event: &mut EntityJoinLevelEvent<'_>) -> Flow {
-        if event.loaded_from_disk && event.kind == "minecraft:block_display" {
-            event.cancelled = true;
         }
         Flow::Continue
     }
@@ -4795,17 +4848,16 @@ impl Hooks for WitherStormMod {
             }
             lock(&BLOCK_JOBS).retain(|j| alive_ids.contains(&j.id));
         }
-        // 清理存档里遗留或已脱离跟踪表的 ws_cluster 展示实体，避免旧存档里的方块簇越积越多。
-        if now % 200 == 0 && !lock(&STORMS).is_empty() {
+        // Only remove this mod's orphan displays; never cancel vanilla display loads.
+        if now % 200 == 0 {
             let tracked: Vec<u32> = lock(&CLUSTERS).keys().copied().collect();
-            if let Some(player) = host.players().server_players().first().copied() {
-                if let Some(lv) = player.entity().level(host) {
-                    if let Some(ents) = lv.all_entities(host) {
-                        for e in ents {
-                            if tracked.contains(&e.id()) { continue; }
-                            if e.tags(host).map(|t| t.iter().any(|x| x == "ws_cluster")).unwrap_or(false) {
-                                let _ = e.discard(host);
-                            }
+            for lv in online_levels(host) {
+                if let Some(ents) = lv.all_entities(host) {
+                    for e in ents {
+                        if tracked.contains(&e.id()) { continue; }
+                        if e.kind(host).map(|k| k.id(host) == "minecraft:block_display").unwrap_or(false)
+                            && e.tags(host).map(|t| t.iter().any(|x| x == "ws_cluster")).unwrap_or(false) {
+                            let _ = e.discard(host);
                         }
                     }
                 }
@@ -4992,6 +5044,37 @@ impl Hooks for WitherStormMod {
                 continue;
             }
 
+            // Formidibomb temporarily disables the existing dismantled form.
+            let recovery = { lock(&STORMS).get(&id).map(|st| st.recovery_ticks).unwrap_or(0) };
+            if recovery > 0 {
+                let near = if let (Some(lv), Some(ep)) = (level, pos) {
+                    lv.online_players(host).unwrap_or_default().iter().any(|p| {
+                        p.entity().position(host).map(|pp| (pp[0]-ep[0]).powi(2)+(pp[1]-ep[1]).powi(2)+(pp[2]-ep[2]).powi(2) <= 24.0*24.0).unwrap_or(false)
+                    })
+                } else { false };
+                // Leave a short grace period even if someone is already nearby.
+                let rem = logic::recovery_step(recovery, near);
+                let old = {
+                    let mut states = lock(&STORMS);
+                    let Some(st) = states.get_mut(&id) else { continue };
+                    st.recovery_ticks = rem;
+                    if rem == 0 {
+                        let old = st.stage;
+                        st.stage = 14;
+                        st.consumed = st.consumed.max(STAGE_REQ[14]);
+                        st.evolve_anim = 34;
+                        Some((old, st.consumed))
+                    } else { None }
+                };
+                if rem % 100 == 0 { save_recovery_tag(host, ent, rem); }
+                if let Some((old, consumed)) = old {
+                    set_stage_tag(host, ent, old, 14);
+                    save_consumed_tag(host, ent, consumed);
+                    if let Some(lv) = level { sync_state(host, id, 14, 0.0, 0.0, lv); }
+                } else if let Some(lv) = level { if rem % 2 == 0 { sync_state(host, id, 13, 0.0, 0.0, lv); } }
+                continue;
+            }
+
             // 计算主目标（最近玩家）相对风暴身体的偏航/俯仰角，随状态同步给客户端做头部追踪。
             let mut look_yaw = 0.0f32;
             let mut look_pitch = 0.0f32;
@@ -5033,7 +5116,7 @@ impl Hooks for WitherStormMod {
                 st.last_hp = hp;
                 st.look_yaw = look_yaw;
                 st.look_pitch = look_pitch;
-                if let Some(tp) = target_pt { st.last_target_pos = Some(tp); }
+                st.last_target_pos = target_pt;
                 // 原版咆哮节拍：阶段 ≥1 周期性张口咆哮（驱动 mouthAnim 0→2.0 再回落）。
                 st.roar = st.roar.saturating_sub(1);
                 st.bite = st.bite.saturating_sub(1);
@@ -5089,7 +5172,8 @@ impl Hooks for WitherStormMod {
             }
             // 腹腔核心受击：按血量播原版命令方块受击/开裂音效。
             if let (Some(level), true) = (level, age % 10 == 0) {
-                if let Some(cid) = lock(&STORMS).get(&id).and_then(|s| s.core_id) {
+                let core_id = { lock(&STORMS).get(&id).and_then(|s| s.core_id) };
+                if let Some(cid) = core_id {
                     if let Some(cent) = host.entity(cid) {
                         if let Some(k) = host.effect_key("minecraft:invisibility") {
                             if let Some(living) = host.living(cent) {
@@ -5246,7 +5330,8 @@ impl Hooks for WitherStormMod {
                             }
                         }
                     }
-                    if let Some(cid) = lock(&STORMS).get(&id).and_then(|s| s.core_id) {
+                    let core_id = { lock(&STORMS).get(&id).and_then(|s| s.core_id) };
+                if let Some(cid) = core_id {
                         tick_core_fight(host, id, cid);
                     }
                     // 原版 WitherStormEntity.doFlying：所有阶段都会飞行/悬停/朝终极目标移动。
@@ -5501,7 +5586,7 @@ impl Hooks for WitherStormMod {
                         } else { 0 };
                         let _ = beam_taken; // 光束挖掉的方块已由返回的簇实体/延迟队列计入，不重复加
                         let (ready, removed_now) = tick_cluster_sources(host, level, pos, id, phase_now, cur_consumed, age);
-                        let job_removed = tick_block_jobs(host, level, age, phase_now);
+                        let job_removed = tick_block_jobs(host, level, id, age, phase_now);
                         // 删块即计入进度（block_display 仅视觉），避免飞行/上限导致永远卡在某一阶段。
                         gained += ready + removed_now + job_removed + tick_clusters(host, level, pos, id, stage, body_yaw_now, age);
                         if removed_now + job_removed > 0 {
@@ -5556,7 +5641,6 @@ impl Hooks for WitherStormMod {
                 if let Some(st) = map.get_mut(&id) {
                     if st.stage + 1 < STAGE_COUNT && st.consumed >= STAGE_REQ[(st.stage + 1) as usize] {
                         st.stage += 1;
-                        st.tagged_consumed = st.consumed;
                         st.evolve_anim = 34;
                         evolve = true;
                     }
@@ -5590,8 +5674,9 @@ impl Hooks for WitherStormMod {
                         let _ = living.set_attribute_base(host, "minecraft:max_health", max_health_for(new_stage) as f64);
                         let _ = living.set_attribute_base(host, "minecraft:armor", armor_for(new_stage));
                     }
-                    let _ = ent_ref.remove_tag(host, &format!("ws_c_{tagged_now}"));
-                    let _ = ent_ref.add_tag(host, &format!("ws_c_{consumed_now}"));
+                    if save_consumed_tag(host, ent_ref, consumed_now) {
+                        if let Some(st) = lock(&STORMS).get_mut(&id) { st.tagged_consumed = consumed_now; }
+                    }
                 }
                 if let Some(level) = level {
                     let snd = if new_stage >= 9 { "wither_storm:wither_storm_evolves" } else { "wither_storm:wither_storm_thump" };
@@ -5613,15 +5698,14 @@ impl Hooks for WitherStormMod {
                 // 每 5 秒持久化一次当前吞噬量
                 if age % 100 == 0 {
                     if let Some(ent_ref) = host.entity(id) {
-                        let _ = ent_ref.remove_tag(host, &format!("ws_c_{tagged_now}"));
-                        let _ = ent_ref.add_tag(host, &format!("ws_c_{consumed_now}"));
-                    }
-                    if let Some(st) = lock(&STORMS).get_mut(&id) {
-                        st.tagged_consumed = consumed_now;
+                        if save_consumed_tag(host, ent_ref, consumed_now) {
+                            if let Some(st) = lock(&STORMS).get_mut(&id) { st.tagged_consumed = consumed_now; }
+                        }
                     }
                 }
             }
         }
+        if now % 20 == 0 { tick_bowels_players(host, now); }
         tick_symbionts(host, now);
     }
 }
@@ -5641,7 +5725,7 @@ fn head_anchors(pos: [f64; 3], body_yaw: f64, stage: u8) -> Vec<[f64; 3]> {
     } else {
         [(0.0, -32.0, -23.0), (-22.0, -65.0, -40.0), (32.0, -60.0, -24.0)]
     };
-    let scale = if single { if stage <= 3 { 1.0 } else { 0.7 } } else { 3.0 };
+    let scale: f64 = if single { if stage <= 3 { 1.0 } else { 0.7 } } else { 3.0 };
     let mut out = Vec::new();
     for d in defs.iter().take(count) {
         let local = [d.0 / 8.0 * scale, -(d.1 - 8.0) / 8.0 * scale, -d.2 / 8.0 * scale];
@@ -6371,6 +6455,36 @@ const BOWELS_DIM: &str = "wither_storm:bowels";
 const BOWELS_SPAWN: [f64; 3] = [8.5, 128.0, 26.5];
 static BOWELS_RETURN: LazyLock<Mutex<HashMap<u32, ([f64; 3], String, u64)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+const BOWELS_SAVE_KEY: &str = "wither_storm_bowels_return";
+
+fn saved_bowels_return(host: &dyn ServerHost, player: PlayerRef) -> Option<([f64; 3], String)> {
+    let data = player.persistent_data(host)?;
+    let Tag::Compound(ret) = comp_get(&data, BOWELS_SAVE_KEY)? else { return None };
+    let Tag::String(dim) = comp_get(ret, "dim")? else { return None };
+    let mut pos = [0.0; 3];
+    for (i, k) in ["x", "y", "z"].iter().enumerate() {
+        let Tag::Double(bits) = comp_get(ret, k)? else { return None };
+        pos[i] = f64::from_bits(*bits);
+        if !pos[i].is_finite() { return None; }
+    }
+    let dim = dim.to_string_lossy();
+    if dim == BOWELS_DIM { return None; }
+    Some((pos, dim))
+}
+
+fn save_bowels_return(host: &mut dyn ServerHost, player: PlayerRef, point: Option<([f64; 3], &str)>) -> bool {
+    let Some(mut data) = player.persistent_data(host) else { return false };
+    comp_remove(&mut data, BOWELS_SAVE_KEY);
+    if let Some((pos, dim)) = point {
+        let mut ret = Compound::new();
+        for (i, k) in ["x", "y", "z"].iter().enumerate() {
+            ret.insert((*k).into(), Tag::Double(pos[i].to_bits()));
+        }
+        ret.insert("dim".into(), Tag::String(dim.into()));
+        data.insert(BOWELS_SAVE_KEY.into(), Tag::Compound(ret));
+    }
+    player.set_persistent_data(host, data).is_ok()
+}
 
 /// 腹腔维度地形：原版是整片硬化血肉里挖出的洞穴，这里分 tick 在出生点/基座周围
 /// 生成封闭的血肉洞窟（两层实心地面、穹顶、洞壁、肉柱、骨堆与顶灯），避免传送进去
@@ -6611,12 +6725,30 @@ fn bowels_tick(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], stage:
     for (pid, pp) in swallow {
         if lock(&BOWELS_RETURN).contains_key(&pid) { continue; }
         let Some(ent) = host.entity(pid) else { continue };
+        let Some(player) = host.living(ent).and_then(|l| l.player(host)) else { continue };
+        if !save_bowels_return(host, player, Some((pp, dim_id))) { continue; }
         if ent.teleport_to_level(host, BOWELS_DIM, BOWELS_SPAWN, None) {
             lock(&BOWELS_RETURN).insert(pid, (pp, dim_id.to_string(), age));
             play_sound(host, level, "wither_storm:bowels_transport", pp, 3.0, 0.9);
             if let Some(p) = level.online_players(host).and_then(|ps| ps.iter().find(|x| x.entity().id() == pid).copied()) {
                 let _ = p.action_bar(host, Text::literal("你被卷进了凋零风暴的腹腔…"));
             }
+        } else {
+            save_bowels_return(host, player, None);
+        }
+    }
+}
+
+// Update players once per server tick interval, even after the last storm dies.
+fn tick_bowels_players(host: &mut dyn ServerHost, age: u64) {
+    for player in host.players().server_players().to_vec() {
+        let ent = player.entity();
+        if ent.level(host).map(|l| l.dimension_id() == BOWELS_DIM).unwrap_or(false) {
+            if let Some((pos, dim)) = saved_bowels_return(host, player) {
+                lock(&BOWELS_RETURN).entry(ent.id()).or_insert((pos, dim, age));
+            }
+        } else if saved_bowels_return(host, player).is_some() {
+            save_bowels_return(host, player, None);
         }
     }
     // 2) 腹腔内：持续效果、环境音、凋零伤害与送回。
@@ -6633,6 +6765,7 @@ fn bowels_tick(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], stage:
         let inside_level = ent.level(host).filter(|l| l.dimension_id() == BOWELS_DIM);
         let Some(bl) = inside_level else {
             lock(&BOWELS_RETURN).remove(&pid);
+            save_bowels_return(host, player, None);
             let _ = player.action_bar(host, Text::literal("你从风暴腹腔里爬了出来"));
             continue;
         };
@@ -6656,10 +6789,12 @@ fn bowels_tick(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], stage:
             play_sound(host, bl, "wither_storm:bowels_mood", [bp[0], bp[1] + 1.0, bp[2]], 1.8, 1.0);
             let _ = ent.hurt(host, "minecraft:wither", 1.5, None, None);
         }
-        // 送到腹腔里超过 60 秒，或风暴已被击败，送回原位置。
-        if !storm_alive || age.saturating_sub(t0) > 1200 {
+        // 活着的核心战不应因固定60秒计时中断。风暴消亡后再自动撤离。
+        let _ = t0;
+        if !storm_alive {
             if ent.teleport_to_level(host, &ret_dim, ret_pos, None) {
                 lock(&BOWELS_RETURN).remove(&pid);
+                save_bowels_return(host, player, None);
                 let _ = player.action_bar(host, Text::literal("你从风暴腹腔里爬了出来"));
             }
         }
@@ -6974,7 +7109,7 @@ fn try_altar_summon(host: &mut dyn ServerHost, level: LevelRef, dimension: &str,
     setup_boss_bar(host, &bar_id, 0, &bar_players);
     lock(&STORMS).insert(
         id,
-        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, roar: 0, next_roar: 120, bite: 0, eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, roar: 0, next_roar: 120, bite: 0, eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
     );
     lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
     sync_stage(host, id, 0, level);
@@ -7398,18 +7533,23 @@ fn clear_area(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], r: i32)
 }
 
 fn process_blasts(host: &mut dyn ServerHost) {
-    let list: Vec<([i32; 3], bool)> = {
+    let list: Vec<(String, [i32; 3], bool)> = {
         let mut q = lock(&PENDING_BLASTS);
         if q.is_empty() { return; }
         std::mem::take(&mut *q)
     };
-    let Some(player) = host.players().server_players().first().copied() else {
-        lock(&PENDING_BLASTS).extend(list);
-        return;
-    };
-    let Some(level) = player.entity().level(host) else { return };
-    for (pos, formidi) in list {
-        let _ = level.remove_block(host, pos, true);
+    for (dim, pos, formidi) in list {
+        let Some(level) = host.level(&dim) else {
+            lock(&PENDING_BLASTS).push((dim, pos, formidi));
+            continue;
+        };
+        if !level.is_loaded(host, pos) {
+            lock(&PENDING_BLASTS).push((dim, pos, formidi));
+            continue;
+        }
+        let expected = if formidi { "wither_storm:formidibomb" } else { "wither_storm:super_tnt" };
+        if !level.block(host, pos).map(|k| k.id(host) == expected).unwrap_or(false) { continue; }
+        if !level.remove_block(host, pos, true) { continue; }
         let c = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
         let radius = if formidi { 22.0 } else { 14.0 };
         let _ = level.explode(host, None, c, radius, true, ExplosionInteraction::Tnt, ExplosionSettings::default());
@@ -7417,7 +7557,32 @@ fn process_blasts(host: &mut dyn ServerHost) {
             if let Some(ents) = level.all_entities(host) {
                 for ent in ents {
                     if ent.tags(host).map(|t| t.iter().any(|x| x == "wither_storm")).unwrap_or(false) {
-                        let _ = ent.hurt(host, "minecraft:explosion", 2500.0, None, None);
+                        if let Some(ep) = ent.position(host) {
+                            if logic::in_blast_range(c, ep) {
+                                let id = ent.id();
+                                let transition = {
+                                    let mut states = lock(&STORMS);
+                                    if let Some(st) = states.get_mut(&id) {
+                                        if st.stage == 12 && !st.dying && st.recovery_ticks == 0 {
+                                            st.stage = 13;
+                                            st.consumed = st.consumed.max(STAGE_REQ[13]);
+                                            st.recovery_ticks = 36000;
+                                            st.last_target_pos = None;
+                                            st.vx = 0.0; st.vy = 0.0; st.vz = 0.0;
+                                            Some(st.consumed)
+                                        } else { None }
+                                    } else { None }
+                                };
+                                if let Some(consumed) = transition {
+                                    set_stage_tag(host, ent, 12, 13);
+                                    save_consumed_tag(host, ent, consumed);
+                                    save_recovery_tag(host, ent, 36000);
+                                    sync_state(host, id, 13, 0.0, 0.0, level);
+                                } else {
+                                    let _ = ent.hurt(host, "minecraft:explosion", 2500.0, None, None);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -7429,12 +7594,22 @@ fn process_blasts(host: &mut dyn ServerHost) {
     }
 }
 
+fn online_levels(host: &dyn ServerHost) -> Vec<LevelRef> {
+    let mut levels: Vec<LevelRef> = Vec::new();
+    for p in host.players().server_players() {
+        if let Some(level) = p.entity().level(host) {
+            if !levels.iter().any(|l| l.dimension_id() == level.dimension_id()) {
+                levels.push(level);
+            }
+        }
+    }
+    levels
+}
+
 fn adopt_storms(host: &mut dyn ServerHost) {
-    let Some(player) = host.players().server_players().first().copied() else { return };
-    let Some(level) = player.entity().level(host) else { return };
-    let Some(dimension) = player.dimension(host) else { return };
-    let dimension = dimension.to_string();
-    let Some(ents) = level.all_entities(host) else { return };
+    for level in online_levels(host) {
+    let dimension = level.dimension_id().to_string();
+    let Some(ents) = level.all_entities(host) else { continue };
     for ent in ents {
         let Some(tags) = ent.tags(host) else { continue };
         if !tags.iter().any(|t| t == "wither_storm") { continue; }
@@ -7502,7 +7677,11 @@ fn adopt_storms(host: &mut dyn ServerHost) {
         setup_boss_bar(host, &bar_id, stage, &players);
         lock(&STORMS).insert(id, ServerStorm {
             stage,
-            age: (stage as u64) * EVOLVE_TICKS + EVOLVE_TICKS / 2,
+            age: if stage == 0 {
+                logic::startup_age(hp, BASE_HEALTH, STARTUP_TICKS)
+            } else {
+                STARTUP_TICKS + (stage as u64) * EVOLVE_TICKS
+            },
             bar_id,
             last_hp: hp,
             dimension: dimension.clone(),
@@ -7513,6 +7692,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             final_torn: consumed >= FINAL_REQ,
             dying: false,
             death_ticks: 0,
+            recovery_ticks: tags.iter().filter_map(|t| t.strip_prefix("ws_recover_")?.parse::<u32>().ok()).max().unwrap_or(0).min(36000),
             lethal_pending: false,
             core_id: None,
             hurt: 0,
@@ -7550,6 +7730,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
                 let _ = living.set_attribute_base(host, "minecraft:knockback_resistance", 0.6);
             }
         }
-        sync_client_initial(host, id, stage, level);
+        sync_state(host, id, stage, 0.0, 0.0, level);
     }
+}
 }
