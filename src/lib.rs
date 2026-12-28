@@ -1285,7 +1285,7 @@ fn draw_debris_cloud(draw: &mut dyn BlockEntityDrawContext, tick: f32, seed: u32
         for (count, yr, ymin, rmin, rr, sr, smin, smod, pieces, spread, glow, rp) in groups {
             for _ in 0..count {
                 ci += 1;
-                if rp > phase || !logic::mobile_debris_sample(ci) { continue; }
+                if rp > phase { continue; }
                 let b = (seed as u64).wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(ci.wrapping_mul(0xbf58476d1ce4e5b9));
                 let ang0 = hash01(b ^ 0x1111) * 360.0;
                 let vy = ymin + hash01(b ^ 0x2222) * yr;
@@ -1294,7 +1294,7 @@ fn draw_debris_cloud(draw: &mut dyn BlockEntityDrawContext, tick: f32, seed: u32
                 let ang = (ang0 as f64 + tick64 * spd as f64).to_radians();
                 let cx = ang.cos() as f32 * rad;
                 let cz = ang.sin() as f32 * rad;
-                for pi in 0..pieces.min(1) {
+                for pi in 0..pieces {
                     let bp = b ^ (pi as u64).wrapping_mul(0x2545f4914f6cdd1d);
                     let x = cx + (hash01(bp) * 2.0 - 1.0) * spread;
                     let y = vy + (hash01(bp ^ 0x5555) * 2.0 - 1.0) * spread;
@@ -1467,7 +1467,7 @@ fn submit_world_debris_rings(host: &dyn ClientHost, view: &WorldRenderView, draw
         let distance = (dx * dx + dy * dy + dz * dz).sqrt();
         // 原版 AbstractWitherStormRenderer.renderDebrisRings：
         // baseAlpha = clamp((400 - distance) * 0.005, 0.2, 0.5)。
-        let base_alpha = ((400.0 - distance) * 0.005).clamp(0.0, 0.35) * opacity as f64;
+        let base_alpha = ((400.0 - distance) * 0.005).clamp(0.2, 0.5) * opacity as f64;
         if base_alpha < 0.01 { continue; }
         let mut quads: Vec<WorldQuad> = Vec::with_capacity(456);
         for &(segments, bot, top, y, top_y, speed, clockwise, req) in rings.iter() {
@@ -1497,6 +1497,94 @@ fn submit_world_debris_rings(host: &dyn ClientHost, view: &WorldRenderView, draw
         if !quads.is_empty() {
             let _ = draw.quads(&quads);
         }
+    }
+}
+
+/// 原版半透明紫色牵引光束：恢复各头完整锥形表面，深度检测；镜头处于锥内时适度淡化，避免整屏紫色。
+fn submit_world_tractor_beams(host: &dyn ClientHost, view: &WorldRenderView, draw: &mut dyn WorldDrawContext) {
+    let storms: Vec<(u32, u8, Option<[f32; 3]>, u8, u8)> = lock(&CLIENT_STORMS).iter()
+        .map(|(id, s)| (*id, s.stage, s.target, s.injured, s.flags)).collect();
+    if storms.is_empty() { return; }
+    let camera = view.camera;
+    let mut quads: Vec<WorldQuad> = Vec::with_capacity(256);
+    for (sid, stage, target, injured, flags) in storms {
+        let phase = STAGE_PHASE[stage.min(16) as usize];
+        if phase <= 1 || flags & 3 != 0 { continue; }
+        let Some(tp) = target else { continue; };
+        let Some(ent) = host.entity(sid) else { continue; };
+        let Some(pos) = ent.position(host) else { continue; };
+        let body_yaw = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
+        let anchors = head_anchors(pos, body_yaw, stage);
+        let single = stage <= 8;
+        let only_main = single || stage == 13;
+        let count = if only_main { 1 } else { 3 };
+        let scale: f64 = if single { if stage <= 3 { 1.0 } else { 0.7 } } else { 3.0 };
+        let cam_dist = ((camera[0]-pos[0]).powi(2) + (camera[1]-pos[1]).powi(2) + (camera[2]-pos[2]).powi(2)).sqrt();
+        // 原版 getDistanceLerp：clamp((distance - 200 * renderDistance) * 0.005, 0, 1)，
+        // 以常见 12 区块视距折算，光束末端 alpha = 0.5 * (1 - distLerp)。
+        let dist_lerp = ((cam_dist - 150.0) * 0.005).clamp(0.0, 1.0);
+        let start_alpha = 0.5f64;
+        let end_alpha = 0.5 * (1.0 - dist_lerp);
+        let rgb = (128u32 << 16) | (77u32 << 8) | 204u32;
+        let tp64 = [tp[0] as f64, tp[1] as f64, tp[2] as f64];
+        for hi in 0..count.min(anchors.len()) {
+            if injured & (1u8 << hi) != 0 { continue; }
+            let anchor = anchors[hi];
+            let v = [tp64[0]-anchor[0], tp64[1]-anchor[1], tp64[2]-anchor[2]];
+            let vl = (v[0]*v[0] + v[1]*v[1] + v[2]*v[2]).sqrt();
+            if !vl.is_finite() || vl < 1e-4 { continue; }
+            let dir = [v[0]/vl, v[1]/vl, v[2]/vl];
+            // 恢复原版比例。分体仍沿其服务端实际截断的吸引射线绘制。
+            let (max_len, start_half, end_half) = logic::tractor_visual_profile(scale, if flags & FRAGMENT_SYNC != 0 { Some(vl.min(FRAGMENT_BEAM_LEN)) } else { None });
+            if max_len < 0.01 { continue; }
+            let eye_factor = logic::tractor_view_opacity(camera, anchor, dir, max_len, start_half, end_half);
+            let start = [anchor[0]+dir[0]*0.5, anchor[1]+dir[1]*0.5, anchor[2]+dir[2]*0.5];
+            let up_ref = if dir[1].abs() > 0.95 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let mut side = [
+                dir[1]*up_ref[2] - dir[2]*up_ref[1],
+                dir[2]*up_ref[0] - dir[0]*up_ref[2],
+                dir[0]*up_ref[1] - dir[1]*up_ref[0],
+            ];
+            let sl = (side[0]*side[0] + side[1]*side[1] + side[2]*side[2]).sqrt().max(1e-6);
+            side = [side[0]/sl, side[1]/sl, side[2]/sl];
+            let up2 = [
+                side[1]*dir[2] - side[2]*dir[1],
+                side[2]*dir[0] - side[0]*dir[2],
+                side[0]*dir[1] - side[1]*dir[0],
+            ];
+            let ul = (up2[0]*up2[0] + up2[1]*up2[1] + up2[2]*up2[2]).sqrt().max(1e-6);
+            let up2 = [up2[0]/ul, up2[1]/ul, up2[2]/ul];
+            let segments = 16usize;
+            for seg in 0..segments {
+                let t0 = seg as f64 / segments as f64;
+                let t1 = (seg as f64 + 1.0) / segments as f64;
+                let a = (start_alpha + (end_alpha - start_alpha) * ((t0 + t1) * 0.5)) * eye_factor;
+                let a8 = (a * 255.0).round().clamp(0.0, 255.0) as u32;
+                if a8 == 0 { continue; }
+                let color = (a8 << 24) | rgb;
+                let c0 = [start[0]+dir[0]*max_len*t0, start[1]+dir[1]*max_len*t0, start[2]+dir[2]*max_len*t0];
+                let c1 = [start[0]+dir[0]*max_len*t1, start[1]+dir[1]*max_len*t1, start[2]+dir[2]*max_len*t1];
+                let r0 = start_half + (end_half - start_half) * t0;
+                let r1 = start_half + (end_half - start_half) * t1;
+                let add = |c: [f64; 3], a: [f64; 3], b: [f64; 3], sa: f64, sb: f64| -> [f64; 3] {
+                    [c[0]+a[0]*sa+b[0]*sb, c[1]+a[1]*sa+b[1]*sb, c[2]+a[2]*sa+b[2]*sb]
+                };
+                let faces = [
+                    // +side / -side 面（宽沿 up2）
+                    [add(c0, side, up2, r0, r0), add(c0, side, up2, r0, -r0), add(c1, side, up2, r1, -r1), add(c1, side, up2, r1, r1)],
+                    [add(c0, side, up2, -r0, -r0), add(c0, side, up2, -r0, r0), add(c1, side, up2, -r1, r1), add(c1, side, up2, -r1, -r1)],
+                    // +up2 / -up2 面（宽沿 side）
+                    [add(c0, up2, side, r0, -r0), add(c0, up2, side, r0, r0), add(c1, up2, side, r1, r1), add(c1, up2, side, r1, -r1)],
+                    [add(c0, up2, side, -r0, r0), add(c0, up2, side, -r0, -r0), add(c1, up2, side, -r1, -r1), add(c1, up2, side, -r1, r1)],
+                ];
+                for q in faces {
+                    quads.push(WorldQuad::new(q, color, WorldDepth::Tested));
+                }
+            }
+        }
+    }
+    if !quads.is_empty() {
+        let _ = draw.quads(&quads);
     }
 }
 
@@ -1710,7 +1798,7 @@ impl EntityRenderer for StormRenderer {
         if state.flags & 2 == 0 { draw_debris_cloud(draw, tick, entity.id, phase); }
         // 碎屑环改由 submit_custom_geometry 用半透明 WorldQuad 绘制（见 submit_world_debris_rings）。
         draw.pop();
-        // 用户要求隐藏牵引光束的紫色光柱视觉；吸附机制（beam_pickup_original）保持不变。
+        // 原版尺寸的牵引光束通过世界半透明几何路径提交，吸附机制不受视觉变化影响。
         // 原版 AbstractWitherStormRenderer 姿态：Ry(180-yBodyRot) * S(-1,-1,1) * S(2) * T(0,-1.501,0)。
         // model_part/kept_model 与 draw.cube 内部都按 16 像素=1 格换算，这里不能再额外乘 1/16。
         draw.push();
@@ -1727,10 +1815,10 @@ impl EntityRenderer for StormRenderer {
         ];
         // 吞噬方块动画：被吃掉的方块化作螺旋碎块被吸进风暴体内；进化时形成一阵大漩涡。
         if state.flags & 32 != 0 {
-            draw_vortex(draw, tick, state.stage >= 9, 0xFFFFFF, if state.stage >= 9 { 10 } else { 5 });
+            draw_vortex(draw, tick, state.stage >= 9, 0xFFFFFF, if state.stage >= 9 { 18 } else { 10 });
         }
         if state.flags & 64 != 0 {
-            draw_vortex(draw, tick * 1.6, state.stage >= 9, 0xFFFFFF, if state.stage >= 9 { 12 } else { 6 });
+            draw_vortex(draw, tick * 1.6, state.stage >= 9, 0xFFFFFF, if state.stage >= 9 { 24 } else { 14 });
         }
         draw_stage(draw, state.stage, tick, &heads, anim_offset, mirror);
         draw.pop();
@@ -2007,7 +2095,7 @@ static PENDING_CONSUMED: LazyLock<Mutex<HashMap<u32, Vec<(u64, u64)>>>> = LazyLo
 /// 被牵引光束/质量吸力拉向风暴，真正到达吸收盒才按原版方块数计入 consumed。
 static CLUSTERS: LazyLock<Mutex<HashMap<u32, (u32, u64, i8)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 /// 展示用方块簇实体上限（进度已即时结算，仅保留少量视觉飞行簇，后期不再刷实体/发包）。
-const MAX_CLUSTER_DISPLAYS: usize = 12;
+const MAX_CLUSTER_DISPLAYS: usize = 24;
 /// 同时在跑的删块任务上限（每个任务候选很多，上限过大只会白占内存与扫描）。
 const MAX_BLOCK_JOBS: usize = 32;
 /// 原版 FlamingWitherSkull / BlueFlamingWitherSkull：记录自造火焰头颅实体用于尾焰、落地镜头震动与冲击音效。
@@ -4737,8 +4825,7 @@ impl Hooks for WitherStormMod {
 
     fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
         submit_world_debris_rings(host, &event.view, event.draw);
-        // Mobile: never submit the opaque-looking full tractor columns. The server
-        // raycasts, block pickup, pull velocity, damage and head injuries are unchanged.
+        submit_world_tractor_beams(host, &event.view, event.draw);
     }
 
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {

@@ -1010,7 +1010,28 @@ pub fn ring_band_color(samples: [u32; 4], opacity: f64) -> u32 {
     (a << 24) | ((rgb[0]/alpha)<<16) | ((rgb[1]/alpha)<<8) | (rgb[2]/alpha)
 }
 
-pub fn mobile_debris_sample(index: u64) -> bool { index % 3 == 1 }
+/// Original tapered tractor column: 0.1 to 5.0 half width and 90 length,
+/// multiplied by the actual scale of the corresponding head. Detached heads
+/// end at the authoritative server endpoint instead of a fixed main length.
+pub fn tractor_visual_profile(scale: f64, fragment_length: Option<f64>) -> (f64,f64,f64) {
+    let length = fragment_length.unwrap_or(90.0 * scale).max(0.0);
+    (length, 0.1 * scale, 5.0 * scale)
+}
+/// Retain original dimensions and normal exterior opacity. The SDK WorldQuad
+/// layer is double-sided; while the observer is inside the cone it can cover
+/// the whole viewport several times. Fade only for that observer, not globally.
+pub fn tractor_view_opacity(camera:[f64;3], origin:[f64;3], dir:[f64;3], length:f64, r0:f64, r1:f64)->f64 {
+    if !length.is_finite() || length <= 0.0 { return 0.0; }
+    let delta:[f64;3] = std::array::from_fn(|i| camera[i]-origin[i]);
+    let axial = (0..3).map(|i| delta[i]*dir[i]).sum::<f64>();
+    if axial < -2.0 || axial > length+2.0 { return 1.0; }
+    let t = (axial/length).clamp(0.0,1.0);
+    let radius = r0+(r1-r0)*t;
+    let radial = (0..3).map(|i| (delta[i]-dir[i]*axial).powi(2)).sum::<f64>().sqrt();
+    // A square cross-section's furthest corner is sqrt(2) * half width.
+    let fade = ((radial-radius*1.41421356237)/2.0).clamp(0.0,1.0);
+    0.20 + 0.80*fade
+}
 
 /// The SDK's general-entity renderer explicitly bypasses culling for infinite bounds.
 /// This restores the existing giant-entity behavior, not an infinite chunk-loading radius.
@@ -1078,9 +1099,24 @@ mod mobile_perf_tests {
         assert_eq!(ring_band_color([0;4],1.0),0);
     }
     #[test]
-    fn stable_debris_density_and_giant_cull_bypass() {
-        assert_eq!((1..=100).filter(|&i| mobile_debris_sample(i)).count(),34);
+    fn giant_cull_bypass() {
         assert_eq!(storm_render_bounds(),[[f64::NEG_INFINITY;3],[f64::INFINITY;3]]);
+    }
+    #[test]
+    fn full_tractor_profile_retains_original_dimensions_and_fragment_endpoint() {
+        assert_eq!(tractor_visual_profile(3.0,None), (270.0,0.30000000000000004,15.0));
+        assert_eq!(tractor_visual_profile(1.0,Some(17.0)),(17.0,0.1,5.0));
+        let (l,a,b)=tractor_visual_profile(0.7,None);
+        assert!((l-63.0).abs()<1e-9 && (a-0.07).abs()<1e-9 && (b-3.5).abs()<1e-9);
+    }
+    #[test]
+    fn full_tractor_fades_only_when_camera_is_inside_or_near_column() {
+        let origin=[0.,0.,0.]; let direction=[0.,-1.,0.];
+        assert_eq!(tractor_view_opacity([0.,-45.,0.],origin,direction,90.,0.1,5.),0.2);
+        assert_eq!(tractor_view_opacity([30.,-45.,0.],origin,direction,90.,0.1,5.),1.);
+        assert_eq!(tractor_view_opacity([0.,10.,0.],origin,direction,90.,0.1,5.),1.);
+        let edge=tractor_view_opacity([4.5,-45.,0.],origin,direction,90.,0.1,5.);
+        assert!(edge>0.2 && edge<1.0);
     }
     #[test]
     fn pursuit_moves_at_playable_distances_and_stops_near_target() {
