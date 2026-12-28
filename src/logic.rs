@@ -102,6 +102,49 @@ pub fn pull_velocity(p: [f64; 3], target: [f64; 3], speed: f64) -> [f64; 3] {
     if !d.is_finite() || d < 0.001 { return [0.0;3]; }
     std::array::from_fn(|i| (target[i]-p[i])/d*speed.min(d))
 }
+/// Elapsed loaded seconds, not per-storm calls. Saved on player or entity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sickness {
+    pub exposure: u32, pub incubation: u32, pub loss: u32, pub pulse: u32, pub immunity: u32, pub base: f64,
+}
+impl Sickness {
+    pub fn new(base: f64) -> Self {
+        Self { exposure:0,incubation:0,loss:0,pulse:0,immunity:0,base: if base.is_finite() && base>=1.0 {base.min(1024.0)}else{20.0} }
+    }
+    pub fn active(self) -> bool { self.incubation >= 720 }
+    pub fn pending(self) -> bool { self.exposure>0 || self.incubation>0 || self.immunity>0 || self.loss>0 }
+    pub fn advance(&mut self, dt: u32, near: bool, player: bool) {
+        let dt=dt.min(5);
+        if self.immunity>0 { self.immunity=self.immunity.saturating_sub(dt); return; }
+        let required=if player {600}else{420};
+        if self.exposure<required {
+            self.exposure=if near {self.exposure.saturating_add(dt).min(required)}else{self.exposure.saturating_sub(dt)};
+            return;
+        }
+        if !self.active() { self.incubation=self.incubation.saturating_add(dt).min(720); return; }
+        self.pulse=self.pulse.saturating_add(dt);
+        if self.pulse>=360 { self.pulse-=360; self.loss=self.loss.saturating_add(1).min(1024); }
+    }
+    pub fn cure(&mut self) { *self=Self::new(self.base); self.immunity=100; }
+    pub fn target_health(self) -> f64 { (self.base-self.loss as f64).max(1.0) }
+    pub fn lethal(self) -> bool { self.active() && self.loss as f64>=self.base }
+    pub fn encode(self) -> String { format!("{}_{}_{}_{}_{}_{:016x}",self.exposure,self.incubation,self.loss,self.pulse,self.immunity,self.base.to_bits()) }
+    pub fn decode(value: &str) -> Option<Self> {
+        let mut v=value.split('_');
+        let s=Self{exposure:v.next()?.parse::<u32>().ok()?.min(600),incubation:v.next()?.parse::<u32>().ok()?.min(720),loss:v.next()?.parse::<u32>().ok()?.min(1024),pulse:v.next()?.parse::<u32>().ok()?.min(359),immunity:v.next()?.parse::<u32>().ok()?.min(100),base:f64::from_bits(u64::from_str_radix(v.next()?,16).ok()?)};
+        (v.next().is_none() && s.base.is_finite() && (1.0..=1024.0).contains(&s.base)).then_some(s)
+    }
+}
+pub fn sickness_near(a:[f64;3],b:[f64;3],radius:f64)->bool {
+    (a[0]-b[0]).powi(2)+(a[2]-b[2]).powi(2)<=radius*radius
+}
+pub fn sickness_immune(kind:&str)->bool {
+    matches!(kind,"minecraft:ender_dragon"|"minecraft:enderman"|"minecraft:slime"|"minecraft:magma_cube"|"minecraft:wither"|"minecraft:wither_skeleton"|"minecraft:armor_stand")
+        || kind.starts_with("wither_storm:")
+}
+pub fn sickened_kind(kind:&str)->bool {
+    matches!(kind,"minecraft:zombie"|"minecraft:skeleton"|"minecraft:spider"|"minecraft:creeper"|"minecraft:cow"|"minecraft:pig"|"minecraft:chicken"|"minecraft:villager"|"minecraft:pillager"|"minecraft:vindicator"|"minecraft:iron_golem"|"minecraft:snow_golem"|"minecraft:mooshroom"|"minecraft:bee"|"minecraft:cat"|"minecraft:wolf"|"minecraft:parrot"|"minecraft:phantom")
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +248,31 @@ mod tests {
         assert_eq!(pull_velocity([0.;3],[0.,0.,0.1],0.2),[0.,0.,0.1]);
         assert_eq!(pull_velocity([0.;3],[0.,0.,5.],0.2),[0.,0.,0.2]);
         assert_eq!(pull_velocity([0.;3],[0.;3],0.2),[0.;3]);
+    }
+    #[test] fn sickness_exposure_incubation_and_health_loss() {
+        let mut s=Sickness::new(20.);
+        for _ in 0..599 { s.advance(1,true,true); }
+        assert_eq!(s.exposure,599); assert!(!s.active());
+        s.advance(1,true,true);
+        for _ in 0..720 {s.advance(1,false,true);}
+        assert!(s.active()); assert_eq!(s.target_health(),20.);
+        for _ in 0..360 {s.advance(1,false,true);}
+        assert_eq!(s.target_health(),19.);
+    }
+    #[test] fn sickness_round_trip_cure_and_immunity() {
+        let mut s=Sickness::new(40.);s.exposure=420;s.incubation=720;s.loss=7;
+        assert_eq!(Sickness::decode(&s.encode()),Some(s));
+        assert!(Sickness::decode("0_0_0_0_0_7ff8000000000000").is_none());
+        s.cure();assert_eq!(s.target_health(),40.);
+        for _ in 0..20{s.advance(5,true,false);}
+        assert_eq!(s.exposure,0);s.advance(5,true,false);assert_eq!(s.exposure,5);
+        s.advance(5,false,false);assert!(!s.pending());
+    }
+    #[test] fn sickness_range_ignores_height_and_excludes_immune_mobs() {
+        assert!(sickness_near([0.;3],[10.,300.,0.],12.));
+        assert!(!sickness_near([0.;3],[13.,0.,0.],12.));
+        assert!(sickness_immune("minecraft:enderman"));assert!(sickness_immune("wither_storm:wither_storm"));
+        assert!(sickened_kind("minecraft:zombie"));assert!(!sickened_kind("minecraft:wither"));
     }
     #[test] fn a_sync_packet_extends_lifetime() {
         assert!(!stale_sync(100,0));

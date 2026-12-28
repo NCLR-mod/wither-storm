@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.16-preview"
-description = "凋零风暴 1.64.16-preview：分体牵引、方块吸取、核心伤害联动与光束遮挡修复。"
+version = "1.64.17-preview"
+description = "凋零风暴 1.64.17-preview：持久化凋零病、渐进生命衰减、治疗和生物转化。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "5d105487bde57108b10296c5c215d4420de1501a5700a41537f95cf97d82a15c360b4043695e8922896ac2b9f2356df9cec7dad4a1bb0ebd08c518ec6d1b90d5"
+sha512 = "fdd2673a4d8cb8f667eb7b3dead7f86b2e1772d241fd402a79e16ccc05bd50f79103f16e8947b7361e2c38f735a8b1e9d957242e4c08084bfda16e6c7e8ce061"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

@@ -84,9 +84,9 @@ fn armor_for(stage: u8) -> f64 {
 static SYNC_TOKEN: Mutex<Option<ToClient<String>>> = Mutex::new(None);
 static SICKNESS_TOKEN: Mutex<Option<ToClient<String>>> = Mutex::new(None);
 static CLIENT_SICKNESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-/// 每个玩家：靠近累计 tick（原版 requiredProximityTicks=12000）、感染延迟（14400）、
-/// 伤害节拍计数、治愈延迟（9600）。
-static SICKNESS_PROX: LazyLock<Mutex<HashMap<u32, (u32, u32, u32, u32)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+const SICKNESS_SAVE_KEY: &str = "wither_storm_sickness_v1";
+const SICKNESS_TAG: &str = "ws_sickness_v1_";
+const SICKENED_TAG: &str = "ws_sickened";
 /// 客户端天象平滑：alpha 与 phase，对应原版 WitherStormAmbienceEffects 的 alpha/alphaO。
 static AMBIENCE: Mutex<(f32, f32, u8)> = Mutex::new((1.0, 1.0, 0));
 /// 客户端镜头震动：剩余 tick、总时长与强度。
@@ -1967,8 +1967,7 @@ static PENDING_ALTAR_CLEAR: LazyLock<Mutex<Vec<(String, [i32; 3])>>> = LazyLock:
 /// 超级信标/辅助信标的剩余冷却 tick，按方块坐标记录。
 static BEACON_COOLDOWN: LazyLock<Mutex<HashMap<[i32; 3], u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 /// 当前被卷进风暴腹腔的玩家实体 id。
-/// 玩家凋零病等级（0-3），按实体 id 记录；靠近风暴持续累积，远离或吃金苹果煲消退。
-static SICKNESS: LazyLock<Mutex<HashMap<u32, u8>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// 世界入口处原版 storm_spawn_platform 小屋：中心落脚点、结构原点、所在维度。
 static HUT: Mutex<Option<([i32; 3], [i32; 3], String)>> = Mutex::new(None);
 /// 小屋放置尝试次数（地形还没加载好时下一轮再试）。
@@ -3951,52 +3950,46 @@ impl ItemPart for GoldenAppleStewPart {
         let HostSide::Server(host) = host else { return Some(InteractionResult::Success); };
         let Some(player_ref) = host.player(event.player) else { return Some(InteractionResult::Success); };
         let pe = player_ref.entity();
-        if let Some(living) = host.living(pe) {
-            let hp = living.health(host).unwrap_or(20.0);
-            let max = living.max_health(host).unwrap_or(20.0);
-            let _ = living.set_health(host, (hp + 12.0).min(max));
-            if let Some(k) = host.effect_key("minecraft:wither") { let _ = living.remove_effect(host, k); }
-            if let Some(k) = host.effect_key("minecraft:regeneration") {
-                let _ = living.add_effect(host, &ActiveEffect::new(k, 200, 1, false, true, true));
+        let Some(living) = host.living(pe) else { return Some(InteractionResult::Fail) };
+        let mut consumed_stack=None;
+        let mut return_bowl=false;
+        if !player_ref.is_creative(host).unwrap_or(false) {
+            let Some(mut stack) = living.hand_item(host,event.hand) else { return Some(InteractionResult::Fail) };
+            if stack.item().id(host) != "wither_storm:golden_apple_stew" || stack.count()==0 { return Some(InteractionResult::Fail); }
+            let Some(bowl)=Identifier::parse("minecraft:bowl").ok().and_then(|id|host.item_key(&id)).map(ItemStack::of) else {return Some(InteractionResult::Fail)};
+            consumed_stack=Some(stack.clone());
+            let remainder = if stack.count()>1 {
+                if stack.set_count(stack.count()-1).is_err() { return Some(InteractionResult::Fail); }
+                return_bowl=true;
+                Some(stack)
+            } else { Some(bowl) };
+            if living.set_hand_item(host,event.hand,remainder) != Ok(true) { return Some(InteractionResult::Fail); }
+        }
+        if !cure_player_sickness(host,player_ref) {
+            if let Some(stack)=consumed_stack { let _=living.set_hand_item(host,event.hand,Some(stack)); }
+            return Some(InteractionResult::Fail);
+        }
+        if return_bowl {
+            if let Some(bowl)=Identifier::parse("minecraft:bowl").ok().and_then(|id|host.item_key(&id)).map(ItemStack::of){
+                let _=player_ref.give_stack(host,bowl);
             }
         }
-        let ppos = pe.position(host).unwrap_or([0.0; 3]);
-        let mut cured_mobs = 0u32;
-        if let Some(level) = pe.level(host) {
-            play_sound(host, level, "wither_storm:mob_cured", ppos, 0.9, 1.0);
-            // 顺带治愈周围被感染的生物（近似原版把 sickened 变回原型）。
-            if let Some(ents) = level.all_entities(host) {
-                for other in ents {
-                    if other.id() == pe.id() { continue; }
-                    let Some(tags) = other.tags(host) else { continue };
-                    if !tags.iter().any(|t| t == "ws_infected") { continue; }
-                    let Some(op) = other.position(host) else { continue };
-                    let (dx, dz) = (op[0] - ppos[0], op[2] - ppos[2]);
-                    if dx * dx + dz * dz > 16.0 * 16.0 { continue; }
-                    let _ = other.remove_tag(host, "ws_infected");
-                    let name = other.name(host).unwrap_or_default();
-                    let plain = name.strip_prefix("患病的").map(|s| s.to_string());
-                    let _ = other.set_custom_name(host, plain.map(Text::literal));
-                    let _ = other.set_custom_name_visible(host, false);
-                    if let Some(living) = host.living(other) {
-                        if let Some(k) = host.effect_key("minecraft:wither") { let _ = living.remove_effect(host, k); }
-                        if let Some(k) = host.effect_key("minecraft:slowness") { let _ = living.remove_effect(host, k); }
-                        if let Some(k) = host.effect_key("minecraft:weakness") { let _ = living.remove_effect(host, k); }
-                        if let Some(orig) = tags.iter().find_map(|t| t.strip_prefix("ws_mx_")).and_then(|v| v.parse::<f64>().ok()) {
-                            let _ = living.set_attribute_base(host, "minecraft:max_health", orig);
-                            let _ = living.set_health(host, orig as f32);
-                            let _ = other.remove_tag(host, &format!("ws_mx_{orig}"));
-                        }
-                    }
-                    send_particles(host, level, 1, [op[0], op[1] + 1.0, op[2]], [0.6, 0.9, 0.6], 0.2, 10);
-                    cured_mobs += 1;
+        let hp = living.health(host).unwrap_or(20.0);
+        let max = living.max_health(host).unwrap_or(20.0);
+        let _ = living.set_health(host,(hp+12.0).min(max));
+        if let Some(k) = host.effect_key("minecraft:wither") { let _ = living.remove_effect(host,k); }
+        if let Some(k) = host.effect_key("minecraft:regeneration") { let _ = living.add_effect(host,&ActiveEffect::new(k,200,1,false,true,true)); }
+        if let (Some(level),Some(pos)) = (pe.level(host),pe.position(host)) {
+            play_sound(host,level,"wither_storm:mob_cured",pos,0.9,1.0);
+            for other in level.entities_in(host,pos.map(|v|v-16.0),pos.map(|v|v+16.0)).unwrap_or_default() {
+                if other.id()==pe.id() || !logic::in_range(pos,other.position(host).unwrap_or([f64::INFINITY;3]),16.0) { continue; }
+                let tags=other.tags(host).unwrap_or_default();
+                if tags.iter().any(|t| t.starts_with(SICKNESS_TAG) || t=="ws_infected" || t==SICKENED_TAG) {
+                    cure_mob_sickness(host,other,&tags);
                 }
             }
         }
-        let cured = lock(&SICKNESS).remove(&pe.id()).map(|l| l as u32).unwrap_or(0);
-        let mut msg = if cured > 0 { format!("金苹果煲：净化了 {cured} 级凋零病，生命恢复") } else { "金苹果煲：生命恢复，凋零病免疫 100 秒".to_string() };
-        if cured_mobs > 0 { msg.push_str(&format!("；治愈了 {cured_mobs} 只被感染的生物")); }
-        let _ = player_ref.action_bar(host, Text::literal(msg));
+        let _ = player_ref.action_bar(host,Text::literal("金苹果煲：凋零病已净化，短暂免疫"));
         Some(InteractionResult::Success)
     }
 }
@@ -4695,6 +4688,17 @@ impl Hooks for WitherStormMod {
     }
 
     fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
+        // A dying player retains the infection, but the lost max-health is reset.
+        if let Some(player) = host.players().server_players().iter().find(|p| p.entity().id()==event.entity).copied() {
+            if let Some(mut state)=read_player_sickness(host,player) {
+                if state.active() {
+                    state.loss=0;state.pulse=0;
+                    if save_player_sickness(host,player,state) {
+                        if let Some(l)=host.living(player.entity()) { let _=l.set_attribute_base(host,"minecraft:max_health",state.base); }
+                    }
+                }
+            }
+        }
         // 腹腔命令方块核心被摧毁：解除本体无敌并触发拆解/崩解/撕裂死亡过场。
         if let Some(dead_ent) = host.entity(event.entity) {
             if let Some(tags) = dead_ent.tags(host) {
@@ -4739,17 +4743,14 @@ impl Hooks for WitherStormMod {
                     }
                     return Flow::Continue;
                 }
-                if tags.iter().any(|t| t == "ws_infected") {
-                    if let (Some(dpos), Some(dlev)) = (dead_ent.position(host), dead_ent.level(host)) {
-                        let mut item = Compound::new();
-                        item.insert("id".into(), Tag::String("wither_storm:tainted_dust".into()));
-                        item.insert("count".into(), Tag::Int(1));
-                        let mut drop = Compound::new();
-                        drop.insert("Item".into(), Tag::Compound(item));
-                        drop.insert("PickupDelay".into(), Tag::Short(10));
-                        let _ = host.summon(dlev.dimension_id(), "minecraft:item", [dpos[0], dpos[1] + 0.5, dpos[2]], drop);
-                        play_block_sound(host, dlev, "wither_storm:mob_cured", dpos, 1.2, 1.1);
+                if tags.iter().any(|t| t == SICKENED_TAG) {
+                    if let (Some(dpos),Some(dlev))=(dead_ent.position(host),dead_ent.level(host)) {
+                        let mut item=Compound::new();item.insert("id".into(),Tag::String("wither_storm:tainted_dust".into()));item.insert("count".into(),Tag::Int(1));
+                        let mut drop=Compound::new();drop.insert("Item".into(),Tag::Compound(item));drop.insert("PickupDelay".into(),Tag::Short(10));
+                        let _=host.summon(dlev.dimension_id(),"minecraft:item",dpos,drop);
                     }
+                } else if tags.iter().any(|t|t=="ws_infected") && !tags.iter().any(|t|t=="ws_conversion_done") {
+                    convert_sickened_on_death(host,dead_ent);
                 }
                 if tags.iter().any(|t| t == "ws_core") {
                     if let Some(clevel0) = dead_ent.level(host) {
@@ -4790,6 +4791,7 @@ impl Hooks for WitherStormMod {
         let id = event.entity;
         let removed = { lock(&STORMS).remove(&id) };
         let Some(st) = removed else { return Flow::Continue };
+        if lock(&STORMS).is_empty() { cure_loaded_sickness(host); }
         if let Some(ent) = host.entity(id) {
             if let Some(group) = ent.uuid(host) { retire_loaded_fragments(host, group); }
         }
@@ -4846,31 +4848,10 @@ impl Hooks for WitherStormMod {
         if now % 4 == 0 && !lock(&STORMS).is_empty() { refresh_held_items(host); }
         process_altar_cleanup(host);
         bowels_ensure(host);
-        if now % 20 == 0 {
-            if let Some(tok) = lock(&SICKNESS_TOKEN).clone() {
-                if let Some(pl) = host.players().server_players().first().copied() {
-                    if let Some(lv) = pl.entity().level(host) {
-                        if let Some(players) = lv.online_players(host) {
-                            for p in players {
-                                let lvl = lock(&SICKNESS).get(&p.entity().id()).copied().unwrap_or(0);
-                                let _ = tok.send(host, p, &lvl.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
         if now == 1 {
             if let Some(p) = host.players().server_players().first().copied() {
                 let summary = diag_summary();
                 let _ = p.action_bar(host, Text::literal(summary));
-            }
-        }
-        if now % 200 == 0 {
-            if let Some(player) = host.players().server_players().first().copied() {
-                if let Some(lv) = player.entity().level(host) {
-                    decay_sickness(host, lv);
-                }
             }
         }
         {
@@ -4892,6 +4873,7 @@ impl Hooks for WitherStormMod {
             ensure_fragments(host);
             tick_inventory_bombs(host);
         }
+        if now % 20 == 0 { tick_sickness(host, now); }
         process_blasts(host);
         if now % 2 == 0 { tick_fragments(host, now); }
         // 风暴已消散/被移除时，清掉它残留的方块簇展示实体与删块任务。
@@ -5673,14 +5655,6 @@ impl Hooks for WitherStormMod {
                     if stage >= 15 && age % 20 == 0 {
                         bowels_tick(host, level, pos, stage, id);
                     }
-                    // 凋零病：阶段 ≥3 时对风暴范围内的玩家逐级加重。
-                    if stage >= 3 && age % 20 == 0 {
-                        spread_sickness(host, level, pos, stage);
-                    }
-                    // 凋零感染：阶段 ≥6 把半径内的生物改造成共生体（对应原版 infected mob）。
-                    if stage >= 6 && age % 60 == 0 {
-                        infect_nearby(host, level, pos, ent, stage);
-                    }
                     // 原版 phase>3 牵引光束会从地表/水体中抽水抽岩浆（每 5 tick 处理一次）。
                     if stage >= 9 && age % 40 == 0 {
                         let yaw = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
@@ -6277,129 +6251,149 @@ fn pull_entities_original(
     gained
 }
 
-/// 凋零感染：让风暴附近的生物变成凋零共生体——带有德紫光、加速与抗性的标记，
-/// 死亡时掉落污浊粉；同一时刻只改造少量目标，避免整片生物群一次性变异。
-fn infect_nearby(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], storm: EntityRef, stage: u8) {
-    // 性能：只查询风暴周围 24 格范围实体，不再全维度 all_entities（后期实体多时每次都会卡顿）。
-    let ents = level.entities_in(host, [pos[0]-24.0, pos[1]-24.0, pos[2]-24.0], [pos[0]+24.0, pos[1]+24.0, pos[2]+24.0]).unwrap_or_default();
-    let player_ids: Vec<u32> = level.online_players(host)
-        .unwrap_or_default()
-        .iter()
-        .map(|p| p.entity().id())
-        .collect();
-    let glow = host.effect_key("minecraft:glowing");
-    let slow = host.effect_key("minecraft:slowness");
-    let weak = host.effect_key("minecraft:weakness");
-    let max_infect = if stage >= 14 { 4 } else { 2 };
-    let mut infected = 0u32;
-    for other in ents {
-        if infected >= max_infect { break; }
-        let oid = other.id();
-        if oid == storm.id() || player_ids.contains(&oid) { continue; }
-        if STORMS.lock().map(|m| m.contains_key(&oid)).unwrap_or(false) { continue; }
-        let tags = other.tags(host).unwrap_or_default();
-        if tags.iter().any(|t| t == "wither_storm" || t == "ws_core" || t == "ws_infected" || t == "ws_minion") { continue; }
-        if host.living(other).and_then(|l| l.health(host)).map(|h| h <= 0.0).unwrap_or(true) { continue; }
-        let Some(op) = other.position(host) else { continue };
-        let (dx, dy, dz) = (op[0] - pos[0], op[1] - pos[1], op[2] - pos[2]);
-        if dx * dx + dy * dy + dz * dz > 24.0 * 24.0 { continue; }
-        let _ = other.add_tag(host, "ws_infected");
-        // 原版 sickened_* 近似：改名为「患病的X」、最大生命降到 70%、缓慢 I + 虚弱 I。
-        let base_name = other.name(host).unwrap_or_default();
-        let base_name = base_name.strip_prefix("患病的").unwrap_or(&base_name).to_string();
-        if !base_name.is_empty() {
-            let _ = other.set_custom_name(host, Some(Text::literal(format!("患病的{base_name}"))));
-            let _ = other.set_custom_name_visible(host, true);
+// One clock per loaded target; NBT and entity tags provide restart-safe checkpoints.
+fn read_player_sickness(host:&dyn ServerHost,p:PlayerRef)->Option<logic::Sickness> {
+    let data=p.persistent_data(host)?;
+    let Tag::Compound(persisted)=comp_get(&data,"PlayerPersisted")? else{return None};
+    let Tag::String(s)=comp_get(persisted,SICKNESS_SAVE_KEY)? else{return None};
+    logic::Sickness::decode(&s.to_string_lossy())
+}
+fn save_player_sickness(host:&mut dyn ServerHost,p:PlayerRef,state:logic::Sickness)->bool {
+    let Some(mut data)=p.persistent_data(host) else{return false};
+    let mut persisted=match comp_remove(&mut data,"PlayerPersisted"){Some(Tag::Compound(c))=>c,_=>Compound::new()};
+    comp_remove(&mut persisted,SICKNESS_SAVE_KEY);
+    if state.pending(){persisted.insert(SICKNESS_SAVE_KEY.into(),Tag::String(state.encode().as_str().into()));}
+    data.insert("PlayerPersisted".into(),Tag::Compound(persisted));p.set_persistent_data(host,data).is_ok()
+}
+fn mob_sickness(tags:&[String])->Option<logic::Sickness> {
+    tags.iter().filter_map(|t|logic::Sickness::decode(t.strip_prefix(SICKNESS_TAG)?)).max_by_key(|s|(s.immunity,s.loss,s.incubation,s.exposure,s.pulse))
+}
+fn save_mob_sickness(host:&mut dyn ServerHost,e:EntityRef,tags:&[String],state:logic::Sickness)->bool {
+    let tag=format!("{SICKNESS_TAG}{}",state.encode());
+    if state.pending() && !tags.iter().any(|t|t==&tag) && !e.add_tag(host,&tag){return false}
+    for old in tags.iter().filter(|t|t.starts_with(SICKNESS_TAG)&&(!state.pending()||*t!=&tag)){let _=e.remove_tag(host,old);}
+    true
+}
+fn sickness_base(host:&dyn ServerHost,l:LivingRef)->f64{l.attribute_base(host,"minecraft:max_health").unwrap_or_else(||l.max_health(host).unwrap_or(20.) as f64)}
+fn apply_sickness(host:&mut dyn ServerHost,e:EntityRef,l:LivingRef,state:logic::Sickness){
+    if state.immunity>0 && (sickness_base(host,l)-state.base).abs()>0.01 {let _=l.set_attribute_base(host,"minecraft:max_health",state.base);}
+    if state.active(){
+        let target=state.target_health();
+        if (sickness_base(host,l)-target).abs()>0.01 {
+            let _=l.set_attribute_base(host,"minecraft:max_health",target);
+            if let Some(hp)=l.health(host){if hp>target as f32{let _=l.set_health(host,target as f32);}}
         }
-        if let Some(living) = host.living(other) {
-            if let Some(k) = glow { let _ = living.add_effect(host, &ActiveEffect::new(k, 1200, 0, false, true, false)); }
-            if let Some(k) = slow { let _ = living.add_effect(host, &ActiveEffect::new(k, 1200, 0, false, false, false)); }
-            if let Some(k) = weak { let _ = living.add_effect(host, &ActiveEffect::new(k, 1200, 0, false, false, false)); }
-            let mx = living.max_health(host).unwrap_or(20.0) as f64;
-            if mx > 0.0 {
-                let _ = other.add_tag(host, &format!("ws_mx_{mx}"));
-                let target = mx * 0.7;
-                let _ = living.set_attribute_base(host, "minecraft:max_health", target);
-                let _ = living.set_health(host, target as f32);
-            }
-        }
-        play_sound(host, level, "wither_storm:mob_infected", op, 2.5, 0.9);
-        send_particles(host, level, 1, [op[0], op[1] + 1.0, op[2]], [0.6, 0.9, 0.6], 0.2, 12);
-        infected += 1;
+        if state.lethal(){let _=e.hurt(host,"minecraft:wither",100000.,None,None);}
     }
 }
-
-/// 凋零病：靠近风暴的玩家会逐级感染（I→III），等级越高凋零效果越强、并伴随周期伤害；
-/// 远离风暴 10 秒后逐级消退（冷却在 server_tick 里统一递减）。
-fn spread_sickness(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], stage: u8) {
-    let Some(players) = level.online_players(host) else { return };
-    let radius = (20.0 + stage as f64 * 2.0).min(56.0);
-    let radius2 = radius * radius;
-    let dim_id = level.dimension_id();
-    let token = lock(&SICKNESS_TOKEN).clone();
-    let mut sends: Vec<(PlayerRef, u8)> = Vec::new();
-    for p in players {
-        let pe = p.entity();
-        let pid = pe.id();
-        let Some(pp) = pe.position(host) else { continue };
-        let Some(pl) = pe.level(host) else { continue };
-        if pl.dimension_id() != dim_id { continue; }
-        let (dx, dy, dz) = (pp[0] - pos[0], pp[1] - pos[1], pp[2] - pos[2]);
-        let near = dx * dx + dy * dy + dz * dz <= radius2;
-        let lvl_before = lock(&SICKNESS).get(&pid).copied().unwrap_or(0);
-        let lvl = {
-            let mut st = lock(&SICKNESS_PROX);
-            let e = st.entry(pid).or_insert((0, 0, 0, 0));
-            if near {
-                e.0 = (e.0 + 20).min(12000); // 原版 requiredProximityTicks 600 秒
-                e.3 = 0;
-            } else if e.1 == 0 {
-                e.0 = e.0.saturating_sub(20);
-            }
-            // 感染后 applicationDelay 720 秒继续计时（原版 delayTicks 不要求一直在附近）。
-            if e.0 >= 12000 && e.1 < 14400 { e.1 += 20; }
-            let mut m = lock(&SICKNESS);
-            if e.1 >= 14400 {
-                let had = m.get(&pid).copied().unwrap_or(0);
-                if had == 0 { m.insert(pid, 1); }
-            }
-            if e.0 == 0 && e.1 == 0 {
-                e.3 = (e.3 + 20).min(9600); // cureDelay 480 秒
-                if e.3 >= 9600 { m.remove(&pid); }
-            }
-            let cur = m.get(&pid).copied().unwrap_or(0);
-            if cur > 0 {
-                // 原版 WitherSicknessEffect：amp0 每 7200 tick、amp1 每 3600、amp2+ 每 1800 掉 1 血。
-                let interval_calls = match cur { 1 => 360u32, 2 => 180u32, _ => 90u32 };
-                e.2 = e.2.saturating_add(1);
-                if e.2 >= interval_calls {
-                    e.2 = 0;
-                    let _ = pe.hurt(host, "minecraft:wither", 1.0, None, None);
-                    send_particles(host, level, 2, [pp[0], pp[1] + 1.0, pp[2]], [0.4, 0.7, 0.4], 0.04, 3);
+fn cure_player_sickness(host:&mut dyn ServerHost,p:PlayerRef)->bool{
+    let Some(l)=host.living(p.entity()) else{return false};
+    let mut state=read_player_sickness(host,p).unwrap_or_else(||logic::Sickness::new(sickness_base(host,l)));
+    state.cure();
+    if !save_player_sickness(host,p,state){return false}
+    let _=l.set_attribute_base(host,"minecraft:max_health",state.base);
+    if let Some(token)=lock(&SICKNESS_TOKEN).clone(){let _=token.send(host,p,&"0".to_string());}
+    true
+}
+fn cure_mob_sickness(host:&mut dyn ServerHost,e:EntityRef,tags:&[String]){
+    let Some(l)=host.living(e) else{return};
+    let base=tags.iter().find_map(|t|t.strip_prefix("ws_mx_")?.parse::<f64>().ok()).unwrap_or_else(||sickness_base(host,l));
+    let mut state=mob_sickness(tags).unwrap_or_else(||logic::Sickness::new(base)); state.cure();
+    if !save_mob_sickness(host,e,tags,state){return}
+    let _=l.set_attribute_base(host,"minecraft:max_health",state.base);
+    for t in tags.iter().filter(|t|t.starts_with("ws_mx_")||matches!(t.as_str(),"ws_infected"|SICKENED_TAG)){let _=e.remove_tag(host,t);}
+    if let Some(mob)=host.mob(e){let _=mob.set_target(host,None);}
+    let name=e.name(host).unwrap_or_default();
+    if let Some(plain)=name.strip_prefix("患病的"){let _=e.set_custom_name(host,Some(Text::literal(plain.to_string())));let _=e.set_custom_name_visible(host,false);}
+    if let Some(k)=host.effect_key("minecraft:glowing"){let _=l.remove_effect(host,k);}
+}
+fn cure_loaded_sickness(host:&mut dyn ServerHost){
+    for p in host.players().server_players().to_vec(){if read_player_sickness(host,p).is_some(){let _=cure_player_sickness(host,p);}}
+    for level in online_levels(host){
+        for e in level.all_entities(host).unwrap_or_default(){
+            let tags=e.tags(host).unwrap_or_default();
+            if tags.iter().any(|t|t.starts_with(SICKNESS_TAG)||t=="ws_infected"||t==SICKENED_TAG){cure_mob_sickness(host,e,&tags);}
+        }
+    }
+}
+fn convert_sickened_on_death(host:&mut dyn ServerHost,e:EntityRef){
+    let Some(kind)=e.kind(host).map(|k|k.id(host).to_string()) else{return};
+    if !logic::sickened_kind(&kind){return}
+    let (Some(pos),Some(level))=(e.position(host),e.level(host)) else{return};
+    if !e.add_tag(host,"ws_conversion_done"){return}
+    let mut nbt=Compound::new();
+    nbt.insert("Tags".into(),Tag::List(vec![Tag::String(SICKENED_TAG.into())]));
+    nbt.insert("PersistenceRequired".into(),Tag::Byte(1));
+    let name=e.name(host).unwrap_or_default();let name=name.strip_prefix("患病的").unwrap_or(&name);
+    nbt.insert("CustomName".into(),text_component(&format!("患病的{name}")));
+    if host.summon(level.dimension_id(),&kind,pos,nbt).is_none(){let _=e.remove_tag(host,"ws_conversion_done");}
+    else{play_sound(host,level,"wither_storm:mob_infected",pos,1.2,0.9);}
+}
+fn tick_sickness(host:&mut dyn ServerHost,now:u64){
+    let main_ids:Vec<_>=lock(&STORMS).iter().filter(|(_,s)|s.stage>=3&&!s.dying&&!s.lethal_pending&&s.recovery_ticks==0).map(|(&id,s)|(id,s.stage)).collect();
+    let mut sources=Vec::new();
+    for (id,stage) in main_ids{
+        if let Some(e)=host.entity(id){if let (Some(level),Some(pos))=(e.level(host),e.position(host)){sources.push((level.dimension_id().to_string(),pos,(20.+stage as f64*2.).min(56.)));}}
+    }
+    let near=|dim:&str,pos:[f64;3]|sources.iter().any(|(d,p,r)|d==dim&&logic::sickness_near(*p,pos,*r));
+    let players=host.players().server_players().to_vec();
+    let player_ids:Vec<_>=players.iter().map(|p|p.entity().id()).collect();
+    let token=lock(&SICKNESS_TOKEN).clone();
+    for p in &players{
+        let e=p.entity();
+        if p.is_creative(host).unwrap_or(true)||p.is_spectator(host).unwrap_or(true){if let Some(t)=&token{let _=t.send(host,*p,&"0".to_string());}continue}
+        let (Some(l),Some(level),Some(pos))=(host.living(e),e.level(host),e.position(host))else{continue};
+        if !e.is_alive(host).unwrap_or(false){continue}
+        let prev=read_player_sickness(host,*p);
+        let inside=near(level.dimension_id(),pos);
+        let mut state=prev.unwrap_or_else(||logic::Sickness::new(sickness_base(host,l)));
+        state.advance(1,inside,true);
+        if (prev.is_some()||state.pending()) && prev!=Some(state) && !save_player_sickness(host,*p,state){continue}
+        apply_sickness(host,e,l,state);
+        if state.active()&&!prev.map(|s|s.active()).unwrap_or(false){play_sound(host,level,"wither_storm:mob_infected",pos,1.2,0.9);}
+        if let Some(t)=&token{let _=t.send(host,*p,&if state.active(){1}else{0}.to_string());}
+    }
+    if now%100!=0{return}
+    for level in online_levels(host){
+        let mut new_count=0;
+        for e in level.all_entities(host).unwrap_or_default(){
+            if player_ids.contains(&e.id())||!e.is_alive(host).unwrap_or(false){continue}
+            let (Some(l),Some(pos),Some(kind),Some(tags))=(host.living(e),e.position(host),e.kind(host),e.tags(host))else{continue};
+            if tags.iter().any(|t|t==SICKENED_TAG){
+                if let Some(glow)=host.effect_key("minecraft:glowing"){let _=l.add_effect(host,&ActiveEffect::new(glow,120,0,false,false,false));}
+                if let Some(mob)=host.mob(e){
+                    let target=players.iter().filter(|p|!p.is_creative(host).unwrap_or(true)&&!p.is_spectator(host).unwrap_or(true)&&p.entity().level(host).map(|lv|lv.dimension_id()==level.dimension_id()).unwrap_or(false))
+                        .filter_map(|p|p.entity().position(host).map(|pp|(p.entity(),pp))).filter(|(_,pp)|logic::in_range(pos,*pp,24.))
+                        .min_by(|a,b|logic::distance_sq(pos,a.1).total_cmp(&logic::distance_sq(pos,b.1)));
+                    if let Some((target,pp))=target{
+                        if let Some(tl)=host.living(target){let _=mob.set_target(host,Some(tl));}
+                        if logic::in_range(pos,pp,2.5){let _=target.hurt(host,"minecraft:mob_attack",3.0,Some(e),Some(e));}
+                        else{let _=mob.move_to(host,pp,1.0);}
+                    }else{let _=mob.set_target(host,None);}
                 }
+                continue
             }
-            cur
-        };
-        if lvl != lvl_before {
-            sends.push((p, lvl));
-            if lvl > lvl_before {
-                play_sound(host, level, "wither_storm:mob_infected", pp, 1.2, 0.85);
+            if logic::sickness_immune(&kind.id(host))||tags.iter().any(|t|matches!(t.as_str(),"ws_core"|"ws_minion"|"ws_symbiont"|"wither_storm")){continue}
+            let previous=mob_sickness(&tags);
+            let inside=near(level.dimension_id(),pos);
+            let legacy=tags.iter().any(|t|t=="ws_infected");
+            if previous.is_none()&&!legacy && (!inside||new_count>=64){continue}
+            if previous.is_none(){new_count+=1;}
+            let mut state=previous.unwrap_or_else(||{
+                let base=tags.iter().find_map(|t|t.strip_prefix("ws_mx_")?.parse::<f64>().ok()).unwrap_or_else(||sickness_base(host,l));
+                let mut s=logic::Sickness::new(base);
+                if legacy{s.exposure=420;s.incubation=720;s.loss=(base-sickness_base(host,l)).round().max(0.) as u32;}
+                s
+            });
+            state.advance(5,inside,false);
+            if previous!=Some(state)&&!save_mob_sickness(host,e,&tags,state){continue}
+            if state.active(){
+                if !legacy{let _=e.add_tag(host,"ws_infected");play_sound(host,level,"wither_storm:mob_infected",pos,1.0,0.9);}
+                if let Some(glow)=host.effect_key("minecraft:glowing"){let _=l.add_effect(host,&ActiveEffect::new(glow,120,0,false,false,false));}
             }
+            apply_sickness(host,e,l,state);
         }
     }
-    if let Some(token) = token {
-        for (p, lvl) in sends {
-            let _ = token.send(host, p, &lvl.to_string());
-        }
-    }
-}
-
-/// 凋零病消退：每 10 秒检查一次，按原版 cureDelay(480 秒) 在远离风暴后清除。
-fn decay_sickness(_host: &mut dyn ServerHost, level: LevelRef) {
-    let Some(players) = level.online_players(_host) else { return };
-    let active: Vec<u32> = players.iter().map(|p| p.entity().id()).collect();
-    let mut st = lock(&SICKNESS_PROX);
-    st.retain(|k, _| active.contains(k));
 }
 
 /// 触手鞭打：风暴身周的触手横扫玩家，造成魔法伤害并把玩家推开，
