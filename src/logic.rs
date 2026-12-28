@@ -28,6 +28,38 @@ pub fn sym_should_transition(spells_used: u8, casting: u8) -> bool {
     spells_used >= 6 && casting == 0
 }
 pub fn sym_owner_tag(uuid: u128) -> String { format!("ws_sym_owner_{uuid:032x}") }
+/// Existing boss carrier uses 100 HP split into four successful hits.
+pub fn core_wave_for_health(hp: f32) -> u8 {
+    if !hp.is_finite() || hp <= 0.0 { return 0; }
+    if hp <= 25.0 { 3 } else if hp <= 50.0 { 2 } else if hp <= 75.0 { 1 } else { 0 }
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CoreCheckpoint {
+    pub wave: u8, pub ticks: u16, pub spawned: u8,
+    pub symbiote_spawned: bool, pub symbiote_defeated: bool, pub ready: bool,
+}
+impl CoreCheckpoint {
+    pub fn initial() -> Self { Self { ready:true, ..Self::default() } }
+    pub fn begin(&mut self, target: u8) {
+        if self.ready && target > self.wave && target <= 3 {
+            self.wave=target;self.ticks=0;self.spawned=0;self.ready=false;
+        }
+    }
+    pub fn encode(self)->String{
+        format!("{}_{}_{}_{}_{}_{}",self.wave,self.ticks,self.spawned,self.symbiote_spawned as u8,self.symbiote_defeated as u8,self.ready as u8)
+    }
+    pub fn decode(s:&str)->Option<Self>{
+        let v:Vec<_>=s.split('_').collect();
+        if v.len()!=6{return None}
+        let b=|s:&str|match s {"0"=>Some(false),"1"=>Some(true),_=>None};
+        let c=Self{wave:v[0].parse().ok()?,ticks:v[1].parse().ok()?,spawned:v[2].parse().ok()?,
+            symbiote_spawned:b(v[3])?,symbiote_defeated:b(v[4])?,ready:b(v[5])?};
+        if c.wave>3||c.ticks>120||c.spawned>16||c.symbiote_defeated&&!c.symbiote_spawned||
+            c.wave==0&&!c.ready||c.wave==2&&c.ready&&!c.symbiote_defeated{return None}
+        Some(c)
+    }
+}
+pub fn core_owner_tag(uuid:u128)->String{format!("ws_core_owner_{uuid:032x}")}
 pub fn startup_age(hp: f32, base: f32, ticks: u64) -> u64 {
     (((hp - 1.0) / (base - 1.0)).clamp(0.0, 1.0) * ticks as f32).round() as u64
 }
@@ -317,6 +349,18 @@ mod tests {
         assert!(sym_should_transition(6,0));
         assert_ne!(sym_owner_tag(123),sym_owner_tag(124));
         assert_eq!(sym_owner_tag(123),"ws_sym_owner_0000000000000000000000000000007b");
+    }
+    #[test] fn core_fight_starts_only_on_health_thresholds() {
+        let mut c=CoreCheckpoint::initial();
+        c.begin(core_wave_for_health(100.));assert!(c.ready);assert_eq!(c.wave,0);
+        c.begin(core_wave_for_health(75.));assert!(!c.ready);assert_eq!(c.wave,1);
+        c.begin(2);assert_eq!(c.wave,1);
+        c.ready=true;c.begin(2);assert_eq!(c.wave,2);assert!(!c.ready);
+        assert_eq!(CoreCheckpoint::decode(&c.encode()),Some(c));
+        c.ready=true;assert_eq!(CoreCheckpoint::decode(&c.encode()),None);
+        c.symbiote_spawned=true;c.symbiote_defeated=true;assert_eq!(CoreCheckpoint::decode(&c.encode()),Some(c));
+        c.begin(3);assert_eq!(c.wave,3);
+        assert_eq!(core_wave_for_health(25.),3);assert_eq!(core_wave_for_health(0.),0);
     }
     #[test] fn a_sync_packet_extends_lifetime() {
         assert!(!stale_sync(100,0));

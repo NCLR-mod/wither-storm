@@ -2746,9 +2746,12 @@ fn summon_storm_core(host: &mut dyn ServerHost, storm_id: u32, pos: [f64; 3], di
     nbt.insert("CustomName".into(), text_component("风暴命令方块"));
     nbt.insert("CustomNameVisible".into(), Tag::Byte(1));
     let parent_tag = format!("ws_parent_{storm_id}");
+    let uuid=host.entity(storm_id)?.uuid(host)?;
+    let owner=logic::core_owner_tag(uuid);
     nbt.insert("Tags".into(), Tag::List(vec![
         Tag::String("ws_core".into()),
         Tag::String(parent_tag.as_str().into()),
+        Tag::String(owner.as_str().into()),
     ]));
     nbt.insert("NoAI".into(), Tag::Byte(1));
     nbt.insert("Silent".into(), Tag::Byte(1));
@@ -2767,11 +2770,20 @@ fn summon_storm_core(host: &mut dyn ServerHost, storm_id: u32, pos: [f64; 3], di
     // 原版腹腔核心是命令方块本体：用无重力命令方块矿车作可见模型，实际伤害载体是隐形 husk。
     let mut vis = Compound::new();
     let vis_tag = format!("ws_core_vis_{storm_id}");
-    vis.insert("Tags".into(), Tag::List(vec![Tag::String(vis_tag.as_str().into())]));
+    vis.insert("Tags".into(), Tag::List(vec![Tag::String(vis_tag.as_str().into()),Tag::String(owner.as_str().into()),Tag::String("ws_core_visual".into())]));
     vis.insert("NoGravity".into(), Tag::Byte(1));
     vis.insert("Invulnerable".into(), Tag::Byte(1));
     vis.insert("Silent".into(), Tag::Byte(1));
     let _ = host.summon(dimension, "minecraft:command_block_minecart", cp, vis);
+    let f=logic::CoreCheckpoint::initial();
+    if let Some(e)=host.entity(core_id) {
+        if let Some(l)=host.living(e) {
+            let _=l.set_attribute_base(host,"minecraft:max_health",100.0);
+            let _=l.set_health(host,100.0);
+        }
+        save_core_fight(host,e,f);
+    }
+    lock(&CORE_FIGHTS).insert(storm_id,f);
     Some(core_id)
 }
 
@@ -3431,16 +3443,72 @@ fn tick_symbionts(host: &mut dyn ServerHost, now: u64) {
 // ---------------------------------------------------------------------------
 // 原版 BowelsBossFightStages：腹腔核心战三波凋零病小怪，第二波结束出共生体
 // ---------------------------------------------------------------------------
-#[derive(Clone)]
-struct CoreFight {
-    wave: u8,
-    ticks: u16,
-    spawned: u8,
-    symbiote_spawned: bool,
-}
+type CoreFight=logic::CoreCheckpoint;
 static CORE_FIGHTS: LazyLock<Mutex<HashMap<u32, CoreFight>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn spawn_core_wave_mob(host: &mut dyn ServerHost, level: LevelRef, core_pos: [f64; 3], storm_id: u32, wave: u8, seq: u8) {
+const CORE_STATE_TAG:&str="ws_corestate_";
+fn save_core_fight(host:&mut dyn ServerHost,core:EntityRef,f:CoreFight){
+    let tag=format!("{CORE_STATE_TAG}{}",f.encode());
+    let Some(tags)=core.tags(host) else{return};
+    if !tags.iter().any(|t|t==&tag)&&!core.add_tag(host,&tag){return}
+    for old in tags.iter().filter(|t|t.starts_with(CORE_STATE_TAG)&&*t!=&tag){let _=core.remove_tag(host,old);}
+}
+fn core_owner_uuid(tags:&[String])->Option<u128>{
+    tags.iter().find_map(|t|t.strip_prefix("ws_core_owner_").and_then(|x|u128::from_str_radix(x,16).ok()))
+}
+fn restore_core(host:&mut dyn ServerHost,storm_id:u32,core:EntityRef,tags:&[String]){
+    let hp=host.living(core).and_then(|l|l.health(host)).unwrap_or(100.0);
+    let mut f=tags.iter().find_map(|t|t.strip_prefix(CORE_STATE_TAG).and_then(logic::CoreCheckpoint::decode))
+        .unwrap_or_else(||{
+            let mut c=CoreFight::initial();c.begin(logic::core_wave_for_health(hp));c
+        });
+    if f.ready {f.begin(logic::core_wave_for_health(hp));}
+    if let Some(st)=lock(&STORMS).get_mut(&storm_id){st.core_id=Some(core.id());st.core_hp=hp;st.hole_open=true;}
+    lock(&CORE_FIGHTS).insert(storm_id,f);
+    save_core_fight(host,core,f);
+}
+/// Only spawn when the arena chunk is loaded and its entity list could be inspected.
+fn find_or_spawn_core(host:&mut dyn ServerHost,storm_id:u32,pos:[f64;3],allow_spawn:bool)->Option<(u32,bool)>{
+    let level=host.level(BOWELS_DIM)?;
+    if !level.is_loaded(host,pos.map(|v|v.floor() as i32)){return None}
+    let uuid=host.entity(storm_id)?.uuid(host)?;
+    let owner=logic::core_owner_tag(uuid);
+    let ents=level.all_entities(host)?;
+    let mut legacy=Vec::new();
+    let mut occupied=false;
+    for e in ents {
+        let Some(tags)=e.tags(host) else{continue};
+        if !tags.iter().any(|t|t=="ws_core")||!e.kind(host).map(|k|k.id(host)=="minecraft:husk").unwrap_or(false){continue}
+        if tags.iter().any(|t|t==&owner) {
+            restore_core(host,storm_id,e,&tags);return Some((e.id(),false))
+        }
+        if core_owner_uuid(&tags).is_none(){legacy.push((e,tags));}else{occupied=true;}
+    }
+    // Old single-arena saves have numeric parent IDs only. Migrate only an unambiguous core.
+    let eligible=lock(&STORMS).values().filter(|s|s.stage>=15&&!s.dying).count();
+    if eligible==1&&legacy.len()==1&&!occupied{
+        let (e,mut tags)=legacy.pop()?;
+        if !e.add_tag(host,&owner){return None}
+        tags.push(owner.clone());
+        // Retag loaded legacy visual/wave entities carrying the same legacy parent ID.
+        if let Some(parent)=tags.iter().find_map(|t|t.strip_prefix("ws_parent_")).map(str::to_owned){
+            if let Some(ents)=level.all_entities(host){
+                for m in ents {
+                    let Some(mt)=m.tags(host) else{continue};
+                    if mt.iter().any(|t|t==&format!("ws_core_vis_{parent}")) {
+                        let _=m.add_tag(host,&owner);let _=m.add_tag(host,"ws_core_visual");
+                    } else if mt.iter().any(|t|t=="ws_core_mob")&&mt.iter().any(|t|t==&format!("ws_parent_{parent}")){
+                        let _=m.add_tag(host,&owner);
+                    }
+                }
+            }
+        }
+        restore_core(host,storm_id,e,&tags);return Some((e.id(),false))
+    }
+    // The current package contains one arena; never put another core on top of an existing one.
+    if !allow_spawn||occupied||!legacy.is_empty(){return None}
+    summon_storm_core(host,storm_id,pos,BOWELS_DIM).map(|id|(id,true))
+}
+fn spawn_core_wave_mob(host: &mut dyn ServerHost, level: LevelRef, core_pos: [f64; 3], storm_id: u32, wave: u8, seq: u8) -> bool {
     let dim = level.dimension_id().to_string();
     let kinds = ["minecraft:zombie", "minecraft:skeleton", "minecraft:spider", "minecraft:creeper", "minecraft:pillager", "minecraft:vindicator"];
     let kind = kinds[(seq as usize + wave as usize * 2) % kinds.len()];
@@ -3451,7 +3519,9 @@ fn spawn_core_wave_mob(host: &mut dyn ServerHost, level: LevelRef, core_pos: [f6
     let y = surface_y(host, level, x, z, iy).map(|v| v as f64 + 1.0).unwrap_or(core_pos[1] + 0.5);
     let bonus = match wave { 1 => 2.0, 2 => 4.0, _ => 8.0 };
     let mut nbt = Compound::new();
-    let mut tags = vec![Tag::String("ws_core_mob".into()), Tag::String("ws_sickened".into())];
+    let Some(uuid)=host.entity(storm_id).and_then(|e|e.uuid(host)) else{return false};
+    let owner=logic::core_owner_tag(uuid);
+    let mut tags = vec![Tag::String("ws_core_mob".into()), Tag::String("ws_sickened".into()),Tag::String(owner.as_str().into())];
     if storm_id != 0 { let pt = format!("ws_parent_{storm_id}"); tags.push(Tag::String(pt.as_str().into())); }
     nbt.insert("Tags".into(), Tag::List(tags));
     nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
@@ -3468,51 +3538,53 @@ fn spawn_core_wave_mob(host: &mut dyn ServerHost, level: LevelRef, core_pos: [f6
             }
         }
         send_particles(host, level, 1, [x as f64 + 0.5, y + 0.6, z as f64 + 0.5], [0.5, 0.7, 0.5], 0.15, 10);
-    }
+        true
+    } else { false }
 }
 
 fn tick_core_fight(host: &mut dyn ServerHost, storm_id: u32, core_id: u32) {
-    let Some(core) = host.entity(core_id) else {
-        lock(&CORE_FIGHTS).remove(&storm_id);
-        return;
-    };
-    let Some(level) = core.level(host) else { return };
-    let Some(cpos) = core.position(host) else { return };
-    if level.online_players(host).map(|ps| ps.is_empty()).unwrap_or(true) { return; }
-    let dim = level.dimension_id().to_string();
-    let mut f = match lock(&CORE_FIGHTS).get(&storm_id).cloned() {
-        Some(f) => f,
-        None => { CoreFight { wave: 0, ticks: 0, spawned: 0, symbiote_spawned: false } }
-    };
-    if f.wave == 0 { f.wave = 1; f.ticks = 0; f.spawned = 0; }
-    f.ticks = f.ticks.saturating_add(1);
-    let dur: u16 = match f.wave { 1 | 2 => 100, 3 => 120, _ => 0 };
-    if dur > 0 {
-        let max_spawn: u8 = match f.wave { 1 => 12, 2 => 10, _ => 16 };
-        let interval: u16 = match f.wave { 1 => 8, 2 => 10, _ => 5 };
-        if f.ticks % interval == 1 && f.spawned < max_spawn {
-            spawn_core_wave_mob(host, level, cpos, storm_id, f.wave, f.spawned);
-            f.spawned = f.spawned.saturating_add(1);
-        }
-        if f.ticks >= dur {
-            if f.wave == 2 && !f.symbiote_spawned {
-                let x = (cpos[0] + 6.0).floor() as i32;
-                let z = cpos[2].floor() as i32;
-                let y = surface_y(host, level, x, z, cpos[1].floor() as i32).map(|v| v as f64 + 1.0).unwrap_or(cpos[1] + 0.5);
-                if spawn_symbiont(host, level, &dim, [x as f64 + 0.5, y, z as f64 + 0.5], storm_id, true, true).is_some() {
-                    f.symbiote_spawned = true;
-                    play_sound(host, level, "wither_storm:withered_symbiont_summon", [cpos[0], cpos[1]+2.0, cpos[2]], 5.0, 0.9);
-                    for p in level.online_players(host).unwrap_or_default() {
-                        let _ = p.action_bar(host, Text::literal("第二波疫病生物倒下——凋零共生体出现了！"));
-                    }
+    let Some(core)=host.entity(core_id) else{return}; // unloaded is not dead
+    let (Some(level),Some(cpos))=(core.level(host),core.position(host)) else{return};
+    if level.dimension_id()!=BOWELS_DIM{return}
+    let Some(hp)=host.living(core).and_then(|l|l.health(host)) else{return};
+    let Some(uuid)=host.entity(storm_id).and_then(|e|e.uuid(host)) else{return};
+    let owner=logic::core_owner_tag(uuid);
+    let mut f=lock(&CORE_FIGHTS).get(&storm_id).copied().unwrap_or_else(CoreFight::initial);
+    let old=f;
+    if f.ready {f.begin(logic::core_wave_for_health(hp));}
+    if f.ready || sym_nearest_player(host,level,cpos,100.0).is_none() {
+        if f!=old{save_core_fight(host,core,f);}
+        lock(&CORE_FIGHTS).insert(storm_id,f);return
+    }
+    let dur:u16=match f.wave{1|2=>100,3=>120,_=>0};
+    let max_spawn:u8=match f.wave{1=>12,2=>10,3=>16,_=>0};
+    let interval:u16=match f.wave{1=>8,2=>10,_=>5};
+    f.ticks=f.ticks.saturating_add(1).min(dur);
+    if (f.ticks%interval==1||f.ticks==dur) && f.spawned<max_spawn {
+        if spawn_core_wave_mob(host,level,cpos,storm_id,f.wave,f.spawned){f.spawned+=1;}
+    }
+    if f.ticks>=dur&&f.spawned>=max_spawn{
+        if f.wave==2&&!f.symbiote_spawned{
+            let x=(cpos[0]+6.0).floor() as i32;let z=cpos[2].floor() as i32;
+            let y=surface_y(host,level,x,z,cpos[1].floor() as i32).map(|v|v as f64+1.0).unwrap_or(cpos[1]+0.5);
+            // Recover a tagged survivor before spawning another symbiont.
+            if let Some(ents)=level.all_entities(host){
+                if ents.iter().any(|e|e.tags(host).map(|t|t.iter().any(|v|v==&owner)&&t.iter().any(|v|v=="ws_symbiont")).unwrap_or(false)){
+                    f.symbiote_spawned=true;
+                } else if let Some(id)=spawn_symbiont(host,level,BOWELS_DIM,[x as f64+0.5,y,z as f64+0.5],storm_id,true,true){
+                    if let Some(e)=host.entity(id){let _=e.add_tag(host,&owner);}
+                    f.symbiote_spawned=true;
+                    play_sound(host,level,"wither_storm:withered_symbiont_summon",[cpos[0],cpos[1]+2.0,cpos[2]],5.0,0.9);
+                    for p in level.online_players(host).unwrap_or_default(){let _=p.action_bar(host,Text::literal("凋零共生体出现了！击败它才能继续攻击核心。"));}
                 }
             }
-            f.wave = f.wave.saturating_add(1);
-            f.ticks = 0;
-            f.spawned = 0;
         }
+        if f.wave!=2||f.symbiote_defeated { f.ready=true; }
     }
-    lock(&CORE_FIGHTS).insert(storm_id, f);
+    if f!=old&&(f.ticks%20==0||f.spawned!=old.spawned||f.ready!=old.ready||f.wave!=old.wave||f.symbiote_spawned!=old.symbiote_spawned){
+        save_core_fight(host,core,f);
+    }
+    lock(&CORE_FIGHTS).insert(storm_id,f);
 }
 
 
@@ -3539,6 +3611,22 @@ fn stage_title_progress(_stage: u8, _consumed: u64) -> String {
     "凋零风暴".to_string()
 }
 
+fn save_hole(host:&mut dyn ServerHost,ent:EntityRef,open:bool,elapsed:u32,need:u32){
+    let tag=format!("ws_hole_{}_{}_{}",open as u8,elapsed,need);
+    let Some(tags)=ent.tags(host) else{return};
+    if !tags.iter().any(|t|t==&tag)&&!ent.add_tag(host,&tag){return}
+    for old in tags.iter().filter(|t|t.starts_with("ws_hole_")&&*t!=&tag){let _=ent.remove_tag(host,old);}
+}
+fn read_hole(tags:&[String])->(bool,u32,u32){
+    tags.iter().find_map(|t|{
+        let f:Vec<_>=t.strip_prefix("ws_hole_")?.split('_').collect();
+        if f.len()!=3{return None}
+        let open=match f[0]{"0"=>false,"1"=>true,_=>return None};
+        let elapsed:u32=f[1].parse().ok()?;let need:u32=f[2].parse().ok()?;
+        if elapsed>need||need>36000{return None}
+        Some((open,elapsed,need))
+    }).unwrap_or((false,0,0))
+}
 fn stage_tag(stage: u8) -> String {
     format!("ws_stage_{}", stage.min(STAGE_COUNT - 1))
 }
@@ -4094,11 +4182,12 @@ fn refresh_held_items(host: &mut dyn ServerHost) {
 #[mod_api::horizon_mod]
 impl Hooks for WitherStormMod {
     fn server_stopping(&self, host: &mut dyn ServerHost, _event: &mut ServerStoppingEvent) {
-        let states: Vec<(u32, u64, u32)> = lock(&STORMS).iter().map(|(id, st)| (*id, st.consumed, st.recovery_ticks)).collect();
-        for (id, consumed, recovery) in states {
+        let states:Vec<_>=lock(&STORMS).iter().map(|(id,st)|(*id,st.consumed,st.recovery_ticks,st.hole_open,st.hole_timer,st.hole_need)).collect();
+        for (id,consumed,recovery,open,elapsed,need) in states {
             if let Some(ent) = host.entity(id) {
                 save_consumed_tag(host, ent, consumed);
                 save_recovery_tag(host, ent, recovery);
+                if open||need>0{save_hole(host,ent,open,elapsed,need);}
             }
         }
         let bombs: Vec<_> = lock(&PRIMED_BOMBS).drain().collect();
@@ -4107,6 +4196,11 @@ impl Hooks for WitherStormMod {
         }
         let sym:Vec<_>=lock(&SYMBIONTS).drain().collect();
         for (id,st) in sym {if let Some(e)=host.entity(id){sym_save_checkpoint(host,e,&st);}}
+        let cores:Vec<_>=lock(&CORE_FIGHTS).drain().collect();
+        for (pid,f) in cores {
+            let id={lock(&STORMS).get(&pid).and_then(|s|s.core_id)};
+            if let Some(e)=id.and_then(|id|host.entity(id)){save_core_fight(host,e,f);}
+        }
         lock(&SUM_NEXT_CHECK).clear();
         lock(&PENDING_BLASTS).clear();
         lock(&FRAGMENTS).clear();
@@ -4718,8 +4812,14 @@ impl Hooks for WitherStormMod {
         }
         // 腹腔命令方块核心：只有原版 command_block_tools（命令方块工具 / 风暴之眼 / 终焉之刃）
         // 能造成伤害，且每次固定削掉最大生命的 1/4（原版 CommandBlockEntity.m_6469_）。
-        if lock(&STORMS).values().any(|s| s.core_id == Some(id)) {
+        let core_parent={lock(&STORMS).iter().find(|(_,s)|s.core_id==Some(id)).map(|(&id,_)|id)};
+        if let Some(parent)=core_parent {
             if bypass { return; }
+            if !lock(&CORE_FIGHTS).get(&parent).map(|f|f.ready).unwrap_or(false){
+                event.container.set_new_damage(0.0);
+                event.container.set_post_attack_invulnerability_ticks(4);
+                return;
+            }
             let allowed = event.source.causing > 0 && lock(&HELD_ITEMS)
                 .get(&(event.source.causing as u32))
                 .map(|n| {
@@ -4801,6 +4901,20 @@ impl Hooks for WitherStormMod {
                     return Flow::Continue;
                 }
                 if tags.iter().any(|t| t == "ws_symbiont") {
+                    let core_uuid=core_owner_uuid(&tags).or_else(|| {
+                        let st={lock(&SYMBIONTS).get(&(event.entity as u32)).cloned()};
+                        st.filter(|s|s.non_boss&&s.rush)
+                            .filter(|_|dead_ent.level(host).map(|l|l.dimension_id()==BOWELS_DIM).unwrap_or(false))
+                            .and_then(|s|host.entity(s.storm_id)).and_then(|p|p.uuid(host))
+                    });
+                    if let Some(uuid)=core_uuid {
+                        let ids:Vec<_>=lock(&STORMS).keys().copied().collect();
+                        if let Some(pid)=ids.into_iter().find(|id|host.entity(*id).and_then(|e|e.uuid(host))==Some(uuid)){
+                            let f={let mut fs=lock(&CORE_FIGHTS);fs.get_mut(&pid).map(|f|{f.symbiote_spawned=true;f.symbiote_defeated=true;*f})};
+                            let core={lock(&STORMS).get(&pid).and_then(|s|s.core_id)};
+                            if let (Some(f),Some(e))=(f,core.and_then(|id|host.entity(id))){save_core_fight(host,e,f);}
+                        }
+                    }
                     let dead_sy = lock(&SYMBIONTS).remove(&(event.entity as u32));
                     if let Some(st) = dead_sy {
                         if let Some(bar_id) = st.bar_id {
@@ -4832,12 +4946,15 @@ impl Hooks for WitherStormMod {
                     convert_sickened_on_death(host,dead_ent);
                 }
                 if tags.iter().any(|t| t == "ws_core") {
-                    if let Some(clevel0) = dead_ent.level(host) {
-                        if let Some(ents) = clevel0.all_entities(host) {
-                            for m in ents {
-                                if m.tags(host).map(|t| t.iter().any(|x| x == "ws_minion")).unwrap_or(false) {
-                                    let _ = m.hurt(host, "minecraft:out_of_world", 100000.0, None, None);
-                                }
+                    if let (Some(uuid),Some(lv))=(core_owner_uuid(&tags),dead_ent.level(host)){
+                        let owner=logic::core_owner_tag(uuid);
+                        if let Some(ents)=lv.all_entities(host){
+                            for e in ents {
+                                if e.id()==dead_ent.id(){continue}
+                                let Some(t)=e.tags(host) else{continue};
+                                if !t.iter().any(|v|v==&owner){continue}
+                                if t.iter().any(|v|v=="ws_core_visual"){let _=e.discard(host);}
+                                else if t.iter().any(|v|v=="ws_core_mob"||v=="ws_symbiont"){let _=e.hurt(host,"minecraft:out_of_world",100000.0,None,None);}
                             }
                         }
                     }
@@ -4845,17 +4962,10 @@ impl Hooks for WitherStormMod {
                         play_block_sound(host, clevel, "wither_storm:command_block_death", cpos, 6.0, 0.8);
                         send_particles(host, clevel, 0, [cpos[0], cpos[1] + 2.0, cpos[2]], [4.0, 4.0, 4.0], 0.5, 80);
                     }
-                    if let Some(pid) = tags.iter().find_map(|t| t.strip_prefix("ws_parent_")).and_then(|s| s.parse::<u32>().ok()) {
-                        let _ = host.commands().run_command(&format!(
-                            "kill @e[type=minecraft:command_block_minecart,tag=ws_core_vis_{pid}]"
-                        ));
+                    let parent={lock(&STORMS).iter().find(|(_,s)|s.core_id==Some(dead_ent.id())).map(|(&id,_)|id)};
+                    if let Some(pid)=parent {
                         lock(&CORE_FIGHTS).remove(&pid);
-                        let sym_ids: Vec<u32> = lock(&SYMBIONTS).iter().filter(|(_, st)| st.storm_id == pid).map(|(k, _)| *k).collect();
-                        for sid in sym_ids {
-                            if let Some(se) = host.entity(sid) {
-                                let _ = se.hurt(host, "minecraft:out_of_world", 100000.0, None, None);
-                            }
-                        }
+                        if let Some(parent)=host.entity(pid){let _=parent.add_tag(host,"ws_core_defeated");}
                         if let Some(st) = lock(&STORMS).get_mut(&pid) {
                             st.core_id = None;
                             if !st.dying {
@@ -5443,25 +5553,40 @@ impl Hooks for WitherStormMod {
                             st.hole_open
                         } else { false }
                     } else { false };
-                    let need_core = stage >= 15 && hole_ready && age % 20 == 0 && lock(&STORMS).get(&id).map(|s| s.core_id.is_none()).unwrap_or(false);
+                    if stage>=15&&age%20==0 {
+                        let saved={lock(&STORMS).get(&id).map(|s|(s.hole_open,s.hole_timer,s.hole_need))};
+                        if let Some((open,elapsed,need))=saved{save_hole(host,ent,open,elapsed,need);}
+                    }
+                    let tracked_core={lock(&STORMS).get(&id).and_then(|s|s.core_id)};
+                    let live_core=tracked_core.and_then(|cid|host.entity(cid)).map(|c|{
+                        let owner=ent.uuid(host).map(logic::core_owner_tag);
+                        c.tags(host).map(|t|t.iter().any(|v|v=="ws_core")&&owner.as_ref().map(|o|t.contains(o)).unwrap_or(false)).unwrap_or(false)
+                    }).unwrap_or(false);
+                    let need_core=stage>=15&&age%20==0&&!live_core&&lock(&STORMS).get(&id).map(|s|!s.dying&&!s.lethal_pending).unwrap_or(false);
+                    if need_core&&tracked_core.is_some() {
+                        if let Some(st)=lock(&STORMS).get_mut(&id){st.core_id=None;}
+                        lock(&CORE_FIGHTS).remove(&id);
+                    }
                     if need_core {
-                        if let Some(bl) = host.level(BOWELS_DIM) {
+                        if let Some(bl) = host.level(BOWELS_DIM).filter(|_|hole_ready) {
                             place_bowels_podium(host, bl);
                             let first = { let mut g = lock(&BOWELS_PLAN); if g.is_none() { *g = Some(build_bowels_plan()); true } else { false } };
                             process_bowels_plan(host, bl, if first { 768 } else { 256 });
                         }
                         let core_pos = [8.5, 141.0, 8.5];
-                        if let Some(cid) = summon_storm_core(host, id, core_pos, BOWELS_DIM) {
+                        if let Some((cid,created)) = find_or_spawn_core(host, id, core_pos, hole_ready) {
                             if let Some(st) = lock(&STORMS).get_mut(&id) {
                                 st.core_id = Some(cid);
-                                st.core_hp = 100.0;
+                                if created{st.core_hp = 100.0;}
                             }
+                            if created {
                             play_sound(host, level, "wither_storm:command_block_summon", [pos[0], pos[1] + 20.0, pos[2]], 6.0, 0.8);
                             send_particles(host, level, 0, [pos[0], pos[1] + 25.0, pos[2]], [6.0, 8.0, 6.0], 0.5, 60);
                             if let Some(players) = level.online_players(host) {
                                 for p in players {
                                     let _ = p.action_bar(host, Text::literal("风暴腹腔已暴露！设法进入风暴内部，摧毁腹腔里的命令方块核心"));
                                 }
+                            }
                             }
                         }
                     }
@@ -6832,6 +6957,7 @@ fn bowels_tick(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], stage:
     let mut swallow: Vec<(u32, [f64; 3])> = Vec::new();
     if let Some(players) = level.online_players(host) {
         for p in players {
+            if !sym_player_eligible(host,p,level){continue}
             let pe = p.entity();
             let Some(pp) = pe.position(host) else { continue };
             let Some(pl) = pe.level(host) else { continue };
@@ -8201,6 +8327,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
         }
         let bar_id = format!("wither_storm:bar_{id}");
         let players = level.online_players(host).unwrap_or_default();
+        let (hole_open,hole_timer,hole_need)=read_hole(&tags);
         setup_boss_bar(host, &bar_id, stage, &players);
         lock(&STORMS).insert(id, ServerStorm {
             stage,
@@ -8220,7 +8347,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             dying: false,
             death_ticks: 0,
             recovery_ticks,
-            lethal_pending: false,
+            lethal_pending: tags.iter().any(|t|t=="ws_core_defeated"),
             core_id: None,
             hurt: 0,
             core_hp: 0.0,
@@ -8234,7 +8361,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             vz: 0.0,
             target_id: None,
             last_target_pos: None,
-            stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0,
+            stationary_ticks: 0, hole_open, hole_timer, hole_need,
             shot_cd: 20,
             head_injury: [0; 3],
             head_hits: [0; 3],
