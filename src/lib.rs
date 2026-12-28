@@ -123,6 +123,8 @@ struct ClientStorm {
     /// 服务端同步的主目标坐标（用于客户端按同一条射线绘制紫色牵引光束）。
     target: Option<[f32; 3]>,
     heads: Option<[Option<ClientHead>;3]>,
+    /// H2: independent mouth masks in canonical main/left/right slot order.
+    mouth_masks: Option<(u8,u8)>,
     collapse_tick: u64,
     last_sync: u64,
 }
@@ -1029,8 +1031,6 @@ fn step_head_anim(id: u32, state: &ClientStorm, tick: f32) -> [HeadAnim; 3] {
 
     let look_yaw = state.yaw.clamp(-85.0, 85.0).to_radians();
     let look_pitch = (-state.pitch).clamp(-55.0, 55.0).to_radians();
-    let roaring = state.flags & 4 != 0;
-    let biting = state.flags & 8 != 0;
     let broken_flag = state.flags & 16 != 0;
     let body_shaking = broken_flag || (state.hurt > 0 && state.injured == 0);
 
@@ -1053,6 +1053,12 @@ fn step_head_anim(id: u32, state: &ClientStorm, tick: f32) -> [HeadAnim; 3] {
         h.yaw += logic::short_angle(target_yaw - h.yaw) * a;
         h.pitch += (target_pitch - h.pitch) * a;
 
+        // Modern packets preserve per-head mouth state, even when no beam is active.
+        // Legacy H1/fragment messages retain their whole-entity flags.
+        let (roaring,biting)=match state.mouth_masks {
+            Some((r,b))=>(r & (1<<i)!=0,b & (1<<i)!=0),
+            None=>(state.flags & 4 != 0,state.flags & 8 != 0),
+        };
         // 原版 mouthAnim 状态机（WitherStormHead.handleAnimations）：
         if biting {
             h.mouth += ((1.0 - h.mouth) * 0.16 + 0.1) * dt;
@@ -2011,11 +2017,11 @@ struct ServerStorm {
     /// 腹腔核心上一次记录的 HP，用于播放开裂/受击音效。
     core_hp: f32,
     /// 咆哮剩余 tick（驱动原版 mouthAnim）。
-    roar: u16,
+    head_roar: [u16;3],
     /// 距离下一次咆哮的 tick。
     next_roar: u16,
     /// 咬合剩余 tick（驱动原版 biting 张嘴）。
-    bite: u8,
+    head_bite: [u8;3],
     /// 吞噬方块动画剩余 tick。
     eat_anim: u8,
     /// 进化过场剩余 tick。
@@ -2169,23 +2175,24 @@ fn sync_stage(host: &mut dyn ServerHost, id: u32, stage: u8, level: LevelRef) {
 }
 
 fn sync_state(host: &mut dyn ServerHost, id: u32, stage: u8, yaw: f32, pitch: f32, level: LevelRef) {
-    let (hurt, flags, injured, shake, target, collapse_tick, rays) = {
+    let (hurt, flags, injured, shake, target, collapse_tick, rays, mouths) = {
         let map = lock(&STORMS);
         match map.get(&id) {
             Some(st) => {
                 let mut flags = 0u8;
                 if st.stage == 0 && st.age < STARTUP_TICKS { flags |= 1; }
                 if st.dying { flags |= 2; }
-                if st.stage >= 1 && st.roar > 0 { flags |= 4; } // roaring：原版 mouthAnim 张嘴咆哮
-                if st.bite > 0 { flags |= 8; } // biting：原版咬合
+                let mouths=if st.dying {(0,0)} else {head_mouth_masks(stage,st.head_roar,st.head_bite)};
+                if st.stage >= 1 && mouths.0 != 0 { flags |= 4; } // legacy roaring
+                if mouths.1 != 0 { flags |= 8; } // legacy biting
                 if st.stage == 14 || st.stage == 16 || st.dying { flags |= 16; } // 下颚断裂
                 if st.eat_anim > 0 { flags |= 32; } // 吞噬方块动画
                 if st.evolve_anim > 0 { flags |= 64; } // 进化过场动画
                 let mut inj = 0u8;
                 for i in 0..3 { if st.head_injury[i] > 0 { inj |= 1 << i; } }
-                (st.hurt, flags, inj, st.shake, st.last_target_pos, st.death_ticks.min(logic::COLLAPSE_TICKS), if st.head_ray_stage==stage {st.head_rays} else {[None;3]})
+                (st.hurt, flags, inj, st.shake, st.last_target_pos, st.death_ticks.min(logic::COLLAPSE_TICKS), if st.head_ray_stage==stage {st.head_rays} else {[None;3]},mouths)
             }
-            None => (0u8, 0u8, 0u8, 0u8, None, 0, [None;3]),
+            None => (0u8, 0u8, 0u8, 0u8, None, 0, [None;3],(0,0)),
         }
     };
     if let Some(token) = lock(&SYNC_TOKEN).clone() {
@@ -2194,13 +2201,15 @@ fn sync_state(host: &mut dyn ServerHost, id: u32, stage: u8, yaw: f32, pitch: f3
             None => format!("{id},{stage},{yaw:.3},{pitch:.3},{hurt},{flags},{injured},{shake},0,0,0,0,{collapse_tick}"),
         };
         if STAGE_PHASE[stage.min(16) as usize] > 1 {
-            msg.push_str(",H1");
+            msg.push_str(",H2");
             for ray in rays {
                 if let Some(h)=ray {
                     use std::fmt::Write as _;
                     let _=write!(&mut msg,",1,{:.2},{:.2},{:.2},{:.3},{:.3},{:.3}",h.target[0],h.target[1],h.target[2],h.yaw,h.pitch,h.cutoff.unwrap_or(-1.0));
                 } else { msg.push_str(",0,0,0,0,0,0,-1"); }
             }
+            use std::fmt::Write as _;
+            let _=write!(&mut msg,",{},{}",mouths.0,mouths.1);
         }
         if let Some(players) = level.online_players(host) {
             for p in players {
@@ -2638,7 +2647,11 @@ fn tick_clusters(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], id: 
             let _ = ent.discard(host);
             lock(&CLUSTERS).remove(&cid);
             gained = gained.saturating_add(count);
-            if let Some(st) = lock(&STORMS).get_mut(&id) { st.bite = 8; st.eat_anim = 10; }
+            if let Some(st) = lock(&STORMS).get_mut(&id) {
+                if head>=0 && dl_head<=5.0 && (head as usize)<active_head_slots(stage){st.head_bite[head as usize]=8;}
+                else if stage<9 {st.head_bite[0]=8;}
+                st.eat_anim=10;
+            }
             if ((age as u32).wrapping_add(cid)) % 3 == 0 {
                 play_sound(host, level, "wither_storm:wither_storm_bite", ep, 1.6, 0.95);
                 send_particles(host, level, 0, ep, [0.4, 0.4, 0.4], 0.2, 6);
@@ -4558,7 +4571,7 @@ impl ItemPart for StormCore {
         setup_boss_bar(host, &bar_id, 0, &[player_ref]);
         lock(&STORMS).insert(
             id,
-            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, roar: 0, next_roar: 120, bite: 0, eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
         );
         lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
         if burst {
@@ -4583,7 +4596,7 @@ impl ItemPart for StormCore {
 
 fn parse_head_slots(parts:&[&str])->Result<Option<[Option<ClientHead>;3]>,String> {
     if parts.len()<=13 {return Ok(None)}
-    if parts.len()!=35 || parts[13]!="H1" {return Err("invalid head payload".into())}
+    if !matches!((parts.len(),parts[13]),(35,"H1")|(37,"H2")) {return Err("invalid head payload".into())}
     let mut result=[None;3];
     for (i,h) in result.iter_mut().enumerate() {
         let a=&parts[14+i*7..21+i*7];
@@ -4601,17 +4614,24 @@ fn parse_head_slots(parts:&[&str])->Result<Option<[Option<ClientHead>;3]>,String
     }
     Ok(Some(result))
 }
+fn parse_mouth_masks(parts:&[&str])->Result<Option<(u8,u8)>,String>{
+    if parts.get(13)!=Some(&"H2"){return Ok(None)}
+    if parts.len()!=37{return Err("invalid mouth payload".into())}
+    let parse=|s:&str|s.parse::<u8>().ok().filter(|v|*v<=7).ok_or_else(||"invalid mouth mask".to_string());
+    Ok(Some((parse(parts[35])?,parse(parts[36])?)))
+}
 fn handle_sync(msg: String, _context: &mut dyn IPayloadContext) -> Result<(), String> {
     if msg.len()>1024 {return Err("oversized storm state".into())}
     let parts: Vec<&str> = msg.split(',').collect();
     let heads=parse_head_slots(&parts)?;
+    let mouth_masks=parse_mouth_masks(&parts)?;
     if parts.len() >= 2 {
         if let (Ok(id), Ok(stage)) = (parts[0].parse::<u32>(), parts[1].parse::<u8>()) {
             let mut map = lock(&CLIENT_STORMS);
             let entry = map.entry(id).or_default();
             let new_stage=stage.min(STAGE_COUNT-1);
-            if parts.len()>2 {entry.heads=heads;}
-            else if entry.stage!=new_stage {entry.heads=(STAGE_PHASE[new_stage as usize]>1).then_some([None;3]);entry.target=None;}
+            if parts.len()>2 {entry.heads=heads;entry.mouth_masks=mouth_masks;}
+            else if entry.stage!=new_stage {entry.heads=(STAGE_PHASE[new_stage as usize]>1).then_some([None;3]);entry.mouth_masks=None;entry.target=None;}
             entry.stage=new_stage;
             entry.last_sync = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
             entry.collapse_tick = parts.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(logic::COLLAPSE_TICKS);
@@ -6259,7 +6279,7 @@ impl Hooks for WitherStormMod {
                     let mut map=lock(&STORMS);
                     if let Some(st)=map.get_mut(&id){
                         st.death_ticks=next_ticks;st.stage=seq_stage;st.last_hp=health_fraction;
-                        st.last_target_pos=None;st.head_rays=[None;3];st.head_ray_stage=255;st.target_id=None;st.roar=0;st.bite=0;st.eat_anim=0;st.evolve_anim=0;st.hurt=0;
+                        st.last_target_pos=None;st.head_rays=[None;3];st.head_ray_stage=255;st.target_id=None;st.head_roar=[0;3];st.head_bite=[0;3];st.eat_anim=0;st.evolve_anim=0;st.hurt=0;
                         st.shake=if old_stage!=seq_stage||next_ticks%40==1 {10}else{0};
                     }
                 }
@@ -6375,15 +6395,18 @@ impl Hooks for WitherStormMod {
                 st.look_pitch = look_pitch;
                 st.last_target_pos = target_pt;
                 // 原版咆哮节拍：阶段 ≥1 周期性张口咆哮（驱动 mouthAnim 0→2.0 再回落）。
-                st.roar = st.roar.saturating_sub(1);
-                st.bite = st.bite.saturating_sub(1);
+                for i in 0..3 {
+                    st.head_roar[i]=st.head_roar[i].saturating_sub(1);
+                    st.head_bite[i]=st.head_bite[i].saturating_sub(1);
+                    if i>=active_head_slots(st.stage){st.head_roar[i]=0;st.head_bite[i]=0;}
+                }
                 st.eat_anim = st.eat_anim.saturating_sub(1);
                 st.evolve_anim = st.evolve_anim.saturating_sub(1);
                 st.shake = st.shake.saturating_sub(1);
                 st.next_roar = st.next_roar.saturating_sub(1);
                 let mut roar_started = false;
-                if st.stage >= 1 && st.roar == 0 && st.next_roar == 0 {
-                    st.roar = 45;
+                if st.stage >= 1 && st.head_roar[0] == 0 && st.next_roar == 0 {
+                    st.head_roar[0] = 45;
                     let jitter = ((id as u64).wrapping_mul(31).wrapping_add(st.age.wrapping_mul(17)) % 140) as u16;
                     st.next_roar = 170 + jitter;
                     roar_started = true;
@@ -6392,11 +6415,11 @@ impl Hooks for WitherStormMod {
                 for i in 0..3 {
                     st.head_injury[i] = st.head_injury[i].saturating_sub(1);
                     st.head_atk_cd[i] = st.head_atk_cd[i].saturating_sub(1);
+                    if !head_beam_active(st.stage,i,st.head_injury[i],st.dying){continue}
                     st.head_roar_cd[i] = st.head_roar_cd[i].saturating_sub(1);
-                    if st.head_roar_cd[i] == 0 && st.stage >= 4 {
+                    if st.head_roar_cd[i] == 0 {
                         let jitter = ((id as u64).wrapping_mul(53).wrapping_add(st.age.wrapping_mul(29)).wrapping_add(i as u64 * 11) % 600) as u16;
                         st.head_roar_cd[i] = 400 + jitter;
-                        st.roar = st.roar.max(25);
                         head_roar_ready[i] = true;
                     }
                 }
@@ -6726,8 +6749,8 @@ impl Hooks for WitherStormMod {
                                         let dim = lock(&STORMS).get(&id).map(|s| s.dimension.clone()).unwrap_or_default();
                                         let aim = [tp[0], tp[1] + 1.0, tp[2]];
                                         if let Some(apex) = apexes.first().copied() {
-                                            spawn_normal_skull(host, level, &dim, id, apex, aim);
-                                            fired = true;
+                                            fired=spawn_normal_skull(host, level, &dim, id, apex, aim);
+                                            if fired {if let Some(st)=lock(&STORMS).get_mut(&id){st.head_roar[0]=st.head_roar[0].max(12);}}
                                         }
                                     }
                                 }
@@ -6741,11 +6764,14 @@ impl Hooks for WitherStormMod {
                         if stage >= 9 && age % 1800 == 20 {
                             let dim=lock(&STORMS).get(&id).map(|s|s.dimension.clone()).unwrap_or_default();
                             let mut first=None;
-                            for h in head_rays(id,stage).into_iter().flatten(){
+                            for (slot,h) in head_rays(id,stage).into_iter().enumerate(){
+                                let Some(h)=h else{continue};
                                 if logic::distance_sq(h.target,h.beam.origin)>128.0*128.0{continue}
-                                first.get_or_insert(h.beam.origin);
-                                spawn_normal_skull(host,level,&dim,id,h.beam.origin,h.target);
-                                send_particles(host,level,1,h.beam.origin,[0.6,0.6,0.6],0.15,8);
+                                if spawn_normal_skull(host,level,&dim,id,h.beam.origin,h.target){
+                                    first.get_or_insert(h.beam.origin);
+                                    if let Some(st)=lock(&STORMS).get_mut(&id){st.head_roar[slot]=st.head_roar[slot].max(12);}
+                                    send_particles(host,level,1,h.beam.origin,[0.6,0.6,0.6],0.15,8);
+                                }
                             }
                             if let Some(p)=first{play_sound(host,level,"wither_storm:wither_storm_shoot",p,5.0,0.9);}
                         }
@@ -6772,7 +6798,9 @@ impl Hooks for WitherStormMod {
                         for (i,h) in head_rays(id,stage).into_iter().enumerate(){
                             let Some(h)=h else{continue};
                             if head_roar_ready[i]&&logic::distance_sq(h.target,h.beam.origin)<=128.0*128.0{
-                                spawn_flaming_skull(host,level,&dim,id,h.beam.origin,h.target,false);
+                                if spawn_flaming_skull(host,level,&dim,id,h.beam.origin,h.target,false){
+                                    if let Some(st)=lock(&STORMS).get_mut(&id){st.head_roar[i]=st.head_roar[i].max(25);}
+                                }
                             }
                         }
                     }
@@ -6978,6 +7006,32 @@ fn heal_storm_from_chomp(host: &mut dyn ServerHost, storm: EntityRef, victim: Op
     let _ = sl.set_health(host, (cur + vmax * 0.5).min(smax));
 }
 
+// Count and heal only after one successful lethal native transaction. A corpse,
+ // cancelled damage, or a surviving victim (e.g. another mod's protection) cannot
+ // grow the storm repeatedly. Read the health and maximum before the call.
+fn swallow_living(host:&mut dyn ServerHost,storm:EntityRef,e:EntityRef,living:Option<LivingRef>)->bool{
+    let Some(l)=living else{return false};
+    let Some(hp)=l.health(host) else{return false};
+    if !hp.is_finite() || hp<=0.0{return false}
+    let max=l.max_health(host).filter(|v|v.is_finite()&&*v>0.0);
+    if e.hurt(host,"minecraft:out_of_world",100000.0,Some(storm),Some(storm))!=Some(true){return false}
+    if l.health(host).is_some_and(|v|v>0.0){return false}
+    if let (Some(vmax),Some(sl))=(max,host.living(storm)){
+        if let (Some(cur),Some(smax))=(sl.health(host),sl.max_health(host)){
+            let _=sl.set_health(host,(cur+vmax*0.5).min(smax));
+        }
+    }
+    true
+}
+
+fn head_mouth_masks(stage:u8,roar:[u16;3],bite:[u8;3])->(u8,u8){
+    let (mut r,mut b)=(0,0);
+    for i in 0..active_head_slots(stage){
+        if roar[i]>0{r|=1<<i;}
+        if bite[i]>0{b|=1<<i;}
+    }
+    (r,b)
+}
 fn active_head_slots(stage: u8) -> usize {
     let single = stage <= 8;
     let only_main = single || stage == 13;
@@ -7023,7 +7077,7 @@ fn spawn_normal_skull(
     storm_id: u32,
     apex: [f64; 3],
     target: [f64; 3],
-) {
+) -> bool {
     let owner: Option<u128> = None; // API 暂未向 ServerHost 暴露实体 UUID 读取
     let nbt = storm_skull_nbt(owner, apex, target, 1.05, false, false);
     // 朝目标方向前移 2.2 格再生成，避免无 Owner 的头颅第一 tick 撞进风暴自身碰撞箱。
@@ -7031,8 +7085,9 @@ fn spawn_normal_skull(
     let dl = (dir[0]*dir[0] + dir[1]*dir[1] + dir[2]*dir[2]).sqrt().max(0.001);
     dir = [dir[0]/dl, dir[1]/dl, dir[2]/dl];
     let spawn = [apex[0] + dir[0]*2.2, apex[1] + dir[1]*2.2, apex[2] + dir[2]*2.2];
-    let _ = host.summon(dim, "minecraft:wither_skull", spawn, nbt);
+    if host.summon(dim,"minecraft:wither_skull",spawn,nbt).is_none(){return false}
     play_sound(host, level, "wither_storm:wither_storm_shoot", apex, 4.0, 1.0);
+    true
 }
 
 fn spawn_flaming_skull(
@@ -7043,7 +7098,7 @@ fn spawn_flaming_skull(
     apex: [f64; 3],
     target: [f64; 3],
     blue: bool,
-) {
+) -> bool {
     let owner: Option<u128> = None; // API 暂未向 ServerHost 暴露实体 UUID 读取
     let spd = if blue { 0.8 } else { 0.85 };
     let nbt = storm_skull_nbt(owner, apex, target, spd, blue, true);
@@ -7054,7 +7109,8 @@ fn spawn_flaming_skull(
     if let Some(id) = host.summon(dim, "minecraft:wither_skull", spawn, nbt) {
         lock(&FLAMING_SKULLS).insert(id, (storm_id, blue, 0, spawn));
         play_sound(host, level, "wither_storm:wither_storm_shoot", apex, 4.0, if blue { 0.7 } else { 1.0 });
-    }
+        true
+    }else{false}
 }
 
 /// 原版 CheckForHeadHit + WitherStormHead.checkAndCountAttack：
@@ -7085,19 +7141,19 @@ fn injure_head_hit(
         }
         st.head_hits[head_idx] = st.head_hits[head_idx].saturating_add(1);
         st.head_atk_cd[head_idx] = 12;
-        st.roar = st.roar.max(20);
+        st.head_roar[head_idx] = st.head_roar[head_idx].max(20);
         if st.head_hits[head_idx] >= st.head_need[head_idx] {
             st.head_hits[head_idx] = 0;
             let r = rnd64(st.age.wrapping_mul(31) ^ (storm_id as u64) << 12 ^ head_idx as u64);
             st.head_need[head_idx] = if phase > 3 { 3 + (r % 3) as u8 } else { 1 + (r % 2) as u8 };
             st.head_injury[head_idx] = if phase > 3 { 720 } else { 180 };
             st.shake = 10;
-            st.roar = st.roar.max(40);
+            st.head_roar[head_idx] = st.head_roar[head_idx].max(40);
             injured_now = true;
         }
     }
     if injured_now {
-        spawn_flaming_skull(host, level, dim, storm_id, apex, target, true);
+        let _=spawn_flaming_skull(host, level, dim, storm_id, apex, target, true);
         play_sound(host, level, "wither_storm:wither_storm_hurt", apex, 4.0, 0.8);
         send_particles(host, level, 0, apex, [1.2, 1.2, 1.2], 0.3, 24);
     } else {
@@ -7200,11 +7256,11 @@ fn pull_entities_original(
     let body_yaw=storm.rotation(host).map(|r|r[0] as f64).unwrap_or(0.0);
     let all_anchors=if phase>1{head_anchors(pos,body_yaw,stage)}else{Vec::new()};
     let (injuries,dying_now)=lock(&STORMS).get(&id).map(|s|(s.head_injury,s.dying)).unwrap_or(([0;3],false));
-    let beam_geoms:Vec<_>=head_rays(id,stage).into_iter().flatten().map(|h|h.beam).collect();
-    let anchors:Vec<_>=beam_geoms.iter().map(|b|b.origin).collect();
-    let inside_beam = |ep: [f64; 3]| -> Option<([f64; 3], f64)> {
-        beam_geoms.iter().find(|b| b.contains(ep))
-            .map(|b| (b.origin,logic::distance_sq(b.origin,ep).sqrt()))
+    let beam_geoms:Vec<_>=head_rays(id,stage).into_iter().enumerate().filter_map(|(i,h)|h.map(|h|(i,h.beam))).collect();
+    let inside_beam = |ep: [f64; 3]| -> Option<(usize,[f64;3],f64)> {
+        beam_geoms.iter().filter(|(_,b)| b.contains(ep))
+            .map(|(i,b)|(*i,b.origin,logic::distance_sq(b.origin,ep).sqrt()))
+            .min_by(|a,b|a.2.total_cmp(&b.2))
     };
     let in_absorb = |ep: [f64; 3]| -> bool {
         let dx = ep[0] - absorption[0];
@@ -7220,22 +7276,22 @@ fn pull_entities_original(
             let pe = p.entity();
             let Some(pp) = pe.position(host) else { continue };
             let pid = pe.id();
-            if let Some((a, _)) = inside_beam([pp[0],pp[1]+0.9,pp[2]]) {
+            if let Some((_,a, _)) = inside_beam([pp[0],pp[1]+0.9,pp[2]]) {
                 let v = logic::pull_velocity([pp[0],pp[1]+0.9,pp[2]],a,0.2);
                 let _ = pe.set_velocity(host,v);
             }
-            let mut chomped = false;
-            for a in &anchors {
+            let mut chomped = None;
+            for (slot,beam) in &beam_geoms {
+                let a=beam.origin;
                 if (pp[0] - a[0]).abs() <= 2.3 && (pp[2] - a[2]).abs() <= 2.3
                     && pp[1] + 1.8 >= a[1] - 4.0 && pp[1] <= a[1] + 2.0
                 {
-                    chomped = true;
-                    let _ = pe.hurt(host, "minecraft:mob_attack", 3.5, Some(storm), Some(storm));
+                    if pe.hurt(host, "minecraft:mob_attack", 3.5, Some(storm), Some(storm))==Some(true){chomped=Some(*slot);}
                     break;
                 }
             }
-            if chomped {
-                if let Some(st) = lock(&STORMS).get_mut(&id) { st.bite = 10; }
+            if let Some(slot)=chomped {
+                if let Some(st) = lock(&STORMS).get_mut(&id) { st.head_bite[slot] = 10; }
                 if (age as u32 + pid) % 6 == 0 {
                     play_sound(host, level, "wither_storm:wither_storm_bite", pp, 2.0, 0.9);
                 }
@@ -7320,10 +7376,10 @@ fn pull_entities_original(
             if d2 <= track_dist * track_dist && (op[1] - center_y).abs() <= track_dist + 60.0 {
                 if in_absorb(ep3) {
                     let count = if is_item { item_counts.get(&oid).copied().unwrap_or(1) as u64 } else { 1 };
-                    if living.is_some() { heal_storm_from_chomp(host, storm, living); }
-                    let _ = other.hurt(host, "minecraft:out_of_world", 100000.0, Some(storm), Some(storm));
+                    let swallowed=if is_item {other.discard(host)} else {swallow_living(host,storm,other,living)};
+                    if !swallowed{continue}
                     gained += count;
-                    if let Some(st) = lock(&STORMS).get_mut(&id) { st.bite = 10; }
+                    if let Some(st) = lock(&STORMS).get_mut(&id) { st.eat_anim=10; if stage<9 {st.head_bite[0]=10;} }
                     if (age as u32 + oid) % 8 == 0 {
                         play_sound(host, level, "wither_storm:wither_storm_bite", op, 2.0, 0.9);
                         send_particles(host, level, 0, op, [0.5, 0.5, 0.5], 0.25, 10);
@@ -7343,7 +7399,7 @@ fn pull_entities_original(
         }
 
         // 2. 牵引光束内的生物。
-        let Some((anchor, head_dist)) = inside_beam(ep3) else { continue };
+        let Some((slot,anchor, head_dist)) = inside_beam(ep3) else { continue };
         let pullable_nonliving = name.contains("船") || name.to_lowercase().contains("boat")
             || name.contains("矿车") || name.to_lowercase().contains("minecart");
         if living.is_none() && !pullable_nonliving { continue; } // 原版 TRACTOR_BEAM_PULLABLE：船/矿车 0.4
@@ -7356,11 +7412,11 @@ fn pull_entities_original(
         }
         if head_dist < 20.0 {
             // 进入距头 20 格：加入 tracked，以 0.5 拉向吸收点，进入吸收盒后 +1。
-            if in_absorb(ep3) {
-                heal_storm_from_chomp(host, storm, living);
-                let _ = other.hurt(host, "minecraft:out_of_world", 100000.0, Some(storm), Some(storm));
+            if in_absorb(ep3) || head_dist < 4.5 {
+                // One successful native damage transaction, never a second chomp of the same victim.
+                if !swallow_living(host,storm,other,living){continue}
                 gained += 1;
-                if let Some(st) = lock(&STORMS).get_mut(&id) { st.bite = 10; }
+                if let Some(st) = lock(&STORMS).get_mut(&id) { st.head_bite[slot] = 10; st.eat_anim=10; }
                 if (age as u32 + oid) % 8 == 0 {
                     play_sound(host, level, "wither_storm:wither_storm_bite", op, 2.2, 0.9);
                     send_particles(host, level, 0, op, [0.5, 0.5, 0.5], 0.25, 12);
@@ -7373,12 +7429,6 @@ fn pull_entities_original(
                 } else {
                     let _ = other.set_velocity(host, [d[0]/dl*0.5, d[1]/dl*0.5, d[2]/dl*0.5]);
                 }
-            }
-            // 头BB 近距离咬合。
-            if head_dist < 4.5 {
-                heal_storm_from_chomp(host, storm, living);
-                let _ = other.hurt(host, "minecraft:out_of_world", 100000.0, Some(storm), Some(storm));
-                gained += 1;
             }
         } else {
             // 原版非玩家生物拉速：defaultSpeed(0.2) - 0.05 + rand(entity.id)*0.1 → 0.15~0.25。
@@ -8512,7 +8562,7 @@ fn try_altar_summon(host: &mut dyn ServerHost, level: LevelRef, dimension: &str,
     setup_boss_bar(host, &bar_id, 0, &bar_players);
     lock(&STORMS).insert(
         id,
-        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, roar: 0, next_roar: 120, bite: 0, eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
     );
     lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
     sync_stage(host, id, 0, level);
@@ -9149,7 +9199,7 @@ fn detonate_bomb(host: &mut dyn ServerHost, level: LevelRef, c: [f64; 3], formid
                         st.final_torn = false;
                         st.recovery_ticks = logic::RECOVERY_TICKS;
                         st.shake=st.shake.max(45);
-                        st.last_target_pos = None; st.head_rays=[None;3]; st.head_ray_stage=255;
+                        st.last_target_pos = None; st.head_rays=[None;3]; st.head_ray_stage=255; st.head_roar=[0;3]; st.head_bite=[0;3];
                         st.target_id = None;
                         st.vx = 0.0; st.vy = 0.0; st.vz = 0.0;
                         Some(st.consumed)
@@ -9571,9 +9621,9 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             core_id: None,
             hurt: 0,
             core_hp: 0.0,
-            roar: 0,
+            head_roar: [0;3],
             next_roar: 120,
-            bite: 0,
+            head_bite: [0;3],
             eat_anim: 0,
             evolve_anim: 0,
             vx: 0.0,
@@ -9625,6 +9675,29 @@ mod head_slot_tests {
         lock(&STORM_ANIM).remove(&id);
     }
     #[test]
+    fn mouth_actions_are_independent_of_beam_presence_and_legacy_fallback() {
+        let id=u32::MAX-22;
+        let state=ClientStorm {stage:9,flags:12,heads:Some([None;3]),mouth_masks:Some((2,4)),..Default::default()};
+        let _=step_head_anim(id,&state,0.);
+        let h=step_head_anim(id,&state,1.);
+        assert_eq!(h[0].mouth,0.);
+        assert!(h[1].mouth>0. && h[2].mouth>h[1].mouth);
+        let clean=ClientStorm{mouth_masks:Some((0,0)),..state};
+        let closed=step_head_anim(id,&clean,2.);
+        assert!(closed[1].mouth<h[1].mouth && closed[2].mouth<h[2].mouth);
+        lock(&STORM_ANIM).remove(&id);
+        let legacy=ClientStorm{flags:8,..Default::default()};
+        let _=step_head_anim(id,&legacy,0.);
+        assert!(step_head_anim(id,&legacy,1.).iter().all(|h| h.mouth>0.));
+        lock(&STORM_ANIM).remove(&id);
+    }
+    #[test]
+    fn mouth_masks_exclude_absent_heads() {
+        assert_eq!(head_mouth_masks(9,[1,0,4],[0,2,0]),(5,2));
+        assert_eq!(head_mouth_masks(13,[1,2,3],[0,2,2]),(1,0));
+        assert_eq!(head_mouth_masks(4,[0,3,3],[4,2,2]),(0,1));
+    }
+    #[test]
     fn late_model_and_beam_slots_match_at_multiple_yaws() {
         let p=[20.,70.,-30.];
         for yaw in [0.,90.,180.,270.] {
@@ -9662,4 +9735,21 @@ fn head_packet_preserves_independence_and_rejects_invalid(){
     assert!(parse_head_slots(&msg.replace("12.5","220").split(',').collect::<Vec<_>>()).is_err());
     assert!(parse_head_slots(&msg.replace(",H1",",H2").split(',').collect::<Vec<_>>()).is_err());
     assert!(parse_head_slots(&msg[..msg.len()-4].split(',').collect::<Vec<_>>()).is_err());
+}
+
+#[test]
+fn h2_mouth_packet_with_no_beam_and_legacy_h1(){
+    let base="1,9,0,0,0,0,0,0,0,0,0,0,0";
+    let slots="0,0,0,0,0,0,-1,0,0,0,0,0,0,-1,0,0,0,0,0,0,-1";
+    let h2=format!("{base},H2,{slots},2,4");
+    let parts=h2.split(',').collect::<Vec<_>>();
+    assert_eq!(parse_mouth_masks(&parts).unwrap(),Some((2,4)));
+    assert!(parse_head_slots(&parts).unwrap().unwrap().iter().all(Option::is_none));
+    let h1=format!("{base},H1,{slots}");
+    assert_eq!(parse_mouth_masks(&h1.split(',').collect::<Vec<_>>()).unwrap(),None);
+    assert!(parse_head_slots(&h1.split(',').collect::<Vec<_>>()).is_ok());
+    for bad in ["8,0","0,255","-1,0","a,2"]{
+        let packet=format!("{base},H2,{slots},{bad}");
+        assert!(parse_mouth_masks(&packet.split(',').collect::<Vec<_>>()).is_err());
+    }
 }

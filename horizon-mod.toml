@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.34-preview"
-description = "凋零风暴 1.64.34-preview：三头独立锁定、真实遮挡、牵引与吞噬共享射线。"
+version = "1.64.35-preview"
+description = "凋零风暴 1.64.35-preview：三头咆哮与咬合独立动画、吞噬去重，保留完整光束特效。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
