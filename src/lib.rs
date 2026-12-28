@@ -99,6 +99,13 @@ static AMBIENCE: Mutex<(f32, f32, u8)> = Mutex::new((1.0, 1.0, 0));
 /// 客户端镜头震动：剩余 tick、总时长与强度。
 static SHAKE_CLIENT: Mutex<(u8, u8, f32)> = Mutex::new((0, 0, 0.0));
 static WITHER_SICKNESS_PNG: &[u8] = include_bytes!("../assets/wither_storm/textures/gui/wither_sickness.png");
+#[derive(Clone, Copy, Debug)]
+struct ClientHead {
+    target: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    cutoff: Option<f32>,
+}
 #[derive(Clone, Copy, Default)]
 struct ClientStorm {
     stage: u8,
@@ -115,6 +122,7 @@ struct ClientStorm {
     shake: u8,
     /// 服务端同步的主目标坐标（用于客户端按同一条射线绘制紫色牵引光束）。
     target: Option<[f32; 3]>,
+    heads: Option<[Option<ClientHead>;3]>,
     collapse_tick: u64,
     last_sync: u64,
 }
@@ -1008,8 +1016,9 @@ fn step_head_anim(id: u32, state: &ClientStorm, tick: f32) -> [HeadAnim; 3] {
         let pitch_mc = (-state.pitch).clamp(-55.0, 55.0).to_radians();
         let yaw_rel = state.yaw.clamp(-85.0, 85.0).to_radians();
         let broken = if state.flags & 16 != 0 { 1.5 } else { 0.0 };
-        for h in entry.heads.iter_mut() {
-            *h = HeadAnim { yaw: yaw_rel, pitch: pitch_mc, mouth: 0.0, broken, shake: 0.0 };
+        for (i,h) in entry.heads.iter_mut().enumerate() {
+            let (y,p)=match state.heads {Some(heads)=>heads[i].map(|a|(a.yaw.to_radians(),-a.pitch.to_radians())).unwrap_or((0.0,0.0)),None=>(yaw_rel,pitch_mc)};
+            *h = HeadAnim { yaw: y, pitch: p, mouth: 0.0, broken, shake: 0.0 };
         }
         entry.init = true;
         entry.last_tick = tick;
@@ -1035,9 +1044,13 @@ fn step_head_anim(id: u32, state: &ClientStorm, tick: f32) -> [HeadAnim; 3] {
             look_yaw + idle * (if i == 0 { 0.006 } else { 0.02 })
         };
         let target_pitch = look_pitch + (tick * 0.009 + i as f32 * 1.7).sin() * 0.012;
+        let (target_yaw,target_pitch)=match state.heads {
+            Some(heads)=>heads[i].map(|a|(a.yaw.to_radians(),-a.pitch.to_radians())).unwrap_or((idle*0.035,0.0)),
+            None=>(target_yaw,target_pitch),
+        };
         let rate = if i == 0 { 0.22 } else { 0.15 };
         let a = 1.0 - (-dt * rate).exp();
-        h.yaw += (target_yaw - h.yaw) * a;
+        h.yaw += logic::short_angle(target_yaw - h.yaw) * a;
         h.pitch += (target_pitch - h.pitch) * a;
 
         // 原版 mouthAnim 状态机（WitherStormHead.handleAnimations）：
@@ -1508,15 +1521,14 @@ fn submit_world_debris_rings(host: &dyn ClientHost, view: &WorldRenderView, draw
 
 /// 原版半透明紫色牵引光束：恢复各头完整锥形表面，深度检测；镜头处于锥内时适度淡化，避免整屏紫色。
 fn submit_world_tractor_beams(host: &dyn ClientHost, view: &WorldRenderView, draw: &mut dyn WorldDrawContext) {
-    let storms: Vec<(u32, u8, Option<[f32; 3]>, u8, u8)> = lock(&CLIENT_STORMS).iter()
-        .map(|(id, s)| (*id, s.stage, s.target, s.injured, s.flags)).collect();
+    let storms: Vec<(u32, ClientStorm)> = lock(&CLIENT_STORMS).iter().map(|(id,s)|(*id,*s)).collect();
     if storms.is_empty() { return; }
     let camera = view.camera;
     let mut quads: Vec<WorldQuad> = Vec::with_capacity(256);
-    for (sid, stage, target, injured, flags) in storms {
+    for (sid, state) in storms {
+        let ClientStorm{stage,target,injured,flags,heads,..}=state;
         let phase = STAGE_PHASE[stage.min(16) as usize];
         if phase <= 1 || flags & 3 != 0 { continue; }
-        let Some(tp) = target else { continue; };
         let Some(ent) = host.entity(sid) else { continue; };
         let Some(pos) = ent.position(host) else { continue; };
         let body_yaw = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
@@ -1532,9 +1544,13 @@ fn submit_world_tractor_beams(host: &dyn ClientHost, view: &WorldRenderView, dra
         let start_alpha = 0.5f64;
         let end_alpha = 0.5 * (1.0 - dist_lerp);
         let rgb = (128u32 << 16) | (77u32 << 8) | 204u32;
-        let tp64 = [tp[0] as f64, tp[1] as f64, tp[2] as f64];
         for hi in 0..count.min(anchors.len()) {
             if injured & (1u8 << hi) != 0 { continue; }
+            let (tp,cutoff)=match heads {
+                Some(slots)=>{let Some(h)=slots[hi] else {continue};(h.target,h.cutoff.map(f64::from))},
+                None=>{let Some(tp)=target else {continue};(tp,None)},
+            };
+            let tp64=tp.map(f64::from);
             let anchor = anchors[hi];
             let v = [tp64[0]-anchor[0], tp64[1]-anchor[1], tp64[2]-anchor[2]];
             let vl = (v[0]*v[0] + v[1]*v[1] + v[2]*v[2]).sqrt();
@@ -1542,6 +1558,7 @@ fn submit_world_tractor_beams(host: &dyn ClientHost, view: &WorldRenderView, dra
             let dir = [v[0]/vl, v[1]/vl, v[2]/vl];
             // 恢复原版比例。分体仍沿其服务端实际截断的吸引射线绘制。
             let (max_len, start_half, end_half) = logic::tractor_visual_profile(scale, if flags & FRAGMENT_SYNC != 0 { Some(vl.min(FRAGMENT_BEAM_LEN)) } else { None });
+            let (max_len,end_half)=logic::truncate_visual_beam(max_len,start_half,end_half,cutoff);
             if max_len < 0.01 { continue; }
             let eye_factor = logic::tractor_view_opacity(camera, anchor, dir, max_len, start_half, end_half);
             let start = [anchor[0]+dir[0]*0.5, anchor[1]+dir[1]*0.5, anchor[2]+dir[2]*0.5];
@@ -1964,6 +1981,15 @@ impl EntityRenderer for SymbiontRenderer {
 // 服务端阶段推进 / 方块吞噬 / Boss 血条
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug)]
+struct HeadRay {
+    target: [f64;3],
+    beam: logic::Beam,
+    solid: Option<[i32;3]>,
+    cutoff: Option<f64>,
+    yaw: f32,
+    pitch: f32,
+}
 struct ServerStorm {
     stage: u8,
     age: u64,
@@ -2001,6 +2027,8 @@ struct ServerStorm {
     /// 当前主目标与静止判定（原版 UltimateTargetManager.isTargetStationary 近似）。
     target_id: Option<u32>,
     last_target_pos: Option<[f64; 3]>,
+    head_rays: [Option<HeadRay>;3],
+    head_ray_stage: u8,
     stationary_ticks: u32,
     /// 原版 phase7 的腹腔洞口：持命令方块工具 6~10 分钟后打开（或 consumed 达最终阈值自动撕开）。
     hole_open: bool,
@@ -2141,7 +2169,7 @@ fn sync_stage(host: &mut dyn ServerHost, id: u32, stage: u8, level: LevelRef) {
 }
 
 fn sync_state(host: &mut dyn ServerHost, id: u32, stage: u8, yaw: f32, pitch: f32, level: LevelRef) {
-    let (hurt, flags, injured, shake, target, collapse_tick) = {
+    let (hurt, flags, injured, shake, target, collapse_tick, rays) = {
         let map = lock(&STORMS);
         match map.get(&id) {
             Some(st) => {
@@ -2155,16 +2183,25 @@ fn sync_state(host: &mut dyn ServerHost, id: u32, stage: u8, yaw: f32, pitch: f3
                 if st.evolve_anim > 0 { flags |= 64; } // 进化过场动画
                 let mut inj = 0u8;
                 for i in 0..3 { if st.head_injury[i] > 0 { inj |= 1 << i; } }
-                (st.hurt, flags, inj, st.shake, st.last_target_pos, st.death_ticks.min(logic::COLLAPSE_TICKS))
+                (st.hurt, flags, inj, st.shake, st.last_target_pos, st.death_ticks.min(logic::COLLAPSE_TICKS), if st.head_ray_stage==stage {st.head_rays} else {[None;3]})
             }
-            None => (0u8, 0u8, 0u8, 0u8, None, 0),
+            None => (0u8, 0u8, 0u8, 0u8, None, 0, [None;3]),
         }
     };
     if let Some(token) = lock(&SYNC_TOKEN).clone() {
-        let msg = match target {
+        let mut msg = match target {
             Some(t) => format!("{id},{stage},{yaw:.3},{pitch:.3},{hurt},{flags},{injured},{shake},{:.2},{:.2},{:.2},1,{collapse_tick}", t[0], t[1], t[2]),
             None => format!("{id},{stage},{yaw:.3},{pitch:.3},{hurt},{flags},{injured},{shake},0,0,0,0,{collapse_tick}"),
         };
+        if STAGE_PHASE[stage.min(16) as usize] > 1 {
+            msg.push_str(",H1");
+            for ray in rays {
+                if let Some(h)=ray {
+                    use std::fmt::Write as _;
+                    let _=write!(&mut msg,",1,{:.2},{:.2},{:.2},{:.3},{:.3},{:.3}",h.target[0],h.target[1],h.target[2],h.yaw,h.pitch,h.cutoff.unwrap_or(-1.0));
+                } else { msg.push_str(",0,0,0,0,0,0,-1"); }
+            }
+        }
         if let Some(players) = level.online_players(host) {
             for p in players {
                 let _ = token.send(host, p, &msg);
@@ -2650,58 +2687,36 @@ fn beam_pickup_original(
     host: &mut dyn ServerHost,
     level: LevelRef,
     id: u32,
-    pos: [f64; 3],
-    body_yaw: f64,
+    _pos: [f64; 3],
+    _body_yaw: f64,
     stage: u8,
     age: u64,
     injury: [u16; 3],
     dying: bool,
 ) -> u64 {
     let phase = STAGE_PHASE[stage.min(16) as usize];
-    let (cds, synced_target) = {
+    let cds = {
         let mut map = lock(&STORMS);
         let Some(st) = map.get_mut(&id) else { return 0; };
         for c in st.pickup_cd.iter_mut() { *c = c.saturating_sub(1); }
-        (st.pickup_cd, st.last_target_pos)
+        st.pickup_cd
     };
     // Do not perform raycasts or try terrain candidates against a saturated queue.
     if lock(&BLOCK_JOBS).len() >= MAX_BLOCK_JOBS || !cds.iter().enumerate().any(|(hi,&cd)| cd == 0 && head_beam_active(stage, hi, injury[hi], dying)) { return 0; }
-    let anchors = head_anchors(pos, body_yaw, stage);
-    // 优先用主 tick 同步给客户端的同一目标点，确保视觉光柱与取块射线完全重合。
-    let target_pt = synced_target.or_else(|| {
-        let players = level.online_players(host).unwrap_or_default();
-        let mut best_d = f64::MAX;
-        let mut best = None;
-        for p in players {
-            let Some(pp) = p.entity().position(host) else { continue };
-            let d2 = (pp[0]-pos[0]).powi(2) + (pp[1]-pos[1]).powi(2) + (pp[2]-pos[2]).powi(2);
-            if d2 < best_d { best_d = d2; best = Some([pp[0], pp[1] + 1.2, pp[2]]); }
-        }
-        best
-    });
-    let Some(tp) = target_pt else { return 0; };
+    let rays=head_rays(id,stage);
     let mut next_cds = cds;
     let mut touched = false;
     let base_rnd = age.wrapping_mul(6364136223846793005) ^ (id as u64).wrapping_mul(1442695040888963407);
     // One terrain search per tick, rotating priority among eligible heads.
-    let count = anchors.len().min(3);
+    let count=active_head_slots(stage);
     for offset in 0..count {
-        let hi = (age as usize + offset) % count;
-        if !head_beam_active(stage, hi, injury[hi], dying) || cds[hi] != 0 { continue; }
-        if touched { break; }
-        touched = true;
-        let anchor = anchors[hi];
-        let v = [tp[0]-anchor[0], tp[1]-anchor[1], tp[2]-anchor[2]];
-        let vl = (v[0]*v[0]+v[1]*v[1]+v[2]*v[2]).sqrt().max(1e-4);
-        let dir = [v[0]/vl, v[1]/vl, v[2]/vl];
-        let end = [anchor[0] + dir[0]*200.0, anchor[1] + dir[1]*200.0, anchor[2] + dir[2]*200.0];
-        let rnd = base_rnd ^ (hi as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
-        let Some(hit) = level.clip(host, anchor, end, ClipBlock::Collider, ClipFluid::None) else {
-            next_cds[hi] = pickup_cd_for(phase, false, rnd); continue;
-        };
-        if hit.miss || hit.world_border { next_cds[hi] = pickup_cd_for(phase, false, rnd); continue; }
-        let base = hit.block;
-        if !level.is_loaded(host, base) { next_cds[hi] = pickup_cd_for(phase, false, rnd); continue; }
+        let hi=(age as usize+offset)%count;
+        if !head_beam_active(stage,hi,injury[hi],dying)||cds[hi]!=0{continue}
+        if touched{break}
+        touched=true;
+        let rnd=base_rnd^(hi as u64+1).wrapping_mul(0x9e3779b97f4a7c15);
+        let Some(base)=rays[hi].and_then(|h|h.solid) else{next_cds[hi]=pickup_cd_for(phase,false,rnd);continue};
+        if !level.is_loaded(host,base)||level.block(host,base).map(|k|k.id(host).ends_with("air")).unwrap_or(true){next_cds[hi]=pickup_cd_for(phase,false,rnd);continue}
         // 命中点附近采样：phase<=3 偏移 ±1；phase>3 偏移 ±2.25（单位球内随机取整）。
         let scatter = if phase <= 3 { 1.0 } else { 2.25 };
         let mut chosen: Option<[i32; 3]> = None;
@@ -4543,7 +4558,7 @@ impl ItemPart for StormCore {
         setup_boss_bar(host, &bar_id, 0, &[player_ref]);
         lock(&STORMS).insert(
             id,
-            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, roar: 0, next_roar: 120, bite: 0, eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, roar: 0, next_roar: 120, bite: 0, eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
         );
         lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
         if burst {
@@ -4566,13 +4581,38 @@ impl ItemPart for StormCore {
     }
 }
 
+fn parse_head_slots(parts:&[&str])->Result<Option<[Option<ClientHead>;3]>,String> {
+    if parts.len()<=13 {return Ok(None)}
+    if parts.len()!=35 || parts[13]!="H1" {return Err("invalid head payload".into())}
+    let mut result=[None;3];
+    for (i,h) in result.iter_mut().enumerate() {
+        let a=&parts[14+i*7..21+i*7];
+        if a[0]=="0" {continue}
+        if a[0]!="1" {return Err("invalid head slot".into())}
+        let mut v=[0.0f32;6];
+        for (j,n) in v.iter_mut().enumerate() {
+            *n=a[j+1].parse::<f32>().map_err(|_|"invalid head number")?;
+            if !n.is_finite(){return Err("nonfinite head payload".into())}
+        }
+        if v[..3].iter().any(|x|x.abs()>30_001_000.0) || v[3].abs()>180.01 || v[4].abs()>90.01 || (v[5]!=-1.0 && !(0.0..=200.001).contains(&v[5])) {
+            return Err("head data outside limits".into())
+        }
+        *h=Some(ClientHead{target:[v[0],v[1],v[2]],yaw:v[3],pitch:v[4],cutoff:(v[5]>=0.0).then_some(v[5])});
+    }
+    Ok(Some(result))
+}
 fn handle_sync(msg: String, _context: &mut dyn IPayloadContext) -> Result<(), String> {
+    if msg.len()>1024 {return Err("oversized storm state".into())}
     let parts: Vec<&str> = msg.split(',').collect();
+    let heads=parse_head_slots(&parts)?;
     if parts.len() >= 2 {
         if let (Ok(id), Ok(stage)) = (parts[0].parse::<u32>(), parts[1].parse::<u8>()) {
             let mut map = lock(&CLIENT_STORMS);
             let entry = map.entry(id).or_default();
-            entry.stage = stage.min(STAGE_COUNT - 1);
+            let new_stage=stage.min(STAGE_COUNT-1);
+            if parts.len()>2 {entry.heads=heads;}
+            else if entry.stage!=new_stage {entry.heads=(STAGE_PHASE[new_stage as usize]>1).then_some([None;3]);entry.target=None;}
+            entry.stage=new_stage;
             entry.last_sync = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
             entry.collapse_tick = parts.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(logic::COLLAPSE_TICKS);
             if parts.len() >= 4 {
@@ -6219,7 +6259,7 @@ impl Hooks for WitherStormMod {
                     let mut map=lock(&STORMS);
                     if let Some(st)=map.get_mut(&id){
                         st.death_ticks=next_ticks;st.stage=seq_stage;st.last_hp=health_fraction;
-                        st.last_target_pos=None;st.target_id=None;st.roar=0;st.bite=0;st.eat_anim=0;st.evolve_anim=0;st.hurt=0;
+                        st.last_target_pos=None;st.head_rays=[None;3];st.head_ray_stage=255;st.target_id=None;st.roar=0;st.bite=0;st.eat_anim=0;st.evolve_anim=0;st.hurt=0;
                         st.shake=if old_stage!=seq_stage||next_ticks%40==1 {10}else{0};
                     }
                 }
@@ -6301,6 +6341,7 @@ impl Hooks for WitherStormMod {
                     let head_y = pos[1] + if stage_at(host, id) >= 9 { 38.0 } else { 6.0 };
                     let mut best = f64::MAX;
                     for p in players {
+                        if p.is_creative(host).unwrap_or(true)||p.is_spectator(host).unwrap_or(true){continue}
                         if let Some(pp) = p.entity().position(host) {
                             let dx = pp[0] - pos[0];
                             let dz = pp[2] - pos[2];
@@ -6362,6 +6403,10 @@ impl Hooks for WitherStormMod {
                 (st.stage, st.age, changed, st.bar_id.clone(), took_hit, roar_started, head_roar_ready)
             };
 
+            if let (Some(level),Some(pos))=(level,pos) {
+                let yaw=ent.rotation(host).map(|r|r[0] as f64).unwrap_or(0.0);
+                refresh_head_rays(host,level,id,pos,yaw,stage,age);
+            }
             // 原版 phase>3 且 witherStormInvulnerability=true：每 20 tick 治疗 10 点。
             if stage >= 9 && age % 20 == 0 {
                 let is_dying = lock(&STORMS).get(&id).map(|s| s.dying).unwrap_or(false);
@@ -6694,21 +6739,15 @@ impl Hooks for WitherStormMod {
                             }
                         }
                         if stage >= 9 && age % 1800 == 20 {
-                            if let Some(tp) = shot_target {
-                                if shot_dist <= 128.0 {
-                                    let dim = lock(&STORMS).get(&id).map(|s| s.dimension.clone()).unwrap_or_default();
-                                    let yaw_cur = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(body_yaw_deg);
-                                    let anchors = head_anchors([nx, ny, nz], yaw_cur, stage);
-                                    let mut first = [nx, ny, nz];
-                                    let aim = [tp[0], tp[1] + 1.0, tp[2]];
-                                    for (i, apex) in anchors.iter().enumerate() {
-                                        if i == 0 { first = *apex; }
-                                        spawn_normal_skull(host, level, &dim, id, *apex, aim);
-                                        send_particles(host, level, 1, *apex, [0.6, 0.6, 0.6], 0.15, 8);
-                                    }
-                                    play_sound(host, level, "wither_storm:wither_storm_shoot", first, 5.0, 0.9);
-                                }
+                            let dim=lock(&STORMS).get(&id).map(|s|s.dimension.clone()).unwrap_or_default();
+                            let mut first=None;
+                            for h in head_rays(id,stage).into_iter().flatten(){
+                                if logic::distance_sq(h.target,h.beam.origin)>128.0*128.0{continue}
+                                first.get_or_insert(h.beam.origin);
+                                spawn_normal_skull(host,level,&dim,id,h.beam.origin,h.target);
+                                send_particles(host,level,1,h.beam.origin,[0.6,0.6,0.6],0.15,8);
                             }
+                            if let Some(p)=first{play_sound(host,level,"wither_storm:wither_storm_shoot",p,5.0,0.9);}
                         }
                     }
                     if stage == 0 && age < 100 && age % 20 == 0 {
@@ -6729,25 +6768,11 @@ impl Hooks for WitherStormMod {
                     }
                     // 原版各头独立咆哮节拍（200-400 tick）：激活光束的头朝最近玩家吐出火焰凋灵头颅。
                     if head_roar_ready.iter().any(|b| *b) {
-                        if let Some(players) = level.online_players(host) {
-                            let mut target: Option<[f64; 3]> = None;
-                            let mut best = 128.0f64 * 128.0;
-                            for p in players {
-                                if let Some(pp) = p.entity().position(host) {
-                                    let dx = pp[0] - pos[0]; let dz = pp[2] - pos[2];
-                                    let d2 = dx * dx + dz * dz;
-                                    if d2 < best { best = d2; target = Some([pp[0], pp[1] + 1.0, pp[2]]); }
-                                }
-                            }
-                            if let Some(tp) = target {
-                                let yaw = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
-                                let apexes = head_anchors(pos, yaw, stage);
-                                let dim = lock(&STORMS).get(&id).map(|s| s.dimension.clone()).unwrap_or_default();
-                                for (i, ready) in head_roar_ready.iter().enumerate() {
-                                    if !*ready || i >= apexes.len() { continue; }
-                                    if !head_beam_active(stage, i, injuries_now_for(id, i), false) { continue; }
-                                    spawn_flaming_skull(host, level, &dim, id, apexes[i], tp, false);
-                                }
+                        let dim=lock(&STORMS).get(&id).map(|s|s.dimension.clone()).unwrap_or_default();
+                        for (i,h) in head_rays(id,stage).into_iter().enumerate(){
+                            let Some(h)=h else{continue};
+                            if head_roar_ready[i]&&logic::distance_sq(h.target,h.beam.origin)<=128.0*128.0{
+                                spawn_flaming_skull(host,level,&dim,id,h.beam.origin,h.target,false);
                             }
                         }
                     }
@@ -6908,6 +6933,35 @@ fn head_anchors(pos: [f64; 3], body_yaw: f64, stage: u8) -> Vec<[f64; 3]> {
         let r=rot_y(local,body_yaw);
         [pos[0]+r[0],pos[1]+r[1],pos[2]+r[2]]
     }).collect()
+}
+
+/// One authoritative aim per head. Every consumer reads the same truncated ray.
+fn refresh_head_rays(host:&mut dyn ServerHost,level:LevelRef,id:u32,pos:[f64;3],yaw:f64,stage:u8,age:u64){
+    let Some((old_stage,injury,dying,old))=lock(&STORMS).get(&id).map(|s|(s.head_ray_stage,s.head_injury,s.dying,s.head_rays)) else{return};
+    let mask_changed=(0..3).any(|i|old[i].is_some()&&!head_beam_active(stage,i,injury[i],dying));
+    if old_stage==stage && age%2!=0 && !mask_changed{return}
+    let mut rays=[None;3];
+    if !dying && STAGE_PHASE[stage.min(16) as usize]>1 {
+        let anchors=head_anchors(pos,yaw,stage);
+        let players:Vec<_>=level.online_players(host).unwrap_or_default().into_iter()
+            .filter(|p|!p.is_creative(host).unwrap_or(true)&&!p.is_spectator(host).unwrap_or(true))
+            .filter_map(|p|p.entity().position(host).map(|v|(p.entity().id(),[v[0],v[1]+1.2,v[2]]))).collect();
+        for (i,a) in anchors.into_iter().enumerate(){
+            if !head_beam_active(stage,i,injury[i],dying){continue}
+            let Some(target)=logic::nearest_head_target(a,&players,200.0) else{continue};
+            let Some(mut beam)=logic::Beam::toward(a,target,200.0) else{continue};
+            let Some(hit)=level.clip(host,a,beam.endpoint(),ClipBlock::Collider,ClipFluid::None) else{continue};
+            let clipped=hit.world_border||!hit.miss;
+            if clipped {beam.truncate(hit.location);}
+            if !beam.length.is_finite(){continue}
+            let (hy,hp)=logic::head_angles(beam.dir,yaw);
+            rays[i]=Some(HeadRay{target,beam,solid:(!hit.miss&&!hit.world_border).then_some(hit.block),cutoff:clipped.then_some(beam.length),yaw:hy,pitch:hp});
+        }
+    }
+    if let Some(s)=lock(&STORMS).get_mut(&id){s.head_ray_stage=stage;s.head_rays=rays;}
+}
+fn head_rays(id:u32,stage:u8)->[Option<HeadRay>;3]{
+    lock(&STORMS).get(&id).filter(|s|s.head_ray_stage==stage).map(|s|std::array::from_fn(|i|if head_beam_active(stage,i,s.head_injury[i],s.dying){s.head_rays[i]}else{None})).unwrap_or([None;3])
 }
 
 fn injuries_now_for(storm_id: u32, idx: usize) -> u16 {
@@ -7143,50 +7197,11 @@ fn pull_entities_original(
         }
     }
 
-    // 主目标（最近玩家）作为三个头的瞄准点；原版头部目标也是最近玩家。
-    let mut target_pos: Option<[f64; 3]> = None;
-    let mut best = f64::MAX;
-    for (_, pp) in &player_pts {
-        let d2 = (pp[0]-pos[0]).powi(2) + (pp[2]-pos[2]).powi(2);
-        if d2 < best && d2 <= search_r * search_r {
-            best = d2;
-            target_pos = Some([pp[0], pp[1] + 1.0, pp[2]]);
-        }
-    }
-
-    // 牵引光束头锚点：与渲染器 draw_tractor_beams 完全相同。原版 tractorBeamActive：
-    // phase<4 仅主头且 phase>1；phase>3 全部未伤头部（stage13 仅主头）。
-    let body_yaw = storm.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
-    let all_anchors: Vec<[f64; 3]> = if phase > 1 { head_anchors(pos, body_yaw, stage) } else { Vec::new() };
-    let (injuries, dying_now) = lock(&STORMS).get(&id).map(|s| (s.head_injury, s.dying)).unwrap_or(([0; 3], false));
-    // 原版 tractorBeamActive：受伤头部本轮熄灭，不再牵引/咬合/发射头颅。
-    let anchors: Vec<[f64; 3]> = all_anchors.iter().enumerate()
-        .filter(|(i, _)| head_beam_active(stage, *i, injuries[*i], dying_now))
-        .map(|(_, a)| *a).collect();
-    // 原版每个头独立持有目标：phase>=4 每个头选离自己最近的玩家；phase<4 只追主目标。
-    let anchor_targets: Vec<Option<[f64; 3]>> = anchors.iter().map(|a| {
-        if phase < 4 { return target_pos; }
-        let mut best_d = f64::MAX;
-        let mut tp: Option<[f64; 3]> = None;
-        for (_, pp) in &player_pts {
-            let d2 = (pp[0]-a[0]).powi(2) + (pp[1]+1.0-a[1]).powi(2) + (pp[2]-a[2]).powi(2);
-            if d2 < best_d && d2 <= 200.0 * 200.0 {
-                best_d = d2;
-                tp = Some([pp[0], pp[1] + 1.0, pp[2]]);
-            }
-        }
-        tp
-    }).collect();
-    // 原版 TractorBeamHelper：从头部沿视线投射，命中实心方块的交点即 cutoff（未命中则不截断）。
-    // 每 tick 每个头只做一次 clip；逐实体检测复用该结果，避免 O(实体数×头数) 次 200 格射线检测。
-    let mut beam_geoms = Vec::new();
-    for (ai, a) in anchors.iter().enumerate() {
-        let Some(tp) = anchor_targets.get(ai).copied().flatten() else { continue };
-        let Some(mut beam) = logic::Beam::toward(*a,tp,200.0) else { continue };
-        let Some(hit) = level.clip(host,*a,beam.endpoint(),ClipBlock::Collider,ClipFluid::None) else { continue };
-        if hit.world_border || !hit.miss { beam.truncate(hit.location); }
-        beam_geoms.push(beam);
-    }
+    let body_yaw=storm.rotation(host).map(|r|r[0] as f64).unwrap_or(0.0);
+    let all_anchors=if phase>1{head_anchors(pos,body_yaw,stage)}else{Vec::new()};
+    let (injuries,dying_now)=lock(&STORMS).get(&id).map(|s|(s.head_injury,s.dying)).unwrap_or(([0;3],false));
+    let beam_geoms:Vec<_>=head_rays(id,stage).into_iter().flatten().map(|h|h.beam).collect();
+    let anchors:Vec<_>=beam_geoms.iter().map(|b|b.origin).collect();
     let inside_beam = |ep: [f64; 3]| -> Option<([f64; 3], f64)> {
         beam_geoms.iter().find(|b| b.contains(ep))
             .map(|b| (b.origin,logic::distance_sq(b.origin,ep).sqrt()))
@@ -7199,7 +7214,7 @@ fn pull_entities_original(
 
     // 玩家：原版通过牵引光束/头部目标以 0.2 拉向头部；进入头 BB（x±2, y-4..+2, z±2）
     // 会被咬合造成原版 AttackDamage=3.5 伤害，而不是被吸收盒吞噬。
-    if target_pos.is_some() {
+    if !beam_geoms.is_empty() {
         for p in &players {
             if p.is_creative(host).unwrap_or(true) || p.is_spectator(host).unwrap_or(true) { continue; }
             let pe = p.entity();
@@ -7530,19 +7545,10 @@ fn tick_sickness(host:&mut dyn ServerHost,now:u64){
 struct FluidJob { center: [i32;3], cursor: usize, air: BlockState }
 static FLUID_JOBS: LazyLock<Mutex<HashMap<u32, FluidJob>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn queue_fluid_from_look(host: &mut dyn ServerHost, level: LevelRef, id: u32, pos: [f64; 3], body_yaw: f64, stage: u8, age: u64) {
-    let anchors = head_anchors(pos, body_yaw, stage);
-    let pick = ((age / 40) as usize) % anchors.len().max(1);
-    let Some(&a) = anchors.get(pick) else { return };
-    let injuries = lock(&STORMS).get(&id).map(|st| st.head_injury).unwrap_or([0;3]);
-    if !head_beam_active(stage, pick, injuries[pick], false) { return; }
-    let target = level.online_players(host).unwrap_or_default().iter()
-        .filter(|p| !p.is_creative(host).unwrap_or(true) && !p.is_spectator(host).unwrap_or(true))
-        .filter_map(|p| p.entity().position(host).map(|p| [p[0],p[1]+1.0,p[2]]))
-        .min_by(|p,q| logic::distance_sq(*p,a).total_cmp(&logic::distance_sq(*q,a)));
-    let Some(tp) = target else { return };
-    let Some(beam) = logic::Beam::toward(a,tp,200.0) else { return };
-    let Some(hit) = level.clip(host,a,beam.endpoint(),ClipBlock::Collider,ClipFluid::Any) else { return };
+fn queue_fluid_from_look(host: &mut dyn ServerHost, level: LevelRef, id: u32, _pos: [f64; 3], _body_yaw: f64, stage: u8, age: u64) {
+    let pick=((age/40) as usize)%active_head_slots(stage);
+    let Some(ray)=head_rays(id,stage)[pick] else{return};
+    let Some(hit)=level.clip(host,ray.beam.origin,ray.beam.endpoint(),ClipBlock::Collider,ClipFluid::Any) else{return};
     if hit.miss || hit.world_border || hit.block[1] <= 63 || !level.is_loaded(host,hit.block) { return; }
     let hp = hit.block;
     if !level.block(host,hp).map(|k| matches!(k.id(host).as_str(),"minecraft:water" | "minecraft:lava")).unwrap_or(false) { return; }
@@ -8506,7 +8512,7 @@ fn try_altar_summon(host: &mut dyn ServerHost, level: LevelRef, dimension: &str,
     setup_boss_bar(host, &bar_id, 0, &bar_players);
     lock(&STORMS).insert(
         id,
-        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, roar: 0, next_roar: 120, bite: 0, eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, roar: 0, next_roar: 120, bite: 0, eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
     );
     lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
     sync_stage(host, id, 0, level);
@@ -9143,7 +9149,7 @@ fn detonate_bomb(host: &mut dyn ServerHost, level: LevelRef, c: [f64; 3], formid
                         st.final_torn = false;
                         st.recovery_ticks = logic::RECOVERY_TICKS;
                         st.shake=st.shake.max(45);
-                        st.last_target_pos = None;
+                        st.last_target_pos = None; st.head_rays=[None;3]; st.head_ray_stage=255;
                         st.target_id = None;
                         st.vx = 0.0; st.vy = 0.0; st.vz = 0.0;
                         Some(st.consumed)
@@ -9574,7 +9580,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             vy: 0.0,
             vz: 0.0,
             target_id: None,
-            last_target_pos: None,
+            last_target_pos: None, head_rays: [None;3], head_ray_stage: 255,
             stationary_ticks: 0, hole_open, hole_timer, hole_need,
             shot_cd: 20,
             head_injury: [0; 3],
@@ -9640,4 +9646,20 @@ mod head_slot_tests {
         assert_eq!(head_anchors(p,0.,13).len(),1);
         assert_eq!(head_anchors(p,0.,4).len(),1);
     }
+}
+
+
+#[test]
+fn head_packet_preserves_independence_and_rejects_invalid(){
+    let base="1,9,0,0,0,0,0,0,0,0,0,0,0";
+    assert!(parse_head_slots(&base.split(',').collect::<Vec<_>>()).unwrap().is_none());
+    let msg=format!("{base},H1,1,10,20,30,45,60,-1,0,0,0,0,0,0,-1,1,-10,20,31,-45,30,12.5");
+    let h=parse_head_slots(&msg.split(',').collect::<Vec<_>>()).unwrap().unwrap();
+    assert_eq!(h[0].unwrap().target,[10.,20.,30.]);
+    assert!(h[1].is_none());
+    assert_eq!(h[2].unwrap().cutoff,Some(12.5));
+    assert!(parse_head_slots(&msg.replace("12.5","NaN").split(',').collect::<Vec<_>>()).is_err());
+    assert!(parse_head_slots(&msg.replace("12.5","220").split(',').collect::<Vec<_>>()).is_err());
+    assert!(parse_head_slots(&msg.replace(",H1",",H2").split(',').collect::<Vec<_>>()).is_err());
+    assert!(parse_head_slots(&msg[..msg.len()-4].split(',').collect::<Vec<_>>()).is_err());
 }

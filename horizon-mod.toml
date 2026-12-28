@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.33-preview"
-description = "凋零风暴 1.64.33-preview：统一三头受伤、原版模型与牵引光束实际坐标。"
+version = "1.64.34-preview"
+description = "凋零风暴 1.64.34-preview：三头独立锁定、真实遮挡、牵引与吞噬共享射线。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"

@@ -1198,3 +1198,35 @@ fn fluid_queue_covers_volume_without_duplicates() {
     assert!(cells.contains(&[0,0,0]) && cells.contains(&[-4,-4,-4]) && cells.contains(&[4,4,4]));
     assert_eq!(fluid_offset(729),None);
 }
+
+
+// Stable nearest-player selection independently from each real head origin.
+pub fn nearest_head_target(anchor:[f64;3],players:&[(u32,[f64;3])],range:f64)->Option<[f64;3]>{
+    players.iter().filter_map(|(id,pos)|{
+        let d=distance_sq(anchor,*pos);
+        (d.is_finite()&&d>1e-6&&d<=range*range).then_some((*id,*pos,d))
+    }).min_by(|a,b|a.2.total_cmp(&b.2).then(a.0.cmp(&b.0))).map(|x|x.1)
+}
+pub fn head_angles(dir:[f64;3],body_yaw:f64)->(f32,f32){
+    let y=((-dir[0]).atan2(dir[2]).to_degrees()-body_yaw+180.0).rem_euclid(360.0)-180.0;
+    (y as f32,dir[1].atan2(dir[0].hypot(dir[2])).to_degrees() as f32)
+}
+pub fn short_angle(a:f32)->f32{(a+std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)-std::f32::consts::PI}
+pub fn truncate_visual_beam(length:f64,start:f64,end:f64,cutoff:Option<f64>)->(f64,f64){
+    let Some(c)=cutoff else{return(length,end)};
+    let l=(c-0.5).clamp(0.0,length);
+    (l,start+(end-start)*(l/length.max(1e-6)))
+}
+#[test]
+fn independent_head_aim_and_taper(){
+    let p=[(4,[-10.0,0.0,4.0]),(7,[10.0,0.0,4.0]),(1,[f64::NAN,0.0,0.0])];
+    assert_eq!(nearest_head_target([-8.0,0.0,0.0],&p,200.0),Some(p[0].1));
+    assert_eq!(nearest_head_target([8.0,0.0,0.0],&p,200.0),Some(p[1].1));
+    assert_eq!(nearest_head_target([0.0,0.0,0.0],&p,200.0),Some(p[0].1));
+    assert_eq!(nearest_head_target([0.0,0.0,0.0],&p,1.0),None);
+    assert!((short_angle(358_f32.to_radians())-(-2_f32).to_radians()).abs()<1e-5);
+    let (y,p)=head_angles([0.0,1.0,1.0],90.0);assert!((y+90.0).abs()<1e-5&&(p-45.0).abs()<1e-5);
+    assert_eq!(truncate_visual_beam(90.0,0.1,5.0,None),(90.0,5.0));
+    let (l,w)=truncate_visual_beam(90.0,0.1,5.0,Some(45.5));
+    assert_eq!(l,45.0);assert!((w-2.55).abs()<1e-8);
+}
