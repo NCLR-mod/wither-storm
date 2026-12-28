@@ -1012,9 +1012,48 @@ pub fn ring_band_color(samples: [u32; 4], opacity: f64) -> u32 {
 
 pub fn mobile_debris_sample(index: u64) -> bool { index % 3 == 1 }
 
-pub fn storm_render_bounds(stage: u8) -> [[f64;3];2] {
-    let r = if stage >= 9 { 220.0 } else { 80.0 };
-    [[-r,-r,-r],[r,r,r]]
+/// The SDK's general-entity renderer explicitly bypasses culling for infinite bounds.
+/// This restores the existing giant-entity behavior, not an infinite chunk-loading radius.
+pub fn storm_render_bounds() -> [[f64;3];2] {
+    [[f64::NEG_INFINITY;3],[f64::INFINITY;3]]
+}
+
+pub const FLIGHT_TRACK_RANGE:f64=512.0;
+
+/// Visible, bounded follow motion. Preserve a stage-dependent standoff, smooth direction
+/// changes, and cap each step by the remaining gap so it cannot run through the target.
+pub fn flight_horizontal(stage:u8,delta:Option<[f64;2]>,previous:[f64;2])->[f64;2] {
+    let Some([dx,dz])=delta else{return [0.;2]};
+    let distance=hypot2(dx,dz);
+    let standoff=match stage{0..=3=>12.,4..=8=>18.,_=>34.};
+    if !distance.is_finite()||distance<=standoff||distance>FLIGHT_TRACK_RANGE{return [0.;2]}
+    let gap=distance-standoff;
+    let max_speed=if stage>=9{0.36}else{0.42};
+    let speed=(if stage>=9{0.075+gap*0.004}else{0.10+gap*0.006}).min(max_speed).min(gap);
+    let direction=[dx/distance,dz/distance];
+    let mut step=std::array::from_fn(|i|{
+        let old=if previous[i].is_finite(){previous[i].clamp(-max_speed,max_speed)}else{0.};
+        // Do not carry velocity that points away after target reversals.
+        let old=if old*direction[i]>=0.{old}else{0.};
+        old*0.28+direction[i]*speed*0.72
+    });
+    let length=hypot2(step[0],step[1]);
+    if length>speed{for v in &mut step{*v*=speed/length;}}
+    step
+}
+pub fn flight_yaw(current:f64,dx:f64,dz:f64)->Option<f64>{
+    let d=hypot2(dx,dz);
+    if !current.is_finite()||!d.is_finite()||d<0.01{return None}
+    let aim=(-dx).atan2(dz).to_degrees();
+    let turn=(aim-current+180.).rem_euclid(360.)-180.;
+    if turn.abs()<0.15{return None}
+    Some((current+turn.clamp(-5.,5.)+180.).rem_euclid(360.)-180.)
+}
+pub fn flight_chunks(current:[f64;3],next:[f64;3])->Vec<[i32;2]>{
+    let Some(c)=chunk_for_position(current)else{return Vec::new()};
+    let mut chunks=vec![c];
+    if let Some(n)=chunk_for_position(next){if n!=c&&(n[0]-c[0]).abs()<=1&&(n[1]-c[1]).abs()<=1{chunks.push(n);}}
+    chunks
 }
 
 pub fn block_job_budget(phase: u8) -> u32 {
@@ -1039,13 +1078,39 @@ mod mobile_perf_tests {
         assert_eq!(ring_band_color([0;4],1.0),0);
     }
     #[test]
-    fn stable_debris_density_and_finite_bounds() {
+    fn stable_debris_density_and_giant_cull_bypass() {
         assert_eq!((1..=100).filter(|&i| mobile_debris_sample(i)).count(),34);
-        for stage in 0..=16 {
-            let b=storm_render_bounds(stage);
-            assert!(b.iter().flatten().all(|v| v.is_finite()));
-            assert!(b[0][0] < -30.0 && b[1][0]>30.0);
-        }
+        assert_eq!(storm_render_bounds(),[[f64::NEG_INFINITY;3],[f64::INFINITY;3]]);
+    }
+    #[test]
+    fn pursuit_moves_at_playable_distances_and_stops_near_target() {
+        let v=flight_horizontal(10,Some([60.,0.]),[0.;2]);
+        assert!(v[0]>0.10 && v[0]<=0.36);
+        assert_eq!(v[1],0.);
+        assert_eq!(flight_horizontal(10,Some([30.,0.]),v),[0.;2]);
+        assert_eq!(flight_horizontal(10,None,v),[0.;2]);
+        assert!(flight_horizontal(1,Some([18.,0.]),[0.;2])[0]>0.);
+        assert_eq!(flight_horizontal(9,Some([513.,0.]),[0.;2]),[0.;2]);
+    }
+    #[test]
+    fn pursuit_reverses_and_never_crosses_standoff() {
+        assert!(flight_horizontal(10,Some([-100.,0.]),[0.36,0.])[0]<0.);
+        let v=flight_horizontal(10,Some([34.001,0.]),[0.36,0.]);
+        assert!(v[0]>0. && v[0]<=0.00100000001);
+        assert_eq!(flight_horizontal(10,Some([f64::NAN,0.]),[0.;2]),[0.;2]);
+    }
+    #[test]
+    fn flight_yaw_turns_shortest_way_and_holds_near_zero() {
+        assert_eq!(flight_yaw(0.,100.,0.),Some(-5.));
+        assert_eq!(flight_yaw(-90.,100.,0.),None);
+        assert_eq!(flight_yaw(179.,0.,-10.),Some(-180.));
+    }
+    #[test]
+    fn flight_tickets_are_bounded_and_adjacent() {
+        assert_eq!(flight_chunks([0.,100.,0.],[0.3,100.,0.]),vec![[0,0]]);
+        assert_eq!(flight_chunks([15.9,100.,-0.01],[16.1,100.,-0.01]),vec![[0,-1],[1,-1]]);
+        assert_eq!(flight_chunks([0.,0.,0.],[10000.,0.,0.]),vec![[0,0]]);
+        assert!(flight_chunks([f64::NAN,0.,0.],[1.,0.,1.]).is_empty());
     }
 }
 

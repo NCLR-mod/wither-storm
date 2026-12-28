@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.28-preview"
-description = "凋零风暴 1.64.28-preview：iOS 性能修复、隐藏遮挡光柱、保留牵引玩法。"
+version = "1.64.29-preview"
+description = "凋零风暴 1.64.29-preview：风暴远景渲染、主动追踪移动与区块驻留修复。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "9a99c8e5b940b10f240cc93181f254a4f87120adeeae4a9675be5a4a58a7ce9526d7ffbe99ce137e199fcf05a724fc70a18018b5802bfb9282ad74dd1ce4a1aa"
+sha512 = "ae91b317bcc05ad0788bcfdc0593fed9780fb9b20c7c8f5d6b198332469b1e347d286e155b2ca4cb6ae0540a0a85278d901adc6be0198a4b8f9ecc7a1ce844cf"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

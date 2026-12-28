@@ -4209,6 +4209,7 @@ impl ItemPart for StormCore {
             return Some(InteractionResult::Success);
         };
         if let Some(ent) = host.entity(id) {
+            let _ = ent.set_render_bounding_box(host, Some(logic::storm_render_bounds()));
             if let Some(living) = host.living(ent) {
                 let _ = living.set_attribute_base(host, "minecraft:max_health", BASE_HEALTH as f64);
                 let _ = living.set_attribute_base(host, "minecraft:armor", armor_for(0));
@@ -4715,6 +4716,7 @@ impl Hooks for WitherStormMod {
         }
         lock(&CORE_DEFENSE_WARN).clear();lock(&CORE_SYM_MISSING).clear();
         lock(&CORE_DEFENSE_PARTS).clear();lock(&CORE_DEFENSE_ROOTS).clear();lock(&CORE_DEFENSE_HITS).clear();*lock(&CORE_DEFENSE_FORWARDING)=None;
+        flight_release_all(host);
         bowels_release_holds(host);lock(&BOWELS_PEARL_PATHS).clear();lock(&BOWELS_PEARLS).clear();lock(&BOWELS_RETURN).clear();lock(&BOWELS_RELEASED).clear();
         lock(&BOWELS_PLANS).clear();lock(&PODIUM_READY).clear();
         lock(&SUM_NEXT_CHECK).clear();
@@ -4821,6 +4823,7 @@ impl Hooks for WitherStormMod {
         let pearl_crossbow=r.item_key("wither_storm:crossbow_ender_pearl");
         r.item_part(pearl_crossbow, PearlCrossbowPart);
         *lock(&BOWELS_TICKET)=Some(r.register_ticket_controller("bowels_encounter",false));
+        *lock(&FLIGHT_TICKET)=Some(r.register_ticket_controller("storm_flight",false));
         // 原版腐化方块移植（数据驱动方块，模板见 data/wither_storm/horizon/block/）。
         for id in [
             "tainted_stone", "tainted_dirt", "tainted_sand", "tainted_cobblestone", "tainted_planks",
@@ -5568,6 +5571,7 @@ impl Hooks for WitherStormMod {
         let id = event.entity;
         let removed = { lock(&STORMS).remove(&id) };
         let Some(st) = removed else { return Flow::Continue };
+        flight_release(host,id);
         if lock(&STORMS).is_empty() { cure_loaded_sickness(host); }
         if let Some(ent) = host.entity(id) {
             if let Some(group) = ent.uuid(host) { record_victory(host,group,logic::VictoryStatus::Retired);retire_loaded_fragments(host, group);bowels_release_owner(host,group); }
@@ -5662,7 +5666,10 @@ impl Hooks for WitherStormMod {
             ensure_fragments(host);
             tick_inventory_bombs(host);
         }
-        if now % 20 == 0 { tick_sickness(host, now); }
+        if now % 20 == 0 {
+            flight_prune(host);
+            tick_sickness(host, now);
+        }
         process_blasts(host);
         if now % 2 == 0 { tick_fragments(host, now); }
         // 风暴已消散/被移除时，清掉它残留的方块簇展示实体与删块任务。
@@ -5808,6 +5815,7 @@ impl Hooks for WitherStormMod {
         let ids: Vec<u32> = lock(&STORMS).keys().copied().collect();
         for id in ids {
             let Some(ent) = host.entity(id) else {
+                flight_release(host,id);
                 lock(&FLUID_JOBS).remove(&id);
                 let bar_id = lock(&STORMS).remove(&id).map(|s| s.bar_id);
                 if let Some(bar_id) = bar_id {
@@ -5816,11 +5824,10 @@ impl Hooks for WitherStormMod {
                 lock(&CLIENT_STORMS).remove(&id);
                 continue;
             };
-            // Session-only finite bounds allow the host to cull off-camera bodies.
-            // Refresh at a low cadence for evolving or newly loaded entities.
+            // General entity renderer explicitly bypasses distance/frustum/occlusion
+            // when bounds are infinite. Reapply the session-only giant-entity override.
             if now % 20 == 0 {
-                let stage = lock(&STORMS).get(&id).map(|st| st.stage).unwrap_or(0);
-                let _ = ent.set_render_bounding_box(host, Some(logic::storm_render_bounds(stage)));
+                let _ = ent.set_render_bounding_box(host, Some(logic::storm_render_bounds()));
             }
             let pos = ent.position(host);
             let level = ent.level(host);
@@ -5966,7 +5973,7 @@ impl Hooks for WitherStormMod {
                             let d2 = dx * dx + dz * dz;
                             if d2 < best {
                                 best = d2;
-                                let target_yaw = dx.atan2(dz).to_degrees();
+                                let target_yaw = (-dx).atan2(dz).to_degrees();
                                 look_yaw = ((target_yaw - body_yaw as f64 + 180.0).rem_euclid(360.0) - 180.0) as f32;
                                 let dy = pp[1] + 1.2 - head_y;
                                 look_pitch = dy.atan2(d2.sqrt().max(0.5)).to_degrees() as f32;
@@ -6129,6 +6136,11 @@ impl Hooks for WitherStormMod {
                 if let Some(pos) = pos {
                     // 原版启动期：静止无敌，命令方块反复充能；50 秒结束时爆炸苏醒。
                     if stage == 0 && age <= STARTUP_TICKS {
+                        if age % 10 == 1 {
+                            if target_pt.is_some_and(|tp|logic::hypot2(tp[0]-pos[0],tp[2]-pos[2])<=logic::FLIGHT_TRACK_RANGE) {
+                                flight_hold(host,level,ent,id,pos,pos);
+                            } else { flight_release(host,id); }
+                        }
                         // 原版 makeInvulnerable：血量从 1 开始，每 10 tick 治疗 (maxHealth-1)/startingInvulTicks*10。
                         if age % 10 == 0 {
                             if let Some(living) = host.living(ent) {
@@ -6224,81 +6236,21 @@ impl Hooks for WitherStormMod {
                 if let Some(cid) = core_id {
                         tick_core_fight(host, id, cid);
                     }
-                    // 原版 WitherStormEntity.doFlying：所有阶段都会飞行/悬停/朝终极目标移动。
-                    // phase<=3: slow_flying_speed 0.02、悬停高度 10、ascendSpeed 0.02、水平距离²>12000 才推进；
-                    // phase>3 : normal 0.02（距离>205 时 +0.03）、悬停高度 75、ascendSpeed 0.005、水平距离²>6000 才推进；
-                    // 目标静止且距离>122 时追击速度 min(0.4, dist*0.001)。速度积分按原版 0.6 阻尼 + 附加项。
+                    // Keep the stage-scaled hovering distance but approach a fleeing
+                    // player visibly, without the old >77 block dead zone or 30-minute gate.
                     let phase_now = STAGE_PHASE[stage.min(16) as usize];
                     let big = phase_now > 3;
                     let body_yaw_deg = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
-                    let mut chosen: Option<(u32, f64, f64, f64, f64)> = None;
-                    if let Some(players) = level.online_players(host) {
-                        let mut best = f64::MAX;
-                        for p in players {
-                            if let Some(pp) = p.entity().position(host) {
-                                let dx = pp[0] - pos[0];
-                                let dz = pp[2] - pos[2];
-                                let d2 = dx * dx + dz * dz;
-                                if d2 < best && d2 < 512.0 * 512.0 {
-                                    best = d2;
-                                    chosen = Some((p.entity().id(), dx, dz, d2.sqrt(), d2));
-                                }
-                            }
-                        }
-                    }
-                    let (mut target_id_now, mut speed, mut move_dx, mut move_dz, mut can_move) = (None, 0.0f64, 0.0f64, 0.0f64, false);
-                    let mut shot_target: Option<[f64; 3]> = None;
-                    let mut shot_dist = f64::MAX;
-                    if let Some((pid, dx, dz, dist, d2)) = chosen {
-                        let tp = host.entity(pid).and_then(|e| e.position(host)).unwrap_or(pos);
-                        shot_target = Some(tp);
-                        shot_dist = dist;
-                        let (stationary, _) = {
-                            let mut map = lock(&STORMS);
-                            let Some(st) = map.get_mut(&id) else { continue };
-                            let changed = st.target_id != Some(pid);
-                            if changed {
-                                st.target_id = Some(pid);
-                                st.stationary_ticks = 0;
-                                st.last_target_pos = Some(tp);
-                            }
-                            // 原版 UltimateTargetManager 默认：targetStationaryMinutes=30（36000 tick）、
-                            // targetStationaryChunkRadius=8、usePhaseAsDistanceMultiplier=true、distanceMultiplier=1。
-                            let chunk_boundary = 8.0 * 16.0;
-                            if d2 <= chunk_boundary * chunk_boundary {
-                                let dist_ticks = (dist * (phase_now as f64 * 0.2 + 1.0)) as u32;
-                                let stationary_ticks_cfg = 30u32 * 1200;
-                                let threshold = stationary_ticks_cfg.saturating_sub(dist_ticks).max(2400);
-                                st.stationary_ticks = st.stationary_ticks.saturating_add(1).min(stationary_ticks_cfg);
-                                (st.stationary_ticks > threshold, changed)
-                            } else {
-                                st.stationary_ticks = 0;
-                                (false, changed)
-                            }
-                        };
-                        target_id_now = Some(pid);
-                        let min_dist_sq = if big { 6000.0 } else { 20.0 * 20.0 };
-                        if big {
-                            let chase = stationary && dist > 122.0;
-                            speed = if chase {
-                                (dist * 0.001).min(0.4)
-                            } else if dist > 205.0 {
-                                0.02 + 0.03
-                            } else {
-                                0.02
-                            };
-                        } else {
-                            // 原版 phase<4 getTarget：水平距离 >20 时用完整 3D 方向以 0.3 速度追目标。
-                            speed = 0.3;
-                        }
-                        if d2 > min_dist_sq && dist > 0.001 {
-                            let dy = tp[1] - pos[1];
-                            move_dx = dx / dist;
-                            move_dz = dz / dist;
-                            let _ = dy;
-                            can_move = true;
-                        }
-                    }
+                    let chosen = level.online_players(host).unwrap_or_default().into_iter()
+                        .filter(|p| !p.is_spectator(host).unwrap_or(true))
+                        .filter_map(|p| {
+                            let pp = p.entity().position(host)?;
+                            let dist = logic::hypot2(pp[0]-pos[0],pp[2]-pos[2]);
+                            (dist.is_finite() && dist <= logic::FLIGHT_TRACK_RANGE).then_some((p.entity().id(),pp,dist))
+                        }).min_by(|a,b| a.2.total_cmp(&b.2));
+                    let target_id_now = chosen.map(|(pid,_,_)|pid);
+                    let shot_target = chosen.map(|(_,tp,_)|tp);
+                    let shot_dist = chosen.map(|(_,_,d)|d).unwrap_or(f64::MAX);
                     // 原版高度：由机身宽度*1.5 半径扫描最高地表（此处用中心±半径5点采样保持性能），
                     // yToStart=min(levelHeight-1, bbox.maxY)，phase<=3 悬停 +10 格，phase>3 悬停 +75 格。
                     let gx = pos[0].floor() as i32;
@@ -6309,10 +6261,18 @@ impl Hooks for WitherStormMod {
                             .filter(|(at, _)| age >= *at && age - *at < 10).map(|(_, y)| y);
                         if let Some(y) = cached { y } else {
                             let y_start = (pos[1].floor() as i32 + 2).min(318);
-                            let mut h = -1i32;
+                            let mut h = -65i32;
                             for (ox, oz) in [(0i32, 0i32), (height_r, 0), (-height_r, 0), (0, height_r), (0, -height_r)] {
-                                let y = column_top_solid(host, level, gx + ox, y_start, gz + oz, big);
-                                if y > h { h = y; }
+                                let (x,z)=(gx+ox,gz+oz);
+                                if !level.is_loaded(host,[x,y_start,z]){continue}
+                                if let Some(hit)=level.clip(host,[x as f64+0.5,y_start as f64+1.0,z as f64+0.5],
+                                    [x as f64+0.5,-64.0,z as f64+0.5],ClipBlock::Collider,ClipFluid::None){
+                                    if !hit.miss&&!hit.world_border&&hit.block[1]>=-64{
+                                        let mut y=hit.block[1];
+                                        if big&&level.block(host,hit.block).is_some_and(|k|k.id(host).contains("leaves")){y-=1;}
+                                        h=h.max(y);
+                                    }
+                                }
                             }
                             lock(&GROUND_CACHE).insert(id, (age, h));
                             h
@@ -6322,7 +6282,7 @@ impl Hooks for WitherStormMod {
                     // 改为 early 20 / late 35，并允许下降修正（旧实现只会上升，召唤在高空会永远停在 100+）。
                     let hover = if big { 35.0 } else { 20.0 };
                     let ascend_speed = if big { 0.005 } else { 0.02 };
-                    let target_y = if highest >= 0 { highest as f64 + 1.0 + hover } else { pos[1] };
+                    let target_y = if highest >= -64 { highest as f64 + 1.0 + hover } else { pos[1] };
                     let (mut nvx, mut nvy, mut nvz) = {
                         let map = lock(&STORMS);
                         match map.get(&id) {
@@ -6330,41 +6290,40 @@ impl Hooks for WitherStormMod {
                             None => continue,
                         }
                     };
-                    // 原版 doFlying：X/Z 不做 0.6 衰减；Y 先乘 0.6，再加目标速度 - 当前速度*0.6。
-                    nvy *= 0.6;
-                    if can_move {
-                        nvx = nvx * 0.4 + move_dx * speed;
-                        nvz = nvz * 0.4 + move_dz * speed;
-                    } else {
-                        nvx *= 0.4;
-                        nvz *= 0.4;
-                    }
+                    let delta = shot_target.map(|tp|[tp[0]-pos[0],tp[2]-pos[2]]);
+                    [nvx,nvz] = logic::flight_horizontal(stage, delta, [nvx,nvz]);
                     let dy_goal = target_y - pos[1];
                     if dy_goal.abs() > 0.05 {
                         nvy = (dy_goal * ascend_speed).clamp(-0.22, 0.45);
                     } else {
                         nvy = 0.0;
                     }
-                    let (nx, ny, nz) = (pos[0] + nvx, pos[1] + nvy, pos[2] + nvz);
-                    {
-                        let mut map = lock(&STORMS);
-                        if let Some(st) = map.get_mut(&id) {
-                            st.vx = nvx;
-                            st.vy = nvy;
-                            st.vz = nvz;
-                            st.target_id = target_id_now;
-                        }
+                    let (mut nx, mut ny, mut nz) = (pos[0] + nvx, pos[1] + nvy, pos[2] + nvz);
+                    let yaw_out = delta.and_then(|[dx,dz]| logic::flight_yaw(body_yaw_deg,dx,dz))
+                        .map(|yaw|[yaw as f32,0.0]);
+                    // One main-storm current/destination chunk ticket, not a large
+                    // forced radius. Wait at an unloaded boundary rather than losing
+                    // the resident entity; release when the player leaves its range.
+                    if chosen.is_some() {
+                        flight_hold(host,level,ent,id,pos,[nx,ny,nz]);
+                    } else { flight_release(host,id); }
+                    let next_cell = [nx.floor() as i32,ny.floor() as i32,nz.floor() as i32];
+                    if logic::chunk_for_position(pos) != logic::chunk_for_position([nx,ny,nz])
+                        && !level.is_loaded(host,next_cell) {
+                        nx=pos[0]; nz=pos[2]; nvx=0.0; nvz=0.0;
                     }
-                    let yaw_out = if can_move && chosen.is_some() {
-                        chosen.map(|(_, dx, dz, _, _)| [dx.atan2(dz).to_degrees() as f32, 0.0])
-                    } else { None };
-                    let _ = body_yaw_deg;
-                    if (nx - pos[0]).abs() > 1e-7 || (nz - pos[2]).abs() > 1e-7
-                        || (ny - pos[1]).abs() > 1e-7
-                    {
-                        let _ = ent.teleport_to(host, [nx, ny, nz], yaw_out);
-                    } else if let Some(y) = yaw_out {
-                        let _ = ent.teleport_to(host, [pos[0], pos[1], pos[2]], Some(y));
+                    let moved = (nx-pos[0]).abs()>1e-7 || (ny-pos[1]).abs()>1e-7 || (nz-pos[2]).abs()>1e-7;
+                    // Teleport is the existing supported general-entity movement
+                    // path; only accept the new position when the host succeeds.
+                    if moved {
+                        if !ent.teleport_to(host,[nx,ny,nz],yaw_out) {
+                            nx=pos[0];ny=pos[1];nz=pos[2];nvx=0.0;nvy=0.0;nvz=0.0;
+                        }
+                    } else if let Some([yaw,pitch])=yaw_out {
+                        let _=ent.set_rotation(host,yaw,pitch);
+                    }
+                    if let Some(st)=lock(&STORMS).get_mut(&id) {
+                        st.vx=nvx;st.vy=nvy;st.vz=nvz;st.target_id=target_id_now;
                     }
                     // 原版头部远程攻击：
                     // phase<=1（stage 0-3）主头无牵引光束，每 40~60 tick 向目标发射普通凋灵头颅；
@@ -7319,6 +7278,70 @@ const BOWELS_DIM: &str = "wither_storm:bowels";
 const BOWELS_SPAWN: [f64; 3] = [8.5, 128.0, 26.5];
 #[derive(Clone)]
 struct BowelsReturn { pos:[f64;3],dim:String,owner:Option<u128>,released:bool,owner_chunk:Option<[i32;2]>,arena:Arena,layout:u8 }
+// Runtime-only, bounded flight residency. At most two primary storms, at most
+// current + next chunk per storm. Never enable natural spawning or save tickets.
+#[derive(Clone)]
+struct FlightHold { dim: String, owner: u128, chunks: Vec<[i32;2]> }
+static FLIGHT_TICKET: Mutex<Option<TicketController>> = Mutex::new(None);
+static FLIGHT_HOLDS: LazyLock<Mutex<HashMap<u32,FlightHold>>> = LazyLock::new(||Mutex::new(HashMap::new()));
+fn flight_release_record(host:&mut dyn ServerHost,hold:FlightHold){
+    let Some(controller)=*lock(&FLIGHT_TICKET) else{return};
+    let Some(level)=host.level(&hold.dim) else{return}; // runtime ticket ends with level
+    for pos in hold.chunks {
+        if let Some(ch)=level.chunk_ref(host,pos){let _=ch.set_transient_forced(host,controller,hold.owner,false,false);}
+    }
+}
+fn flight_release(host:&mut dyn ServerHost,id:u32){
+    let old={lock(&FLIGHT_HOLDS).remove(&id)};
+    if let Some(old)=old{flight_release_record(host,old);}
+}
+fn flight_release_all(host:&mut dyn ServerHost){
+    let old=std::mem::take(&mut *lock(&FLIGHT_HOLDS));
+    for (_,h) in old{flight_release_record(host,h);}
+}
+fn flight_hold(host:&mut dyn ServerHost,level:LevelRef,ent:EntityRef,id:u32,pos:[f64;3],next:[f64;3]){
+    let Some(controller)=*lock(&FLIGHT_TICKET)else{return};
+    let desired=logic::flight_chunks(pos,next);
+    if desired.is_empty(){flight_release(host,id);return}
+    let dim=level.dimension_id().to_string();
+    let previous={lock(&FLIGHT_HOLDS).get(&id).cloned()};
+    if previous.as_ref().is_some_and(|h|h.dim==dim&&h.chunks==desired){return}
+    if previous.is_none()&&lock(&FLIGHT_HOLDS).len()>=2{return}
+    let Some(owner)=ent.uuid(host)else{return};
+    let mut held=Vec::with_capacity(2);
+    if let Some(old)=previous {
+        if old.dim!=dim||old.owner!=owner{flight_release_record(host,old);}
+        else {
+            for c in old.chunks {
+                if desired.contains(&c){held.push(c);}
+                else if let Some(ch)=level.chunk_ref(host,c){let _=ch.set_transient_forced(host,controller,owner,false,false);}
+            }
+        }
+    }
+    for c in desired {
+        if !held.contains(&c) {
+            if let Some(ch)=level.chunk_ref(host,c){
+                if ch.set_transient_forced(host,controller,owner,true,false){held.push(c);}
+            }
+        }
+    }
+    if !held.is_empty(){lock(&FLIGHT_HOLDS).insert(id,FlightHold{dim,owner,chunks:held});}
+    else{lock(&FLIGHT_HOLDS).remove(&id);}
+}
+fn flight_prune(host:&mut dyn ServerHost){
+    let holds:Vec<_>=lock(&FLIGHT_HOLDS).iter().map(|(&id,h)|(id,h.clone())).collect();
+    for (id,h) in holds {
+        let active=lock(&STORMS).contains_key(&id);
+        let valid=active&&host.entity(id).is_some_and(|e|{
+            if e.uuid(host)!=Some(h.owner){return false}
+            let (Some(p),Some(lv))=(e.position(host),e.level(host))else{return false};
+            lv.dimension_id()==h.dim && lv.online_players(host).unwrap_or_default().iter().any(|pl|{
+                !pl.is_spectator(host).unwrap_or(true)&&pl.entity().position(host).is_some_and(|tp|logic::hypot2(tp[0]-p[0],tp[2]-p[2])<=logic::FLIGHT_TRACK_RANGE)
+            })
+        });
+        if !valid{flight_release(host,id);}
+    }
+}
 static BOWELS_TICKET:LazyLock<Mutex<Option<TicketController>>>=LazyLock::new(||Mutex::new(None));
 static BOWELS_HOLDS:LazyLock<Mutex<HashMap<u128,(String,[i32;2])>>>=LazyLock::new(||Mutex::new(HashMap::new()));
 fn bowels_owner_chunk(host:&mut dyn ServerHost,uuid:u128)->Option<[i32;2]>{
@@ -7924,7 +7947,7 @@ fn taint_around(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], stage
     let cx = pos[0].floor() as i32;
     let cy = pos[1].floor() as i32;
     let cz = pos[2].floor() as i32;
-    let gy = lock(&GROUND_CACHE).get(&storm_id).map(|(_, y)| *y).unwrap_or(cy);
+    let gy = lock(&GROUND_CACHE).get(&storm_id).map(|(_, y)| *y).filter(|&y|y>=-64).unwrap_or(cy);
     let scan_top = (cy + 8).min(gy + 20).min(318);
     let scan_bottom = (gy - 30).max(-64);
     for _ in 0..samples {
@@ -8142,6 +8165,7 @@ fn try_altar_summon(host: &mut dyn ServerHost, level: LevelRef, dimension: &str,
     nbt.insert("Attributes".into(), Tag::List(vec![Tag::Compound(attr), Tag::Compound(follow)]));
     let Some(id) = host.summon(dimension, "wither_storm:wither_storm", spawn_pos, nbt) else { return true };
     if let Some(ent) = host.entity(id) {
+        let _ = ent.set_render_bounding_box(host, Some(logic::storm_render_bounds()));
         if let Some(living) = host.living(ent) {
             let _ = living.set_attribute_base(host, "minecraft:max_health", BASE_HEALTH as f64);
             let _ = living.set_health(host, 1.0);
@@ -8836,6 +8860,7 @@ fn adopt_fragments(host: &mut dyn ServerHost) {
             let matching: Vec<_> = lock(&FRAGMENTS).iter().filter(|(id, f)| **id != ent.id() && **f == identity).map(|(&id, _)| id).collect();
             let duplicate = matching.into_iter().any(|id| host.entity(id).is_some());
             if duplicate { let _ = ent.discard(host); continue; }
+            let _ = ent.set_render_bounding_box(host, Some(logic::storm_render_bounds()));
             lock(&FRAGMENTS).insert(ent.id(), identity);
         }
     }
@@ -8877,6 +8902,7 @@ fn ensure_fragments(host: &mut dyn ServerHost) {
             if let Some(id) = host.summon(level.dimension_id(), "wither_storm:wither_storm", at, nbt) {
                 lock(&FRAGMENTS).insert(id, identity);
                 if let Some(ent) = host.entity(id) {
+                    let _ = ent.set_render_bounding_box(host, Some(logic::storm_render_bounds()));
                     if let Some(living) = host.living(ent) {
                         let _ = living.set_attribute_base(host, "minecraft:max_health", FRAGMENT_HEALTH as f64);
                         let _ = living.set_attribute_base(host, "minecraft:armor", 6.0);
@@ -9220,7 +9246,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             shake: 0,
         });
         if let Some(ent_ref) = host.entity(id) {
-            let _ = ent_ref.set_render_bounding_box(host, Some(logic::storm_render_bounds(stage)));
+            let _ = ent_ref.set_render_bounding_box(host, Some(logic::storm_render_bounds()));
             if let Some(living) = host.living(ent_ref) {
                 let _ = living.set_attribute_base(host, "minecraft:armor", armor_for(stage));
                 let _ = living.set_attribute_base(host, "minecraft:attack_damage", 3.5);
