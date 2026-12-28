@@ -1,0 +1,73 @@
+Actual build:     Finished `horizon-wasm` profile [optimized] target(s) in 3m 20s
+Earlier build with unrecognized crate names rejected: 15 extra imports; not delivered.
+Original official SDK contract sources unchanged; generator and frozen contract gate executed before projected wasm compile.
+
+running 43 tests
+test tests::a_sync_packet_extends_lifetime ... ok
+test tests::arena_layout_is_stable_and_legacy_safe ... ok
+test tests::arena_markers_can_replace_only_native_subfloor_or_air ... ok
+test tests::arena_queue_rotates_unloaded_entries_and_retains_done_state ... ok
+test tests::beam_uses_entire_axis_and_respects_obstruction ... ok
+test tests::bomb_does_not_damage_far_away_storm ... ok
+test tests::bomb_is_required_to_cross_phase_five_point_five ... ok
+test tests::bowels_entry_and_return_owner_grace ... ok
+test tests::core_fight_starts_only_on_health_thresholds ... ok
+test tests::core_guard_checkpoint_and_legacy_migration ... ok
+test tests::core_lift_and_guard_ring ... ok
+test tests::core_symbiont_recovery_needs_confirmed_absence_and_death_wins ... ok
+test tests::damage_windows_increase_and_alternate ... ok
+test tests::defender_curve_tracks_warning_strike_and_recovery ... ok
+test tests::defender_damage_routes_once_per_source ... ok
+test tests::defender_part_tags_identify_exact_parent_and_index ... ok
+test tests::defender_sweep_uses_segment_boxes_not_empty_space ... ok
+test tests::defense_mask_persists_without_replaying_old_waves ... ok
+test tests::defense_strike_is_fixed_and_dodgeable ... ok
+test tests::defensive_pulses_and_knockback ... ok
+test tests::dismantled_form_can_resume_after_grace_or_timeout ... ok
+test tests::dismantled_form_descends_without_overshooting_or_rising ... ok
+test tests::fragment_identity_distinguishes_groups_and_roles ... ok
+test tests::fragment_motion_is_bounded_and_seeks_own_side ... ok
+test tests::fragment_spawn_offsets_are_opposed ... ok
+test tests::fuse_checkpoint_round_trip_and_pulses_accelerate ... ok
+test tests::fuse_runs_for_exact_ticks_and_never_underflows ... ok
+test tests::inventory_timer_initializes_and_reaches_ejection_boundary ... ok
+test tests::pearl_charge_duration_respects_quick_charge ... ok
+test tests::pearl_vector_and_swept_entry ... ok
+test tests::planar_distance_is_stable_without_platform_hypot ... ok
+test tests::pull_velocity_does_not_overshoot ... ok
+test tests::safe_repair_dedup_and_air_only ... ok
+test tests::sickness_exposure_incubation_and_health_loss ... ok
+test tests::sickness_range_ignores_height_and_excludes_immune_mobs ... ok
+test tests::sickness_round_trip_cure_and_immunity ... ok
+test tests::startup_resumes_from_saved_health ... ok
+test tests::sym_checkpoint_round_trip_and_reject_invalid ... ok
+test tests::sym_transition_and_owner_isolation ... ok
+test tests::ticket_chunks_bounds ... ok
+test tests::wave_spawn_fallback_is_bounded_and_distinct ... ok
+test tests::layout_two_varies_but_keeps_entry_and_core_clear ... ok
+test tests::layout_three_is_new_only_and_keeps_protected_routes_clear ... ok
+
+test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+ZIP CRC: PASS; entries: 927 ; resources: 917 identical; modified: 0 ; added: 0
+Manifest ID/API/side/capabilities/memory: PASS; version: 1.64.26-preview
+WASM SHA-512: PASS 6c054993376022f3eeded64da5655e30befc75f4228b9ce56af0a798d5b68552ff285852f13f5f1246a6b72edb2d792ec0256f2046e8afc9799b020326615002
+WASM bytes: 19430877
+WASM toolchain: 1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67
+HMOD SHA-256: 33b9fa770f715511fc194772cb6b6a935e43091f18bc819c410ba48e9cc88a10
+{"ok":true,"report":{"api":"0.2","capabilities":["registries"],"game":null,"id":"wither_storm","kind":"mod","requires":[],"sha256":"33b9fa770f715511fc194772cb6b6a935e43091f18bc819c410ba48e9cc88a10","side":"both","signed":false,"size":16238532,"version":"1.64.26-preview","wasm":true}}
+WebAssembly.validate: PASS (both)
+Original imports: 2301 candidate imports: 2300 new imports: 0
+Original horizon exports retained; env.memory present: PASS
+Candidate imports by module: {"env":188,"horizon":2078,"GOT.func":30,"GOT.mem":4}
+Import names and kinds comparison only; exact host wire layouts and runtime NOT tested.
+2cf2a935ed016b5837712532c1ee14cec6f2e6790ca5a527b419aef991ea8027 src/lib.rs
+0b97f6dfd803a1b4ce1777347f917e38f069b07dee55c136b465df9e158f9a36 src/logic.rs
+34ec9baa15a8b98d7fb159e34b562fc7fa1910701be7ff11781b4b73262eb306 src/models.rs
+5b51bdbf82c90454bae98bad86d264e89aa5c50fb364330d5084d2c89bb354f0 src/structures.rs
+16e37ef7ccea97263b32bf480313b03ac497a8b5954b1805c75a61d252f769ee src/symbiont_model.rs
+9148094a35ef4f1842ae70fc8fd3715ca5b93f7a7ff75a4156c49f68ed55adda src/tentacles.rs
+Packaged src/*.rs, manifest, compiler staging byte-for-byte agreement: PASS
+Generated guest profile: PASS; 15 unsupported imports replaced with fail-closed stubs; 32 declared exports
+Excluded calls not used in mod src/lib.rs: PASS
+NCLR/iOS actual runtime: NOT RUN

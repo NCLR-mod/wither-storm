@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "wither_storm"
-version = "1.64.25-preview"
+version = "1.64.26-preview"
 dependencies = [
  "horizon-mod-api",
 ]

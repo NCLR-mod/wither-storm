@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.25-preview"
-description = "凋零风暴 1.64.25-preview：腹腔程序化地形、生成检查点与核心战恢复。"
+version = "1.64.26-preview"
+description = "凋零风暴 1.64.26-preview：NCLR 旧版单人 SDK 加载兼容修复。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "a712e8d6a11ab3fd68dec694ffd64910b2012cec881bc2bec9099c6bc3c44d3b50f7a89be0435e53ff282fc4d3d466e49e8f5103e9185ad77ed64e2858828874"
+sha512 = "6c054993376022f3eeded64da5655e30befc75f4228b9ce56af0a798d5b68552ff285852f13f5f1246a6b72edb2d792ec0256f2046e8afc9799b020326615002"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
