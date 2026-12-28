@@ -491,9 +491,12 @@ fn kept_stage_chunk(i: usize, c: usize) -> Option<KeptModel> {
 fn poly_count_recursive(part: &ModelPart) -> usize {
     part.polygons.len() + part.children().map(|(_, c)| poly_count_recursive(c)).sum::<usize>()
 }
+static STAGE_CHUNK_COUNTS: [OnceLock<usize>; 17] = [const { OnceLock::new() }; 17];
 fn stage_chunk_count(i: usize) -> usize {
-    let total = poly_count_recursive(baked_stage(i));
-    ((total + STAGE_CHUNK_FACES - 1) / STAGE_CHUNK_FACES).max(1).min(STAGE_MAX_CHUNKS)
+    *STAGE_CHUNK_COUNTS[i].get_or_init(|| {
+        let total = poly_count_recursive(baked_stage(i));
+        ((total + STAGE_CHUNK_FACES - 1) / STAGE_CHUNK_FACES).max(1).min(STAGE_MAX_CHUNKS)
+    })
 }
 /// 超限的后期阶段（STAGE5_5 起，均为单 root0 部件）按面数拆成多个 kept_model 分块。
 fn stage_chunk_part(i: usize, c: usize) -> ModelPart {
@@ -589,9 +592,11 @@ fn ensure_kept_for_stages(host: &mut dyn ClientHost) {
     };
     if stages.is_empty() { return; }
 
-    // 阶段切换后释放旧阶段占用的 kept_model，避免累计面数超过引擎每模组 65536 面预算。
+    // A gameplay stage is NOT a mass model index (stages 1..12 use stage-1).
+    let masses: Vec<usize> = stages.iter().filter_map(|&stage| logic::mass_model_index(stage as u8)).collect();
+    // Free only models no active stage needs, including when a fragment is present.
     for old in 0..17usize {
-        if stages.contains(&old) { continue; }
+        if masses.contains(&old) { continue; }
         let has = { let k = lock(&KEPT); (0..STAGE_MAX_CHUNKS).any(|c| k.models[old * STAGE_MAX_CHUNKS + c].is_some()) };
         if !has { continue; }
         for c in 0..STAGE_MAX_CHUNKS {
@@ -615,7 +620,7 @@ fn ensure_kept_for_stages(host: &mut dyn ClientHost) {
 
     let late = stages.iter().any(|&i| i >= 9);
     let mut slots: Vec<usize> = Vec::new();
-    for &i in &stages {
+    for &i in &masses {
         for c in 0..stage_chunk_count(i) { slots.push(i * STAGE_MAX_CHUNKS + c); }
     }
     slots.push(KEPT_HEAD_SLOT);
@@ -1280,7 +1285,7 @@ fn draw_debris_cloud(draw: &mut dyn BlockEntityDrawContext, tick: f32, seed: u32
         for (count, yr, ymin, rmin, rr, sr, smin, smod, pieces, spread, glow, rp) in groups {
             for _ in 0..count {
                 ci += 1;
-                if rp > phase { continue; }
+                if rp > phase || !logic::mobile_debris_sample(ci) { continue; }
                 let b = (seed as u64).wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(ci.wrapping_mul(0xbf58476d1ce4e5b9));
                 let ang0 = hash01(b ^ 0x1111) * 360.0;
                 let vy = ymin + hash01(b ^ 0x2222) * yr;
@@ -1289,7 +1294,7 @@ fn draw_debris_cloud(draw: &mut dyn BlockEntityDrawContext, tick: f32, seed: u32
                 let ang = (ang0 as f64 + tick64 * spd as f64).to_radians();
                 let cx = ang.cos() as f32 * rad;
                 let cz = ang.sin() as f32 * rad;
-                for pi in 0..pieces {
+                for pi in 0..pieces.min(1) {
                     let bp = b ^ (pi as u64).wrapping_mul(0x2545f4914f6cdd1d);
                     let x = cx + (hash01(bp) * 2.0 - 1.0) * spread;
                     let y = vy + (hash01(bp ^ 0x5555) * 2.0 - 1.0) * spread;
@@ -1371,17 +1376,7 @@ fn draw_stage(draw: &mut dyn BlockEntityDrawContext, stage: u8, tick: f32, heads
             _ => (false, false, false), // Hunchback3_x: 全 false
         };
         draw_base(draw, tick, heads, center_h, right_h, left_h, stage <= 5, stage <= 4);
-        let mass_idx: Option<usize> = match stage {
-            1 => Some(0),
-            2 => Some(1),
-            3 => Some(2),
-            4 => Some(3),
-            5 => Some(4),
-            6 => Some(5),
-            7 => Some(6),
-            8 => Some(7),
-            _ => None,
-        };
+        let mass_idx = logic::mass_model_index(stage);
         if let Some(mi) = mass_idx {
             let scale = if stage >= 4 && stage <= 5 { 1.001 } else { 1.0 };
             let rot_x = if stage >= 6 { 20.0 } else { 0.0 };
@@ -1420,17 +1415,7 @@ fn draw_stage(draw: &mut dyn BlockEntityDrawContext, stage: u8, tick: f32, heads
         // 9 destroyer → 10 intermediateEvolvedDestroyer → 11 evolvedDestroyer →
         // 12 intermediateDevourer → 13 dismantled → 14 intermediateEvolvedDevourer →
         // 15 evolvedDevourer → 16 torn。
-        let mass_idx = match stage {
-            9 => 8usize,
-            10 => 9,
-            11 => 10,
-            12 => 11,
-            13 => 13,
-            14 => 14,
-            15 => 15,
-            16 => 16,
-            _ => 16,
-        };
+        let mass_idx = logic::mass_model_index(stage).expect("late stage has mass");
         draw.push();
         draw.scale([10.0, 10.0, 10.0]);
         if !draw_stage_mass_kept(draw, mass_idx) {
@@ -1482,8 +1467,9 @@ fn submit_world_debris_rings(host: &dyn ClientHost, view: &WorldRenderView, draw
         let distance = (dx * dx + dy * dy + dz * dz).sqrt();
         // 原版 AbstractWitherStormRenderer.renderDebrisRings：
         // baseAlpha = clamp((400 - distance) * 0.005, 0.2, 0.5)。
-        let base_alpha = ((400.0 - distance) * 0.005).clamp(0.2, 0.5) * opacity as f64;
-        let mut quads: Vec<WorldQuad> = Vec::with_capacity(1600);
+        let base_alpha = ((400.0 - distance) * 0.005).clamp(0.0, 0.35) * opacity as f64;
+        if base_alpha < 0.01 { continue; }
+        let mut quads: Vec<WorldQuad> = Vec::with_capacity(456);
         for &(segments, bot, top, y, top_y, speed, clockwise, req) in rings.iter() {
             if phase < req { continue; }
             let spin = tick * speed as f64 * if clockwise { 1.0 } else { -1.0 };
@@ -1499,119 +1485,18 @@ fn submit_world_debris_rings(host: &dyn ClientHost, view: &WorldRenderView, draw
                 for gy in 0..4usize {
                     let v0 = gy as f64 / 4.0;
                     let v1 = (gy as f64 + 1.0) / 4.0;
-                    for gx in 0..4usize {
-                        let s = RING_TEX_GRID[gy][gx];
-                        let tex_alpha = (s & 0xFF) as f64 / 255.0;
-                        let a8 = (tex_alpha * base_alpha as f64 * 255.0).round().clamp(0.0, 255.0) as u32;
-                        if a8 < 2 { continue; }
-                        // WorldQuad 没有纹理坐标，每个采样格用原贴图该区域的平均颜色和 alpha。
-                        let color = (a8 << 24) | ((s >> 8) & 0x00FFFFFF);
-                        let corners = [
-                            point(a1, v1), // top-left
-                            point(a1, v0), // bottom-left
-                            point(a2, v0), // bottom-right
-                            point(a2, v1), // top-right
-                        ];
-                        quads.push(WorldQuad::new(corners, color, WorldDepth::Tested));
-                    }
+                    // The old gx loop drew four different colors on the *same*
+                    // quad, causing 4x serialization and excessive alpha overdraw.
+                    let color = logic::ring_band_color(RING_TEX_GRID[gy], base_alpha);
+                    if color >> 24 < 2 { continue; }
+                    let corners = [point(a1, v1), point(a1, v0), point(a2, v0), point(a2, v1)];
+                    quads.push(WorldQuad::new(corners, color, WorldDepth::Tested));
                 }
             }
         }
         if !quads.is_empty() {
             let _ = draw.quads(&quads);
         }
-    }
-}
-
-/// 原版 AbstractWitherStormRenderer.renderTractorBeams + HeadModel.renderTractorBeam：
-/// 从每个头部沿指向目标的射线射出一根横截面渐扩 0.1→5.0（乘 headScale）的紫光柱，
-/// 颜色 ColorSet.DEFAULT.tractorBeamColor=(128,77,204)，起点 alpha=0.5，末端按距离淡出，
-/// 使用原版无贴图半透明 RenderType，对应这里 submit_custom_geometry 的带 alpha WorldQuad。
-fn submit_world_tractor_beams(host: &dyn ClientHost, view: &WorldRenderView, draw: &mut dyn WorldDrawContext) {
-    let storms: Vec<(u32, u8, Option<[f32; 3]>, u8, u8)> = lock(&CLIENT_STORMS).iter()
-        .map(|(id, s)| (*id, s.stage, s.target, s.injured, s.flags)).collect();
-    if storms.is_empty() { return; }
-    let camera = view.camera;
-    let mut quads: Vec<WorldQuad> = Vec::with_capacity(256);
-    for (sid, stage, target, injured, flags) in storms {
-        let phase = STAGE_PHASE[stage.min(16) as usize];
-        if phase <= 1 || flags & 2 != 0 { continue; }
-        let Some(tp) = target else { continue; };
-        let Some(ent) = host.entity(sid) else { continue; };
-        let Some(pos) = ent.position(host) else { continue; };
-        let body_yaw = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
-        let anchors = head_anchors(pos, body_yaw, stage);
-        let single = stage <= 8;
-        let only_main = single || stage == 13;
-        let count = if only_main { 1 } else { 3 };
-        let scale: f64 = if single { if stage <= 3 { 1.0 } else { 0.7 } } else { 3.0 };
-        let cam_dist = ((camera[0]-pos[0]).powi(2) + (camera[1]-pos[1]).powi(2) + (camera[2]-pos[2]).powi(2)).sqrt();
-        // 原版 getDistanceLerp：clamp((distance - 200 * renderDistance) * 0.005, 0, 1)，
-        // 以常见 12 区块视距折算，光束末端 alpha = 0.5 * (1 - distLerp)。
-        let dist_lerp = ((cam_dist - 150.0) * 0.005).clamp(0.0, 1.0);
-        let start_alpha = 0.5f64;
-        let end_alpha = 0.5 * (1.0 - dist_lerp);
-        let rgb = (128u32 << 16) | (77u32 << 8) | 204u32;
-        let tp64 = [tp[0] as f64, tp[1] as f64, tp[2] as f64];
-        for hi in 0..count.min(anchors.len()) {
-            if injured & (1u8 << hi) != 0 { continue; }
-            let anchor = anchors[hi];
-            let v = [tp64[0]-anchor[0], tp64[1]-anchor[1], tp64[2]-anchor[2]];
-            let vl = (v[0]*v[0] + v[1]*v[1] + v[2]*v[2]).sqrt();
-            if vl < 1e-4 { continue; }
-            let dir = [v[0]/vl, v[1]/vl, v[2]/vl];
-            // 实机反馈原版几何在三头阶段（scale=3）末端半径 15 格、长 270 格过大；
-            // 视觉按比例收窄为细光柱（末端半径约 1.4 格、长 144 格），吸块射线逻辑不变。
-            let vis_scale = scale.min(1.6);
-            let max_len = if flags & FRAGMENT_SYNC != 0 { vl.min(FRAGMENT_BEAM_LEN) } else { 90.0 * vis_scale };
-            let start = [anchor[0]+dir[0]*0.5, anchor[1]+dir[1]*0.5, anchor[2]+dir[2]*0.5];
-            let up_ref = if dir[1].abs() > 0.95 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-            let mut side = [
-                dir[1]*up_ref[2] - dir[2]*up_ref[1],
-                dir[2]*up_ref[0] - dir[0]*up_ref[2],
-                dir[0]*up_ref[1] - dir[1]*up_ref[0],
-            ];
-            let sl = (side[0]*side[0] + side[1]*side[1] + side[2]*side[2]).sqrt().max(1e-6);
-            side = [side[0]/sl, side[1]/sl, side[2]/sl];
-            let up2 = [
-                side[1]*dir[2] - side[2]*dir[1],
-                side[2]*dir[0] - side[0]*dir[2],
-                side[0]*dir[1] - side[1]*dir[0],
-            ];
-            let ul = (up2[0]*up2[0] + up2[1]*up2[1] + up2[2]*up2[2]).sqrt().max(1e-6);
-            let up2 = [up2[0]/ul, up2[1]/ul, up2[2]/ul];
-            let start_half = 0.06 * vis_scale;
-            let end_half = 0.9 * vis_scale;
-            let segments = 16usize;
-            for seg in 0..segments {
-                let t0 = seg as f64 / segments as f64;
-                let t1 = (seg as f64 + 1.0) / segments as f64;
-                let a = start_alpha + (end_alpha - start_alpha) * ((t0 + t1) * 0.5);
-                let a8 = (a * 255.0).round().clamp(1.0, 255.0) as u32;
-                let color = (a8 << 24) | rgb;
-                let c0 = [start[0]+dir[0]*max_len*t0, start[1]+dir[1]*max_len*t0, start[2]+dir[2]*max_len*t0];
-                let c1 = [start[0]+dir[0]*max_len*t1, start[1]+dir[1]*max_len*t1, start[2]+dir[2]*max_len*t1];
-                let r0 = start_half + (end_half - start_half) * t0;
-                let r1 = start_half + (end_half - start_half) * t1;
-                let add = |c: [f64; 3], a: [f64; 3], b: [f64; 3], sa: f64, sb: f64| -> [f64; 3] {
-                    [c[0]+a[0]*sa+b[0]*sb, c[1]+a[1]*sa+b[1]*sb, c[2]+a[2]*sa+b[2]*sb]
-                };
-                let faces = [
-                    // +side / -side 面（宽沿 up2）
-                    [add(c0, side, up2, r0, r0), add(c0, side, up2, r0, -r0), add(c1, side, up2, r1, -r1), add(c1, side, up2, r1, r1)],
-                    [add(c0, side, up2, -r0, -r0), add(c0, side, up2, -r0, r0), add(c1, side, up2, -r1, r1), add(c1, side, up2, -r1, -r1)],
-                    // +up2 / -up2 面（宽沿 side）
-                    [add(c0, up2, side, r0, -r0), add(c0, up2, side, r0, r0), add(c1, up2, side, r1, r1), add(c1, up2, side, r1, -r1)],
-                    [add(c0, up2, side, -r0, r0), add(c0, up2, side, -r0, -r0), add(c1, up2, side, -r1, -r1), add(c1, up2, side, -r1, r1)],
-                ];
-                for q in faces {
-                    quads.push(WorldQuad::new(q, color, WorldDepth::Tested));
-                }
-            }
-        }
-    }
-    if !quads.is_empty() {
-        let _ = draw.quads(&quads);
     }
 }
 
@@ -1842,10 +1727,10 @@ impl EntityRenderer for StormRenderer {
         ];
         // 吞噬方块动画：被吃掉的方块化作螺旋碎块被吸进风暴体内；进化时形成一阵大漩涡。
         if state.flags & 32 != 0 {
-            draw_vortex(draw, tick, state.stage >= 9, 0xFFFFFF, if state.stage >= 9 { 18 } else { 10 });
+            draw_vortex(draw, tick, state.stage >= 9, 0xFFFFFF, if state.stage >= 9 { 10 } else { 5 });
         }
         if state.flags & 64 != 0 {
-            draw_vortex(draw, tick * 1.6, state.stage >= 9, 0xFFFFFF, if state.stage >= 9 { 24 } else { 14 });
+            draw_vortex(draw, tick * 1.6, state.stage >= 9, 0xFFFFFF, if state.stage >= 9 { 12 } else { 6 });
         }
         draw_stage(draw, state.stage, tick, &heads, anim_offset, mirror);
         draw.pop();
@@ -2122,7 +2007,7 @@ static PENDING_CONSUMED: LazyLock<Mutex<HashMap<u32, Vec<(u64, u64)>>>> = LazyLo
 /// 被牵引光束/质量吸力拉向风暴，真正到达吸收盒才按原版方块数计入 consumed。
 static CLUSTERS: LazyLock<Mutex<HashMap<u32, (u32, u64, i8)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 /// 展示用方块簇实体上限（进度已即时结算，仅保留少量视觉飞行簇，后期不再刷实体/发包）。
-const MAX_CLUSTER_DISPLAYS: usize = 24;
+const MAX_CLUSTER_DISPLAYS: usize = 12;
 /// 同时在跑的删块任务上限（每个任务候选很多，上限过大只会白占内存与扫描）。
 const MAX_BLOCK_JOBS: usize = 32;
 /// 原版 FlamingWitherSkull / BlueFlamingWitherSkull：记录自造火焰头颅实体用于尾焰、落地镜头震动与冲击音效。
@@ -2197,7 +2082,7 @@ fn eat_cluster_at(
     let base_z = pos[2].floor() as i32;
     // 原版 BlockClusterSource：searchCenter.y = min(levelHeight-1, floor(eyeY+1))
     let center_y = ((pos[1] + 4.0).floor() as i32).min(318);
-    let attempts = if radius > 2.0 { 12u64 } else { 20u64 };
+    let attempts = 6u64; // bounded even when the storm faces unloaded or exhausted terrain
     for attempt in 0..attempts {
         let seed = age.wrapping_mul(6364136223846793005)
             ^ (id as u64).wrapping_mul(1442695040888963407)
@@ -2302,7 +2187,7 @@ fn spawn_cluster_display(
         Tag::String("ws_cluster".into()),
         Tag::String(ctag.as_str().into()),
     ]));
-    nbt.insert("teleport_duration".into(), Tag::Int(0));
+    nbt.insert("teleport_duration".into(), Tag::Int(2));
     // 轻微亮度避免夜晚方块簇全黑看不出被吸走。
     nbt.insert("brightness".into(), Tag::Compound({
         let mut b = Compound::new();
@@ -2409,7 +2294,7 @@ fn queue_large_cluster(
 fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, id: u32, _age: u64, phase: u8) -> u64 {
     // 后期进度倍率已提高，物理删块数相应下降：phase4-5 每 tick 8 块、phase6 每 tick 5 块、phase7 每 tick 4 块，
     // 保持进化速度不变的同时把区块重建/方块更新压力降 50%~75%。
-    let mut budget = if phase >= 7 { 16u32 } else if phase >= 6 { 12u32 } else if phase >= 4 { 8u32 } else { 16u32 };
+    let mut budget = logic::block_job_budget(phase);
     let mut removed_now = 0u64;
     loop {
         let mut finished: Option<BlockJob> = None;
@@ -2427,7 +2312,7 @@ fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, id: u32, _age: u6
                 let Some(key) = level.block(host, bp) else { continue };
                 let name = key.id(host).to_string();
                 if cluster_blacklisted(&name, false) { continue; }
-                let st = level.block_state(host, bp);
+                let st = if job.samples.len() < 3 { level.block_state(host, bp) } else { None };
                 if level.remove_block(host, bp, true) {
                     job.removed += 1;
                     removed_now += 1;
@@ -2436,7 +2321,7 @@ fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, id: u32, _age: u6
                         job.first_state = st;
                         job.first_pos = bp;
                     }
-                    if job.samples.len() < 6 {
+                    if job.samples.len() < 3 {
                         if let Some(st) = st { job.samples.push((bp, st)); }
                     }
                 }
@@ -2477,8 +2362,7 @@ fn spawn_cluster(
     radius: f64,
     small: bool,
 ) -> u64 {
-    let _ = age;
-    let (count, _dist, center, sample) = eat_cluster_at(host, level, pos, id, 0, seq, phase, search, radius, small);
+    let (count, _dist, center, sample) = eat_cluster_at(host, level, pos, id, age, seq, phase, search, radius, small);
     if count > 0 {
         // 原版 BlockClusterEntity.populateWithRadius 在生成簇的当 tick 就真实删除地形方块；
         // block_display 只是视觉飞行（有数量上限），绝不能因为展示簇满了就停止吸收地面方块。
@@ -2584,6 +2468,8 @@ fn beam_pickup_original(
         for c in st.pickup_cd.iter_mut() { *c = c.saturating_sub(1); }
         (st.pickup_cd, st.last_target_pos)
     };
+    // Do not perform raycasts or try terrain candidates against a saturated queue.
+    if lock(&BLOCK_JOBS).len() >= MAX_BLOCK_JOBS || !cds.iter().enumerate().any(|(hi,&cd)| cd == 0 && head_beam_active(stage, hi, injury[hi], dying)) { return 0; }
     let anchors = head_anchors(pos, body_yaw, stage);
     // 优先用主 tick 同步给客户端的同一目标点，确保视觉光柱与取块射线完全重合。
     let target_pt = synced_target.or_else(|| {
@@ -2601,9 +2487,12 @@ fn beam_pickup_original(
     let mut next_cds = cds;
     let mut touched = false;
     let base_rnd = age.wrapping_mul(6364136223846793005) ^ (id as u64).wrapping_mul(1442695040888963407);
-    for hi in 0..anchors.len().min(3) {
-        if !head_beam_active(stage, hi, injury[hi], dying) { continue; }
-        if cds[hi] != 0 { continue; }
+    // One terrain search per tick, rotating priority among eligible heads.
+    let count = anchors.len().min(3);
+    for offset in 0..count {
+        let hi = (age as usize + offset) % count;
+        if !head_beam_active(stage, hi, injury[hi], dying) || cds[hi] != 0 { continue; }
+        if touched { break; }
         touched = true;
         let anchor = anchors[hi];
         let v = [tp[0]-anchor[0], tp[1]-anchor[1], tp[2]-anchor[2]];
@@ -2620,7 +2509,8 @@ fn beam_pickup_original(
         // 命中点附近采样：phase<=3 偏移 ±1；phase>3 偏移 ±2.25（单位球内随机取整）。
         let scatter = if phase <= 3 { 1.0 } else { 2.25 };
         let mut chosen: Option<[i32; 3]> = None;
-        for attempt in 0..40u64 {
+        let mut visited = Vec::with_capacity(10);
+        for attempt in 0..10u64 {
             let s1 = rnd01(rnd ^ attempt.wrapping_mul(0x9e3779b97f4a7c15));
             let s2 = rnd01(rnd.rotate_left(17) ^ attempt.wrapping_mul(0xbf58476d1ce4e5b9));
             let s3 = rnd01(rnd.rotate_left(33) ^ attempt.wrapping_mul(0x94d049bb133111eb));
@@ -2635,6 +2525,8 @@ fn beam_pickup_original(
                  (sr*th.sin()*scatter * s3.sqrt()).round() as i32]
             };
             let cand = [base[0]+off[0], base[1]+off[1], base[2]+off[2]];
+            if visited.contains(&cand) { continue; }
+            visited.push(cand);
             if cand[1] <= -63 || cand[1] >= 319 { continue; }
             if !level.is_loaded(host, cand) { continue; }
             let Some(key) = level.block(host, cand) else { continue };
@@ -4829,7 +4721,7 @@ impl Hooks for WitherStormMod {
         lock(&PENDING_BLASTS).clear();
         lock(&FRAGMENTS).clear();lock(&VICTORY_HISTORY).clear();
         lock(&STORMS).clear();lock(&GROUND_CACHE).clear();lock(&CLUSTERS).clear();
-        lock(&BLOCK_JOBS).clear();lock(&PENDING_CONSUMED).clear();lock(&HELD_ITEMS).clear();
+        lock(&BLOCK_JOBS).clear();lock(&FLUID_JOBS).clear();lock(&PENDING_CONSUMED).clear();lock(&HELD_ITEMS).clear();
         ADOPT_PLAYER_SEEN.store(false,std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -4843,7 +4735,8 @@ impl Hooks for WitherStormMod {
 
     fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
         submit_world_debris_rings(host, &event.view, event.draw);
-        submit_world_tractor_beams(host, &event.view, event.draw);
+        // Mobile: never submit the opaque-looking full tractor columns. The server
+        // raycasts, block pickup, pull velocity, damage and head injuries are unchanged.
     }
 
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {
@@ -5782,6 +5675,7 @@ impl Hooks for WitherStormMod {
                 lock(&CLUSTERS).remove(&cid);
             }
             lock(&BLOCK_JOBS).retain(|j| alive_ids.contains(&j.id));
+            lock(&FLUID_JOBS).retain(|id,_| alive_ids.contains(id));
         }
         // Only remove this mod's orphan displays; never cancel vanilla display loads.
         if now % 200 == 0 {
@@ -5914,6 +5808,7 @@ impl Hooks for WitherStormMod {
         let ids: Vec<u32> = lock(&STORMS).keys().copied().collect();
         for id in ids {
             let Some(ent) = host.entity(id) else {
+                lock(&FLUID_JOBS).remove(&id);
                 let bar_id = lock(&STORMS).remove(&id).map(|s| s.bar_id);
                 if let Some(bar_id) = bar_id {
                     if let Some(bar) = host.boss_bar(&bar_id) { let _ = bar.remove(host); }
@@ -5921,13 +5816,12 @@ impl Hooks for WitherStormMod {
                 lock(&CLIENT_STORMS).remove(&id);
                 continue;
             };
-            // 原版 WitherStormEntity 构造器设 noCulling=true，AbstractWitherStormRenderer.shouldRender
-            // 对该实体直接返回 true。这里用无限渲染剔除盒让引擎旁路视锥/遮挡剔除，
-            // 避免稍微转动视角风暴整只消失（渲染盒覆盖仅会话有效，需每 tick 补写）。
-            let _ = ent.set_render_bounding_box(host, Some([
-                [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
-                [f64::INFINITY, f64::INFINITY, f64::INFINITY],
-            ]));
+            // Session-only finite bounds allow the host to cull off-camera bodies.
+            // Refresh at a low cadence for evolving or newly loaded entities.
+            if now % 20 == 0 {
+                let stage = lock(&STORMS).get(&id).map(|st| st.stage).unwrap_or(0);
+                let _ = ent.set_render_bounding_box(host, Some(logic::storm_render_bounds(stage)));
+            }
             let pos = ent.position(host);
             let level = ent.level(host);
 
@@ -6596,9 +6490,12 @@ impl Hooks for WitherStormMod {
                         bowels_tick(host, level, pos, stage, id);
                     }
                     // 原版 phase>3 牵引光束会从地表/水体中抽水抽岩浆（每 5 tick 处理一次）。
-                    if stage >= 9 && age % 40 == 0 {
-                        let yaw = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
-                        remove_fluid_from_look(host, level, pos, yaw, stage, age);
+                    if stage >= 9 {
+                        if age % 40 == 0 && !lock(&FLUID_JOBS).contains_key(&id) {
+                            let yaw = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
+                            queue_fluid_from_look(host, level, id, pos, yaw, stage, age);
+                        }
+                        tick_fluid_job(host, level, id);
                     }
                     if age % 100 == 0 {
                         play_sound(host, level, "wither_storm:wither_storm_ambient", [pos[0], pos[1] + 10.0, pos[2]], 3.0, 0.55);
@@ -7340,66 +7237,52 @@ fn tick_sickness(host:&mut dyn ServerHost,now:u64){
 /// 播放原版触手尖刺音效与粒子（每 2 秒最多一次，按阶段决定范围与伤害）。
 /// 原版 WitherStormEntity.removeFluidFromLook：phase>3 时每根激活的光束沿视线命中方块/流体后，
 /// 在命中点 13×13×13 内清掉水/岩浆（仅 y>63 的原版 tractorBeamFluidRemovalHeight 默认值）。
-fn remove_fluid_from_look(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], body_yaw: f64, stage: u8, age: u64) {
+// Keep the original 9^3 search volume but amortize host calls and block writes.
+struct FluidJob { center: [i32;3], cursor: usize, air: BlockState }
+static FLUID_JOBS: LazyLock<Mutex<HashMap<u32, FluidJob>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn queue_fluid_from_look(host: &mut dyn ServerHost, level: LevelRef, id: u32, pos: [f64; 3], body_yaw: f64, stage: u8, age: u64) {
     let anchors = head_anchors(pos, body_yaw, stage);
-    let players: Vec<[f64; 3]> = level.online_players(host).unwrap_or_default().iter()
-        .filter_map(|p| p.entity().position(host)).collect();
-    let mut air_state: Option<BlockState> = None;
-    // 每 20 tick 只处理一个头；射线落点不是水/岩浆时直接返回，避免对着陆地白扫 13³ 方块。
     let pick = ((age / 40) as usize) % anchors.len().max(1);
-    for a in anchors.iter().skip(pick).take(1) {
-        let mut best_d = f64::MAX;
-        let mut tp: Option<[f64; 3]> = None;
-        for pp in &players {
-            let d2 = (pp[0]-a[0]).powi(2) + (pp[1]+1.0-a[1]).powi(2) + (pp[2]-a[2]).powi(2);
-            if d2 < best_d { best_d = d2; tp = Some([pp[0], pp[1] + 1.0, pp[2]]); }
-        }
-        let Some(tp) = tp else { continue };
-        let v = [tp[0]-a[0], tp[1]-a[1], tp[2]-a[2]];
-        let l = (v[0]*v[0]+v[1]*v[1]+v[2]*v[2]).sqrt();
-        if l < 1e-4 { continue; }
-        let end = [a[0] + v[0]/l*200.0, a[1] + v[1]/l*200.0, a[2] + v[2]/l*200.0];
-        let Some(hit) = level.clip(host, *a, end, ClipBlock::Collider, ClipFluid::Any) else { continue };
-        if hit.miss { continue; }
-        let hp = hit.block;
-        if hp[1] <= 63 { continue; }
-        let hit_is_fluid = level.block(host, hp).map(|k| {
-            let n = k.id(host);
-            n == "minecraft:water" || n == "minecraft:lava" || n.contains("water")
-        }).unwrap_or(false);
-        if !hit_is_fluid { continue; }
-        if air_state.is_none() {
-            let mut sy = hp[1] + 20;
-            while sy < 319 {
-                if let Some(k) = level.block(host, [hp[0], sy, hp[2]]) {
-                    if k.id(host).ends_with("air") {
-                        air_state = level.block_state(host, [hp[0], sy, hp[2]]);
-                        break;
-                    }
-                }
-                sy += 4;
-            }
-            if air_state.is_none() {
-                air_state = level.block_state(host, [hp[0], hp[1] + 100, hp[2]]);
-            }
-        }
-        let Some(air) = air_state else { continue };
-        let air_key = level.block(host, [hp[0], hp[1] + 100, hp[2]]).map(|k| k.id(host)).unwrap_or_default();
-        let _ = air_key;
-        for dx in -4..=4i32 {
-            for dy in -4..=4i32 {
-                for dz in -4..=4i32 {
-                    let p = [hp[0] + dx, hp[1] + dy, hp[2] + dz];
-                    if let Some(k) = level.block(host, p) {
-                        let n = k.id(host);
-                        if n == "minecraft:water" || n == "minecraft:lava" {
-                            let _ = level.set_block(host, p, air, BlockUpdateFlags::CLIENTS | BlockUpdateFlags::NEIGHBORS);
-                        }
-                    }
-                }
-            }
+    let Some(&a) = anchors.get(pick) else { return };
+    let injuries = lock(&STORMS).get(&id).map(|st| st.head_injury).unwrap_or([0;3]);
+    if !head_beam_active(stage, pick, injuries[pick], false) { return; }
+    let target = level.online_players(host).unwrap_or_default().iter()
+        .filter(|p| !p.is_creative(host).unwrap_or(true) && !p.is_spectator(host).unwrap_or(true))
+        .filter_map(|p| p.entity().position(host).map(|p| [p[0],p[1]+1.0,p[2]]))
+        .min_by(|p,q| logic::distance_sq(*p,a).total_cmp(&logic::distance_sq(*q,a)));
+    let Some(tp) = target else { return };
+    let Some(beam) = logic::Beam::toward(a,tp,200.0) else { return };
+    let Some(hit) = level.clip(host,a,beam.endpoint(),ClipBlock::Collider,ClipFluid::Any) else { return };
+    if hit.miss || hit.world_border || hit.block[1] <= 63 || !level.is_loaded(host,hit.block) { return; }
+    let hp = hit.block;
+    if !level.block(host,hp).map(|k| matches!(k.id(host).as_str(),"minecraft:water" | "minecraft:lava")).unwrap_or(false) { return; }
+    // Never substitute an arbitrary non-air block when draining fluid.
+    let Some(air) = (hp[1]+4..319).step_by(8).take(16).find_map(|y| {
+        let bp = [hp[0],y,hp[2]];
+        if !level.is_loaded(host,bp) { return None; }
+        let key = level.block(host,bp)?;
+        if !matches!(key.id(host).as_str(),"minecraft:air" | "minecraft:cave_air" | "minecraft:void_air") { return None; }
+        level.block_state(host,bp)
+    }) else { return; };
+    lock(&FLUID_JOBS).insert(id,FluidJob{center:hp,cursor:0,air});
+}
+
+fn tick_fluid_job(host: &mut dyn ServerHost, level: LevelRef, id: u32) {
+    let Some(mut job) = lock(&FLUID_JOBS).remove(&id) else { return };
+    let mut writes = 0;
+    for _ in 0..24 {
+        if writes >= 4 { break; }
+        let Some(off) = logic::fluid_offset(job.cursor) else { return };
+        job.cursor += 1;
+        let p = std::array::from_fn(|i| job.center[i] + off[i]);
+        if p[1] <= 63 || p[1] >= 319 || !level.is_loaded(host,p) { continue; }
+        if level.block(host,p).map(|k| matches!(k.id(host).as_str(),"minecraft:water" | "minecraft:lava")).unwrap_or(false) {
+            writes += 1;
+            let _ = level.set_block(host,p,job.air,BlockUpdateFlags::CLIENTS | BlockUpdateFlags::NEIGHBORS);
         }
     }
+    if job.cursor < 729 { lock(&FLUID_JOBS).insert(id,job); }
 }
 
 fn tentacle_lash(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], storm: EntityRef, stage: u8) {
@@ -9337,10 +9220,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             shake: 0,
         });
         if let Some(ent_ref) = host.entity(id) {
-            let _ = ent_ref.set_render_bounding_box(host, Some([
-                [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
-                [f64::INFINITY, f64::INFINITY, f64::INFINITY],
-            ]));
+            let _ = ent_ref.set_render_bounding_box(host, Some(logic::storm_render_bounds(stage)));
             if let Some(living) = host.living(ent_ref) {
                 let _ = living.set_attribute_base(host, "minecraft:armor", armor_for(stage));
                 let _ = living.set_attribute_base(host, "minecraft:attack_damage", 3.5);

@@ -985,3 +985,79 @@ mod tests {
         assert!(!stale_sync(101,99));
     }
 }
+
+// Rendering and mobile work budgets; keep the existing gameplay stage and saved tags.
+pub fn mass_model_index(stage: u8) -> Option<usize> {
+    match stage.min(16) {
+        0 => None,
+        1..=12 => Some(stage as usize - 1),
+        s => Some(s as usize),
+    }
+}
+
+pub fn ring_band_color(samples: [u32; 4], opacity: f64) -> u32 {
+    let mut alpha = 0u32;
+    let mut rgb = [0u32;3];
+    for sample in samples {
+        let a = sample & 0xff;
+        alpha += a;
+        for (i, shift) in [24,16,8].into_iter().enumerate() {
+            rgb[i] += ((sample >> shift)&0xff) * a;
+        }
+    }
+    if alpha == 0 { return 0; }
+    let a = ((alpha as f64 / 4.0) * opacity.clamp(0.0,1.0)).round() as u32;
+    (a << 24) | ((rgb[0]/alpha)<<16) | ((rgb[1]/alpha)<<8) | (rgb[2]/alpha)
+}
+
+pub fn mobile_debris_sample(index: u64) -> bool { index % 3 == 1 }
+
+pub fn storm_render_bounds(stage: u8) -> [[f64;3];2] {
+    let r = if stage >= 9 { 220.0 } else { 80.0 };
+    [[-r,-r,-r],[r,r,r]]
+}
+
+pub fn block_job_budget(phase: u8) -> u32 {
+    if phase >= 4 { 4 } else { 6 }
+}
+
+#[cfg(test)]
+mod mobile_perf_tests {
+    use super::*;
+    #[test]
+    fn cache_model_mapping_matches_all_render_stages() {
+        let expected = [None,Some(0),Some(1),Some(2),Some(3),Some(4),Some(5),Some(6),Some(7),Some(8),Some(9),Some(10),Some(11),Some(13),Some(14),Some(15),Some(16)];
+        for (stage, index) in expected.into_iter().enumerate() {
+            assert_eq!(mass_model_index(stage as u8), index);
+        }
+        assert_eq!(mass_model_index(255),Some(16));
+    }
+    #[test]
+    fn ring_samples_are_averaged_not_composited_as_four_layers() {
+        assert_eq!(ring_band_color([0x804DCC80;4],0.25),0x20804DCC);
+        assert_eq!(ring_band_color([0xff0000ff,0x00000000,0x00000000,0x00000000],1.0),0x40ff0000);
+        assert_eq!(ring_band_color([0;4],1.0),0);
+    }
+    #[test]
+    fn stable_debris_density_and_finite_bounds() {
+        assert_eq!((1..=100).filter(|&i| mobile_debris_sample(i)).count(),34);
+        for stage in 0..=16 {
+            let b=storm_render_bounds(stage);
+            assert!(b.iter().flatten().all(|v| v.is_finite()));
+            assert!(b[0][0] < -30.0 && b[1][0]>30.0);
+        }
+    }
+}
+
+pub fn fluid_offset(index: usize) -> Option<[i32;3]> {
+    if index >= 729 { return None; }
+    Some([(index/81) as i32-4, (index/9%9) as i32-4, (index%9) as i32-4])
+}
+#[cfg(test)]
+#[test]
+fn fluid_queue_covers_volume_without_duplicates() {
+    let cells: std::collections::HashSet<_> = (0..729).map(|i| fluid_offset(i).unwrap()).collect();
+    assert_eq!(cells.len(),729);
+    assert!(cells.contains(&[0,0,0]) && cells.contains(&[-4,-4,-4]) && cells.contains(&[4,4,4]));
+    assert_eq!(fluid_offset(729),None);
+}

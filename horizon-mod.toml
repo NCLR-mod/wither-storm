@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.27-preview"
-description = "凋零风暴 1.64.27-preview：单人最终战崩解、胜利检查点与分体退场。"
+version = "1.64.28-preview"
+description = "凋零风暴 1.64.28-preview：iOS 性能修复、隐藏遮挡光柱、保留牵引玩法。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "252d1bd93ceac9e4af386e123f4503888d9138b30ff5f83750dfb65919224b3a5792ee10a1cad813d6962e4f2a5bf2dcd41e8692674572adf3d64128e94f9cf5"
+sha512 = "9a99c8e5b940b10f240cc93181f254a4f87120adeeae4a9675be5a4a58a7ce9526d7ffbe99ce137e199fcf05a724fc70a18018b5802bfb9282ad74dd1ce4a1aa"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
