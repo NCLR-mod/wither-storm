@@ -85,6 +85,36 @@ pub fn core_guard_position(slot:u8)->Option<[f64;3]>{
     Some([8.5+a.cos()*11.0,128.0,8.5+a.sin()*11.0])
 }
 pub fn core_owner_tag(uuid:u128)->String{format!("ws_core_owner_{uuid:032x}")}
+/// A small entry region around the existing main-head anchor, not the whole body.
+pub fn bowels_entry_near(anchor:[f64;3],p:[f64;3])->bool{
+    in_range(anchor,p,4.5)
+}
+pub fn pearl_entry_confirmed(impact:[f64;3],position:[f64;3],now:u64,expires:u64)->bool{
+    now<=expires&&in_range(impact,position,5.5)
+}
+/// Return only after the owning encounter is defeated or has been absent for a grace period.
+pub fn bowels_should_return(released:bool,owner_loaded:bool,missing_ticks:u64)->bool{
+    released||(!owner_loaded&&missing_ticks>=200)
+}
+/// Telegraph and sweep pulses for the existing defensive arena.
+pub fn core_defense_pulse(wave:u8,ready:bool,now:u64)->u8{
+    if ready||!(1..=2).contains(&wave){return 0}
+    let cycle=if wave==1{100}else{80};
+    match now%cycle{0=>1,15=>2,_=>0}
+}
+pub fn core_defense_push(center:[f64;3],p:[f64;3])->Option<[f64;3]>{
+    if !center.iter().chain(p.iter()).all(|v|v.is_finite()){return None}
+    let dx=p[0]-center[0];let dz=p[2]-center[2];let d=dx.hypot(dz);
+    if d>7.0||p[1]<center[1]-8.0||p[1]>center[1]+5.0{return None}
+    if d<0.001{Some([0.9,0.42,0.0])}else{Some([dx/d*0.9,0.42,dz/d*0.9])}
+}
+/// Inspect at most the original bounded queue length; refused work rotates instead of blocking.
+pub fn bounded_retry_queue<T>(queue:&mut std::collections::VecDeque<T>,budget:usize,mut accept:impl FnMut(&T)->bool){
+    for _ in 0..budget.min(queue.len()){
+        let Some(item)=queue.pop_front()else{break};
+        if !accept(&item){queue.push_back(item);}
+    }
+}
 pub fn startup_age(hp: f32, base: f32, ticks: u64) -> u64 {
     (((hp - 1.0) / (base - 1.0)).clamp(0.0, 1.0) * ticks as f32).round() as u64
 }
@@ -406,6 +436,35 @@ mod tests {
         assert_eq!(core_next_height(141.1,141.,true),141.);
         assert!(core_guard_position(3).is_none());
         for i in 0..3{let p=core_guard_position(i).unwrap();assert!(((p[0]-8.5).hypot(p[2]-8.5)-11.).abs()<1e-9);}
+    }
+    #[test] fn bowels_entry_and_return_owner_grace(){
+        assert!(bowels_entry_near([0.;3],[4.5,0.,0.]));
+        assert!(!bowels_entry_near([0.;3],[0.,20.,0.]));
+        assert!(!bowels_entry_near([0.;3],[f64::NAN,0.,0.]));
+        assert!(pearl_entry_confirmed([0.;3],[5.,0.,0.],12,12));
+        assert!(!pearl_entry_confirmed([0.;3],[5.,0.,0.],13,12));
+        assert!(!bowels_should_return(false,false,199));
+        assert!(bowels_should_return(false,false,200));
+        assert!(!bowels_should_return(false,true,1000));
+        assert!(bowels_should_return(true,true,0));
+    }
+    #[test] fn defensive_pulses_and_knockback(){
+        assert_eq!(core_defense_pulse(1,false,100),1);
+        assert_eq!(core_defense_pulse(2,false,95),2);
+        assert_eq!(core_defense_pulse(2,true,95),0);
+        assert_eq!(core_defense_pulse(3,false,95),0);
+        assert_eq!(core_defense_push([0.;3],[3.,0.,0.]),Some([0.9,0.42,0.]));
+        assert!(core_defense_push([0.;3],[8.,0.,0.]).is_none());
+        assert!(core_defense_push([0.;3],[0.,-9.,0.]).is_none());
+    }
+    #[test] fn arena_queue_rotates_unloaded_entries_and_retains_done_state(){
+        let mut q=std::collections::VecDeque::from([1,2,3,4]);
+        let mut processed=vec![];
+        bounded_retry_queue(&mut q,3,|n|{if *n==1{return false}processed.push(*n);true});
+        assert_eq!(processed,vec![2,3]);assert_eq!(q,std::collections::VecDeque::from([4,1]));
+        bounded_retry_queue(&mut q,10,|n|{processed.push(*n);true});
+        assert!(q.is_empty());assert_eq!(processed,vec![2,3,4,1]);
+        bounded_retry_queue(&mut q,10,|_|panic!("completed queue was reprocessed"));
     }
     #[test] fn a_sync_packet_extends_lifetime() {
         assert!(!stale_sync(100,0));
