@@ -2827,6 +2827,43 @@ struct SymbiontState {
     added_bar_players: u64,
 }
 
+impl SymbiontState {
+    fn checkpoint(&self) -> logic::SymCheckpoint {
+        logic::SymCheckpoint { stage:self.stage,stage_ticks:self.stage_ticks,spells_used:self.spells_used,
+            spell_cd:self.spell_cd,casting:self.casting,cast_left:self.cast_left,
+            summon_cd:self.summon_cd,summon_left:self.summon_left,half_limit:self.half_limit }
+    }
+    fn restore(&mut self,c:logic::SymCheckpoint) {
+        self.stage=c.stage;self.stage_ticks=c.stage_ticks;self.spells_used=c.spells_used;
+        self.spell_cd=c.spell_cd;self.casting=c.casting;self.cast_left=c.cast_left;
+        self.summon_cd=c.summon_cd;self.summon_left=c.summon_left;self.half_limit=c.half_limit;
+    }
+}
+const SYM_CHECKPOINT_TAG: &str = "ws_symstate_";
+fn sym_save_checkpoint(host:&mut dyn ServerHost,ent:EntityRef,st:&SymbiontState) {
+    let tag=format!("{SYM_CHECKPOINT_TAG}{}",st.checkpoint().encode());
+    let Some(tags)=ent.tags(host) else{return};
+    if !tags.iter().any(|t|t==&tag) && !ent.add_tag(host,&tag){return}
+    for old in tags.iter().filter(|t| t.starts_with(SYM_CHECKPOINT_TAG)&&*t!=&tag) {
+        let _=ent.remove_tag(host,old);
+    }
+}
+fn sym_parent_uuid(tags:&[String])->Option<u128>{
+    tags.iter().find_map(|t|t.strip_prefix("ws_sym_parent_").and_then(|v|u128::from_str_radix(v,16).ok()))
+}
+fn sym_parent_id(host:&mut dyn ServerHost,tags:&[String],storm_ids:&[u32])->u32 {
+    // Never fall back to a recycled numeric ID when a stable UUID is known.
+    if let Some(uuid)=sym_parent_uuid(tags){
+        return storm_ids.iter().copied().find(|id|host.entity(*id).and_then(|e|e.uuid(host))==Some(uuid)).unwrap_or(0)
+    }
+    tags.iter().find_map(|t|t.strip_prefix("ws_parent_").and_then(|v|v.parse::<u32>().ok()))
+        .filter(|id|storm_ids.contains(id)).unwrap_or(0)
+}
+fn sym_player_eligible(host:&mut dyn ServerHost,p:PlayerRef,level:LevelRef)->bool{
+    !p.is_creative(host).unwrap_or(true) && !p.is_spectator(host).unwrap_or(true)
+        && p.entity().level(host).map(|l|l.dimension_id()==level.dimension_id()).unwrap_or(false)
+}
+
 static SYMBIONTS: LazyLock<Mutex<HashMap<u32, SymbiontState>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static SUM_NEXT_CHECK: LazyLock<Mutex<HashMap<u32, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -2834,6 +2871,7 @@ fn sym_nearest_player(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3],
     let dim = level.dimension_id().to_string();
     let mut best: Option<(u32, [f64; 3], f64)> = None;
     for p in level.online_players(host).unwrap_or_default() {
+        if !sym_player_eligible(host,p,level) { continue; }
         let pe = p.entity();
         let Some(pp) = pe.position(host) else { continue };
         if pe.level(host).map(|l| l.dimension_id().to_string() != dim).unwrap_or(true) { continue; }
@@ -2888,6 +2926,9 @@ fn spawn_symbiont(
     nbt.insert("Invulnerable".into(), Tag::Byte(1));
     let mut tags = vec![Tag::String("ws_symbiont".into())];
     if storm_id != 0 { let pt = format!("ws_parent_{storm_id}"); tags.push(Tag::String(pt.as_str().into())); }
+    if let Some(uuid)=host.entity(storm_id).and_then(|e|e.uuid(host)) {
+        tags.push(Tag::String(format!("ws_sym_parent_{uuid:032x}").as_str().into()));
+    }
     if non_boss { tags.push(Tag::String("ws_symbiont_nb".into())); }
     if rush { tags.push(Tag::String("ws_symbiont_rush".into())); }
     nbt.insert("Tags".into(), Tag::List(tags));
@@ -2913,6 +2954,7 @@ fn spawn_symbiont(
         half_limit: !non_boss, bar_id, last_hp: max_hp,
         summon_cd: 0, summon_left: 0, ambient_cd: 50 + (seed % 80) as u16, added_bar_players: 0,
     };
+    if let Some(e)=host.entity(sid){sym_save_checkpoint(host,e,&st);}
     lock(&SYMBIONTS).insert(sid, st);
     play_sound(host, level, "wither_storm:withered_symbiont_spawn", [pos[0], pos[1] + 1.5, pos[2]], 2.5, if non_boss { 1.15 } else { 0.9 });
     send_particles(host, level, 1, [pos[0], pos[1] + 1.5, pos[2]], [0.8, 1.2, 0.8], 0.25, 30);
@@ -2953,7 +2995,9 @@ fn cast_symbiont_spell(
     let Some(boss) = host.entity(sid) else { return };
     let Some(bpos) = boss.position(host) else { return };
     let dim = level.dimension_id().to_string();
-    let tinfo = target_id.and_then(|tid| host.entity(tid).and_then(|t| t.position(host).map(|p| (tid, p))));
+    let tinfo = level.online_players(host).unwrap_or_default().into_iter()
+        .find(|p|Some(p.entity().id())==target_id && sym_player_eligible(host,*p,level))
+        .and_then(|p|p.entity().position(host).filter(|pos|logic::in_range(bpos,*pos,45.0)).map(|pos|(p.entity().id(),pos)));
     let target = tinfo.or_else(|| sym_nearest_player(host, level, bpos, 45.0));
     let eye = [bpos[0], bpos[1] + 2.0 * 1.8, bpos[2]];
     let Some((tid, tpos)) = target else { return };
@@ -3024,8 +3068,9 @@ fn cast_symbiont_spell(
         }
         SPELL_THROW => {
             let players: Vec<(u32, [f64; 3])> = level.online_players(host).unwrap_or_default().iter().filter_map(|p| {
+                if !sym_player_eligible(host,*p,level) { return None; }
                 let e = p.entity(); let pp = e.position(host)?;
-                let d2 = (pp[0]-bpos[0]).powi(2) + (pp[2]-bpos[2]).powi(2);
+                let d2 = (pp[0]-bpos[0]).powi(2) + (pp[1]-bpos[1]).powi(2) + (pp[2]-bpos[2]).powi(2);
                 if d2 < 12.0 * 12.0 { Some((e.id(), pp)) } else { None }
             }).collect();
             for (pid, pp) in players {
@@ -3049,6 +3094,7 @@ fn cast_symbiont_spell(
         }
         SPELL_PULSE => {
             let players: Vec<(u32, [f64; 3])> = level.online_players(host).unwrap_or_default().iter().filter_map(|p| {
+                if !sym_player_eligible(host,*p,level) { return None; }
                 let e = p.entity(); let pp = e.position(host)?;
                 if (pp[0]-bpos[0]).powi(2)+(pp[1]-bpos[1]).powi(2)+(pp[2]-bpos[2]).powi(2) < 10.0*10.0 { Some((e.id(), pp)) } else { None }
             }).collect();
@@ -3071,16 +3117,17 @@ fn sym_summon_adds(host: &mut dyn ServerHost, level: LevelRef, sid: u32, storm_i
     let Some(boss) = host.entity(sid) else { return };
     let Some(pos) = boss.position(host) else { return };
     let dim = level.dimension_id().to_string();
-    let existing = level.all_entities(host).map(|ents| ents.iter().filter(|e| {
-        e.tags(host).map(|t| t.iter().any(|x| x == "ws_symbiont_add")).unwrap_or(false)
-    }).count()).unwrap_or(0);
+    let Some(uuid)=boss.uuid(host) else{return};
+    let owner=logic::sym_owner_tag(uuid);
+    let Some(ents)=level.all_entities(host) else{return};
+    let existing=ents.iter().filter(|e|e.tags(host).map(|t|t.iter().any(|x|x==&owner)).unwrap_or(false)).count();
     if existing >= 8 { return; }
     let n = existing as u64;
     let kind = ["minecraft:zombie", "minecraft:skeleton", "minecraft:spider"][(n as usize) % 3];
     let a = n as f64 * 2.1 + 0.6;
     let sp = [pos[0] + a.cos() * 4.0, pos[1], pos[2] + a.sin() * 4.0];
     let mut nbt = Compound::new();
-    let mut tags = vec![Tag::String("ws_symbiont_add".into())];
+    let mut tags = vec![Tag::String("ws_symbiont_add".into()),Tag::String(owner.as_str().into())];
     if storm_id != 0 { let pt = format!("ws_parent_{storm_id}"); tags.push(Tag::String(pt.as_str().into())); }
     nbt.insert("Tags".into(), Tag::List(tags));
     nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
@@ -3138,7 +3185,13 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
         }
     }
     let target = sym_nearest_player(host, level, pos, 45.0);
-    st.target_id = target.map(|(tid, _)| tid);
+    // Keep an eligible target through a cast; do not credit a spell with no eligible target.
+    st.target_id = if st.casting!=0 {
+        st.target_id.filter(|tid|level.online_players(host).unwrap_or_default().into_iter()
+            .any(|p|p.entity().id()==*tid&&sym_player_eligible(host,p,level)
+                &&p.entity().position(host).map(|q|logic::in_range(pos,q,45.0)).unwrap_or(false)))
+            .or_else(||target.map(|(tid,_)|tid))
+    } else {target.map(|(tid,_)|tid)};
 
     // 环境音
     st.ambient_cd = st.ambient_cd.saturating_sub(1);
@@ -3155,7 +3208,8 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
             // PulseSpell 的保护期：施法期间持续推开 6 格内实体。
             if st.casting == SPELL_PULSE && st.cast_left > 0 && now % 2 == 0 {
                 let players: Vec<(u32, [f64; 3])> = level.online_players(host).unwrap_or_default().iter().filter_map(|p| {
-                    let e = p.entity(); let pp = e.position(host)?;
+                    if !sym_player_eligible(host,*p,level) { return None; }
+                let e = p.entity(); let pp = e.position(host)?;
                     let d2 = (pp[0]-pos[0]).powi(2)+(pp[1]-pos[1]).powi(2)+(pp[2]-pos[2]).powi(2);
                     if d2 < 6.0*6.0 { Some((e.id(), pp)) } else { None }
                 }).collect();
@@ -3170,8 +3224,11 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
             if st.cast_left == 0 {
                 let spell = st.casting;
                 st.casting = 0;
+                if st.target_id.is_none() {
+                    st.spell_cd=20;
+                } else {
                 cast_symbiont_spell(host, level, sid, spell, st.target_id);
-                st.spells_used = st.spells_used.saturating_add(1);
+                st.spells_used = st.spells_used.saturating_add(1).min(6);
                 // 原版 setAndCastSpell：施法后若血量已到半血以下，解除半血锁（非最终波 Boss 模式）。
                 if st.half_limit && hp <= max_hp * 0.5 {
                     st.half_limit = false;
@@ -3179,6 +3236,7 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
                 let r = rnd64(now ^ (sid as u64).wrapping_mul(0x51ed));
                 st.spell_cd = if st.rush { 100 + (r % 100) as u16 } else { 200 + (r % 200) as u16 };
                 play_sound(host, level, "wither_storm:withered_symbiont_cast_spell", [pos[0], pos[1]+2.0, pos[2]], 2.5, 1.0);
+                }
             }
         } else if st.spell_cd == 0 && target.is_some() {
             let r = rnd64(now.wrapping_mul(3) ^ (sid as u64).wrapping_mul(0x9e37));
@@ -3188,7 +3246,7 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
             play_sound(host, level, "wither_storm:withered_symbiont_prepare_spell", [pos[0], pos[1]+2.0, pos[2]], 2.5, 1.0);
         }
         // 六次法术后进入召唤/易伤循环
-        if st.casting == 0 && st.spells_used > 6 {
+        if logic::sym_should_transition(st.spells_used,st.casting) {
             if st.non_boss {
                 st.stage = 2; st.stage_ticks = 0;
                 st.half_limit = false;
@@ -3197,7 +3255,7 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
                 st.stage = 1; st.stage_ticks = 0; st.summon_left = 4; st.summon_cd = 0;
             }
         }
-        if now % 20 == 0 { let _ = ent.set_invulnerable(host, true); }
+        if st.stage != 2 && now % 20 == 0 { let _ = ent.set_invulnerable(host, true); }
     } else if st.stage == 1 {
         let _ = ent.set_invulnerable(host, true);
         st.stage_ticks += 1;
@@ -3227,6 +3285,9 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
         }
     }
 
+    if now%20==0 || st.stage!=snap.stage || st.casting!=snap.casting || st.spells_used!=snap.spells_used {
+        sym_save_checkpoint(host,ent,&st);
+    }
     // 写回状态；若实体在回调期间已死亡移除，不要复活记录。
     let mut map = lock(&SYMBIONTS);
     if let Some(slot) = map.get_mut(&sid) { *slot = st; }
@@ -3235,14 +3296,11 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
 fn adopt_symbionts(host: &mut dyn ServerHost, now: u64) {
     let storm_ids: Vec<u32> = lock(&STORMS).keys().copied().collect();
     let mut dims: Vec<(LevelRef, String)> = Vec::new();
-    if storm_ids.is_empty() {
-        if now % 200 != 0 { return; }
-        // 无风暴时也允许 /summon 的共生体被接管（只扫描在线玩家所在维度，不强行加载区块）。
-        if let Some(p) = host.players().server_players().first().copied() {
-            if let Some(lv) = p.entity().level(host) {
-                let d = lv.dimension_id().to_string();
-                dims.push((lv, d));
-            }
+    // Scan every online dimension even if a storm is active elsewhere.
+    for p in host.players().server_players().to_vec() {
+        if let Some(lv)=p.entity().level(host) {
+            let d=lv.dimension_id().to_string();
+            if !dims.iter().any(|(_,x)|x==&d){dims.push((lv,d));}
         }
     }
     for id in &storm_ids {
@@ -3264,23 +3322,40 @@ fn adopt_symbionts(host: &mut dyn ServerHost, now: u64) {
     for (level, _) in dims {
         let Some(ents) = level.all_entities(host) else { continue };
         for e in ents {
-            if lock(&SYMBIONTS).contains_key(&e.id()) { continue; }
+            if !e.kind(host).map(|k|k.id(host)==SYMBIONT_TYPE).unwrap_or(false){continue}
             let Some(tags) = e.tags(host) else { continue };
-            if !tags.iter().any(|t| t == "ws_symbiont") { continue; }
-            let storm_id = tags.iter().find_map(|t| t.strip_prefix("ws_parent_").and_then(|s| s.parse::<u32>().ok())).unwrap_or(0);
+            let storm_id=sym_parent_id(host,&tags,&storm_ids);
+            if storm_id!=0 && sym_parent_uuid(&tags).is_none(){
+                if let Some(uuid)=host.entity(storm_id).and_then(|p|p.uuid(host)){
+                    let _=e.add_tag(host,&format!("ws_sym_parent_{uuid:032x}"));
+                }
+            }
+            if let Some(st)=lock(&SYMBIONTS).get_mut(&e.id()) {
+                st.storm_id=storm_id;
+                continue;
+            }
+            // Also support the existing registered entity when summoned directly.
+            if !tags.iter().any(|t|t=="ws_symbiont") && !e.add_tag(host,"ws_symbiont"){continue}
+
             let non_boss = tags.iter().any(|t| t == "ws_symbiont_nb");
             let rush = tags.iter().any(|t| t == "ws_symbiont_rush");
             let hp = host.living(e).and_then(|l| l.health(host)).unwrap_or(if non_boss { SYMBIONT_HALF_HP } else { SYMBIONT_MAX_HP });
             let max_hp = if non_boss { SYMBIONT_HALF_HP } else { SYMBIONT_MAX_HP };
             let bar_id = if non_boss { None } else { sym_ensure_bar(host, e.id(), storm_id, level) };
             let seed = rnd64(now ^ (e.id() as u64).wrapping_mul(0x9e37));
-            lock(&SYMBIONTS).insert(e.id(), SymbiontState {
+            let mut st=SymbiontState {
                 storm_id, stage: 0, stage_ticks: 0, spells_used: 0,
                 spell_cd: 80 + (seed % 100) as u16, casting: 0, cast_left: 0, target_id: None,
                 non_boss, rush, half_limit: !non_boss && hp > SYMBIONT_HALF_HP + 0.01,
                 bar_id, last_hp: hp, summon_cd: 0, summon_left: 0,
                 ambient_cd: 80 + (seed % 80) as u16, added_bar_players: 0,
-            });
+            };
+            if let Some(c)=tags.iter().find_map(|t|t.strip_prefix(SYM_CHECKPOINT_TAG).and_then(logic::SymCheckpoint::decode)){
+                st.restore(c);
+            }
+            let _=e.set_invulnerable(host,st.stage!=2);
+            sym_save_checkpoint(host,e,&st);
+            lock(&SYMBIONTS).insert(e.id(),st);
             let _ = max_hp;
         }
     }
@@ -4030,6 +4105,9 @@ impl Hooks for WitherStormMod {
         for (id, fuse) in bombs {
             if let Some(ent) = host.entity(id) { save_bomb_fuse(host, ent, fuse.remaining); }
         }
+        let sym:Vec<_>=lock(&SYMBIONTS).drain().collect();
+        for (id,st) in sym {if let Some(e)=host.entity(id){sym_save_checkpoint(host,e,&st);}}
+        lock(&SUM_NEXT_CHECK).clear();
         lock(&PENDING_BLASTS).clear();
         lock(&FRAGMENTS).clear();
     }
@@ -4733,9 +4811,10 @@ impl Hooks for WitherStormMod {
                         play_sound(host, dlev, "wither_storm:withered_symbiont_death", [dpos[0], dpos[1]+1.5, dpos[2]], 3.0, 1.0);
                         send_particles(host, dlev, 0, [dpos[0], dpos[1]+1.5, dpos[2]], [1.5, 2.0, 1.5], 0.35, 60);
                         // 共生体死亡：其召唤的小怪一起清除。
-                        if let Some(ents) = dlev.all_entities(host) {
+                        if let (Some(uuid),Some(ents)) = (dead_ent.uuid(host),dlev.all_entities(host)) {
+                            let owner=logic::sym_owner_tag(uuid);
                             for m in ents {
-                                if m.tags(host).map(|t| t.iter().any(|x| x == "ws_symbiont_add")).unwrap_or(false) {
+                                if m.tags(host).map(|t| t.iter().any(|x| x == &owner)).unwrap_or(false) {
                                     let _ = m.hurt(host, "minecraft:out_of_world", 100000.0, None, None);
                                 }
                             }

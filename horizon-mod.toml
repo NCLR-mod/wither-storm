@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.17-preview"
-description = "凋零风暴 1.64.17-preview：持久化凋零病、渐进生命衰减、治疗和生物转化。"
+version = "1.64.18-preview"
+description = "凋零风暴 1.64.18-preview：共生体战斗阶段持久化、法术目标校验与召唤物隔离。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "fdd2673a4d8cb8f667eb7b3dead7f86b2e1772d241fd402a79e16ccc05bd50f79103f16e8947b7361e2c38f735a8b1e9d957242e4c08084bfda16e6c7e8ce061"
+sha512 = "02814a37d1dcb04e843f9e5ae6f957041a7a53061538cfdc3633cb81c8fd998a6edee1d66a6ec98364da612c2f75de033138768f557ae6cffdecf4e631825ad8"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

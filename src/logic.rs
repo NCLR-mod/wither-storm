@@ -1,4 +1,33 @@
 // Pure gameplay helpers, also runnable with rustc --test src/logic.rs.
+/// Persistent checkpoint for the existing symbiont encounter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SymCheckpoint {
+    pub stage: u8, pub stage_ticks: u32, pub spells_used: u8, pub spell_cd: u16,
+    pub casting: u8, pub cast_left: u16, pub summon_cd: u16, pub summon_left: u8,
+    pub half_limit: bool,
+}
+impl SymCheckpoint {
+    pub fn encode(self) -> String {
+        format!("{}_{}_{}_{}_{}_{}_{}_{}_{}", self.stage, self.stage_ticks, self.spells_used,
+            self.spell_cd, self.casting, self.cast_left, self.summon_cd, self.summon_left, self.half_limit as u8)
+    }
+    pub fn decode(s: &str) -> Option<Self> {
+        let f: Vec<_> = s.split('_').collect();
+        if f.len() != 9 { return None; }
+        let c = Self { stage: f[0].parse().ok()?, stage_ticks: f[1].parse().ok()?,
+            spells_used: f[2].parse().ok()?, spell_cd: f[3].parse().ok()?, casting: f[4].parse().ok()?,
+            cast_left: f[5].parse().ok()?, summon_cd: f[6].parse().ok()?, summon_left: f[7].parse().ok()?,
+            half_limit: match f[8] {"0"=>false,"1"=>true,_=>return None} };
+        if c.stage > 2 || c.stage_ticks > 4800 || c.spells_used > 6 || c.spell_cd > 400 ||
+            c.casting > 10 || c.cast_left > 240 || c.summon_cd > 14 || c.summon_left > 4 ||
+            (c.stage != 0 && c.casting != 0) { return None; }
+        Some(c)
+    }
+}
+pub fn sym_should_transition(spells_used: u8, casting: u8) -> bool {
+    spells_used >= 6 && casting == 0
+}
+pub fn sym_owner_tag(uuid: u128) -> String { format!("ws_sym_owner_{uuid:032x}") }
 pub fn startup_age(hp: f32, base: f32, ticks: u64) -> u64 {
     (((hp - 1.0) / (base - 1.0)).clamp(0.0, 1.0) * ticks as f32).round() as u64
 }
@@ -273,6 +302,21 @@ mod tests {
         assert!(!sickness_near([0.;3],[13.,0.,0.],12.));
         assert!(sickness_immune("minecraft:enderman"));assert!(sickness_immune("wither_storm:wither_storm"));
         assert!(sickened_kind("minecraft:zombie"));assert!(!sickened_kind("minecraft:wither"));
+    }
+    #[test] fn sym_checkpoint_round_trip_and_reject_invalid() {
+        let c=SymCheckpoint {stage:2,stage_ticks:1200,spells_used:6,spell_cd:220,
+            casting:0,cast_left:0,summon_cd:0,summon_left:0,half_limit:false};
+        assert_eq!(SymCheckpoint::decode(&c.encode()),Some(c));
+        assert!(SymCheckpoint::decode("3_0_0_0_0_0_0_0_0").is_none());
+        assert!(SymCheckpoint::decode("2_0_0_0_1_0_0_0_0").is_none());
+        assert!(SymCheckpoint::decode("0_0_0_0_0_0_0_0_0_extra").is_none());
+    }
+    #[test] fn sym_transition_and_owner_isolation() {
+        assert!(!sym_should_transition(5,0));
+        assert!(!sym_should_transition(6,1));
+        assert!(sym_should_transition(6,0));
+        assert_ne!(sym_owner_tag(123),sym_owner_tag(124));
+        assert_eq!(sym_owner_tag(123),"ws_sym_owner_0000000000000000000000000000007b");
     }
     #[test] fn a_sync_packet_extends_lifetime() {
         assert!(!stale_sync(100,0));
