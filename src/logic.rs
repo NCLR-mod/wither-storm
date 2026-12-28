@@ -235,15 +235,16 @@ pub fn parse_defender_part_tag(tag:&str)->Option<(u128,usize)>{
     (root!=0&&index<DEFENDER_SEGMENTS).then_some((root,index))
 }
 
-/// Layout 1 is the old fixed arena; layout 2 is deterministic from the persisted grid slot.
+/// Layout 1 is the old fixed arena; layouts 2 and 3 share the seeded shell.
+/// Layout 3 adds its own peripheral formations without changing saved layouts 1/2.
 pub fn arena_column(arena:[i32;2],layout:u8,x:i32,z:i32)->Option<(f64,i32)>{
-    let (rx,rz,phase)=if layout==2{
+    let (rx,rz,phase)=if matches!(layout,2|3){
         let h=arena_seed(arena,0);
         (26.+(h%6) as f64,26.+((h>>8)%6) as f64,((h>>16)%360) as f64*std::f64::consts::PI/180.)
     }else{(28.,28.,0.)};
     let dx=(x-8) as f64/rx;let dz=(z-16) as f64/rz;
     let mut d=(dx*dx+dz*dz).sqrt();
-    if layout==2{let a=dz.atan2(dx);d/=1.+0.05*(3.*a+phase).sin()+0.025*(5.*a-phase).cos();}
+    if matches!(layout,2|3){let a=dz.atan2(dx);d/=1.+0.05*(3.*a+phase).sin()+0.025*(5.*a-phase).cos();}
     if d>1.{return None}
     let top=140+(6.*(1.-d*d).max(0.).sqrt()).round() as i32;
     Some((d,top))
@@ -253,8 +254,67 @@ fn arena_seed(arena:[i32;2],i:u32)->u32{
     a^=a>>16;a=a.wrapping_mul(0x7feb352d);a^=a>>15;a=a.wrapping_mul(0x846ca68b);a^(a>>16)
 }
 pub fn arena_feature_offset(arena:[i32;2],layout:u8,index:u32)->[i32;2]{
-    if layout!=2{return [0,0]}
+    if !matches!(layout,2|3){return [0,0]}
     let h=arena_seed(arena,index+1);[(h%5) as i32-2,((h>>8)%5) as i32-2]
+}
+/// The two reserved markers are below the flat dimension's native flesh surface.
+/// Never replace a foreign block, including containers and player construction.
+pub fn arena_marker_can_set(id:&str)->bool{
+    repair_can_fill(id)||id=="wither_storm:hardened_flesh_block"
+}
+pub fn arena_layout_from_tag(tags:&[String])->u8{
+    if tags.iter().any(|t|t=="ws_layout_3"){3}else if tags.iter().any(|t|t=="ws_layout_2"){2}else{1}
+}
+pub fn arena_layout_version(value:i32)->u8{match value{2=>2,3=>3,_=>1}}
+/// Original deterministic peripheral formations for newly allocated encounters only.
+/// Keep the approach, core ring, and entry square clear, with walkable gaps around cover.
+pub fn arena_cover_blocks(arena:[i32;2],layout:u8)->Vec<([i32;3],u8)>{
+    if layout!=3{return Vec::new()}
+    let mut blocks=Vec::new();
+    for (i,(x,z)) in [(-8i32,14i32),(24,14),(-7,26),(23,26),(0,34),(16,34),(8,36)].into_iter().enumerate(){
+        let [dx,dz]=arena_feature_offset(arena,layout,30+i as u32);
+        let (x,z)=(x+dx,z+dz);
+        let seed=arena_seed(arena,60+i as u32);
+        let height=2+(seed%3) as i32;
+        let sx=if x<8{-1}else{1};
+        let safe=|x:i32,z:i32|{
+            arena_column(arena,layout,x,z).is_some_and(|(d,top)|d<0.78&&top>=136)
+                && ((x-8) as f64).hypot((z-8) as f64)>=14.
+                && ((x-8) as f64).hypot((z-26) as f64)>=5.
+                && !((x-8).abs()<=3&&(6..=30).contains(&z))
+        };
+        if !safe(x,z)||!safe(x+sx,z)||!safe(x,z+1){continue}
+        for y in 128..128+height{blocks.push(([x,y,z],if y%2==0{0}else{1}));}
+        for y in 128..128+height-1{blocks.push(([x+sx,y,z],2));}
+        blocks.push(([x,128,z+1],0));
+        // Low lighting/visual landmarks without altering the legacy podium or inventing assets.
+        if i%2==0{blocks.push(([x,128+height,z],4));}
+        else{blocks.push(([x+sx,128+height-1,z],5));}
+    }
+    dedup_last(blocks).into_iter().collect()
+}
+/// Try the original point first. Alternative ring positions keep a blocked spawn from
+/// permanently stopping a wave. All candidate positions still need host collision checks.
+pub fn core_spawn_candidates(center:[f64;3],angle:f64,radius:f64)->Vec<[i32;2]>{
+    if !center.iter().all(|v|v.is_finite())||!angle.is_finite()||!radius.is_finite(){return Vec::new()}
+    let mut out=Vec::new();
+    let mut add=|a:f64,r:f64|{
+        let p=[(center[0]+a.cos()*r).floor() as i32,(center[2]+a.sin()*r).floor() as i32];
+        if !out.contains(&p){out.push(p);}
+    };
+    add(angle,radius);
+    for r in [radius.max(8.),10.,12.]{
+        for n in [0,1,-1,2,-2,3,-3,4]{add(angle+n as f64*std::f64::consts::FRAC_PI_4,r);}
+    }
+    out
+}
+/// Only confirmed absence counts. An unsuccessful scan or unloaded encounter resets
+/// the grace period; a persisted defeat never requests a replacement.
+pub fn core_symbiont_recovery(missing:u16,spawned:bool,defeated:bool,confirmed_absent:bool)->(u16,bool){
+    if defeated||!confirmed_absent{return (0,false)}
+    if !spawned{return (0,true)}
+    let next=missing.saturating_add(20).min(200);
+    (next,next>=200)
 }
 pub fn pearl_launch_velocity(yaw:f64,pitch:f64)->Option<[f64;3]>{
     if !yaw.is_finite()||!pitch.is_finite(){return None}
@@ -742,6 +802,51 @@ mod tests {
         bounded_retry_queue(&mut q,10,|n|{processed.push(*n);true});
         assert!(q.is_empty());assert_eq!(processed,vec![2,3,4,1]);
         bounded_retry_queue(&mut q,10,|_|panic!("completed queue was reprocessed"));
+    }
+    #[test] fn arena_markers_can_replace_only_native_subfloor_or_air(){
+        assert!(arena_marker_can_set("wither_storm:hardened_flesh_block"));
+        assert!(arena_marker_can_set("minecraft:air"));
+        for block in ["minecraft:chest","minecraft:glowstone","minecraft:stone","minecraft:water","wither_storm:infected_flesh_block"]{
+            assert!(!arena_marker_can_set(block));
+        }
+    }
+    #[test] fn layout_three_is_new_only_and_keeps_protected_routes_clear(){
+        assert_eq!(arena_layout_from_tag(&[]),1);
+        assert_eq!(arena_layout_from_tag(&["ws_layout_2".into()]),2);
+        assert_eq!(arena_layout_from_tag(&["ws_layout_3".into()]),3);
+        assert_eq!([-1,0,1,2,3,4].map(arena_layout_version),[1,1,1,2,3,1]);
+        let mut baseline=None;let mut different=false;
+        for i in 1..=128{
+            let a=[256*i,256*(i+1)];let b=arena_cover_blocks(a,3);
+            assert!(b.len()>=8,"too few formations in {a:?}");
+            assert_eq!(b,arena_cover_blocks(a,3));
+            assert!(arena_cover_blocks(a,1).is_empty()&&arena_cover_blocks(a,2).is_empty());
+            if let Some(base)=&baseline{different|=base!=&b;}else{baseline=Some(b.clone());}
+            for ([x,y,z],k) in b{
+                assert!((128..=132).contains(&y)&&k<=5);
+                assert!(((x-8) as f64).hypot((z-8) as f64)>=14.);
+                assert!(((x-8) as f64).hypot((z-26) as f64)>=5.);
+                assert!((x-8).abs()>3||!(6..=30).contains(&z));
+                assert_eq!(arena_column(a,2,x,z),arena_column(a,3,x,z));
+                assert!(arena_column(a,3,x,z).unwrap().0<0.78);
+            }
+        }
+        assert!(different);
+    }
+    #[test] fn wave_spawn_fallback_is_bounded_and_distinct(){
+        let center=[264.5,141.,520.5];let pts=core_spawn_candidates(center,0.,8.);
+        assert_eq!(pts[0],[272,520]);assert!(pts.len()>=20&&pts.len()<=25);
+        let set=pts.iter().collect::<std::collections::HashSet<_>>();assert_eq!(set.len(),pts.len());
+        assert!(pts.iter().all(|p| ((p[0] as f64+0.5-center[0]).hypot(p[1] as f64+0.5-center[2]))<=13.));
+        assert!(core_spawn_candidates([f64::NAN;3],0.,8.).is_empty());
+    }
+    #[test] fn core_symbiont_recovery_needs_confirmed_absence_and_death_wins(){
+        assert_eq!(core_symbiont_recovery(0,false,false,true),(0,true));
+        assert_eq!(core_symbiont_recovery(180,true,false,false),(0,false));
+        assert_eq!(core_symbiont_recovery(200,true,true,true),(0,false));
+        let mut missing=0;
+        for _ in 0..9{let (n,spawn)=core_symbiont_recovery(missing,true,false,true);assert!(!spawn);missing=n;}
+        assert_eq!(core_symbiont_recovery(missing,true,false,true),(200,true));
     }
     #[test] fn a_sync_packet_extends_lifetime() {
         assert!(!stale_sync(100,0));

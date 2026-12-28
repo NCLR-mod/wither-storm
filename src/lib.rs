@@ -2974,6 +2974,8 @@ fn spawn_symbiont(
     if storm_id != 0 { let pt = format!("ws_parent_{storm_id}"); tags.push(Tag::String(pt.as_str().into())); }
     if let Some(uuid)=host.entity(storm_id).and_then(|e|e.uuid(host)) {
         tags.push(Tag::String(format!("ws_sym_parent_{uuid:032x}").as_str().into()));
+        // Bind the interior miniboss at summon time rather than a separate fallible tag write.
+        if dim==BOWELS_DIM&&non_boss&&rush{tags.push(Tag::String(logic::core_owner_tag(uuid).as_str().into()));}
     }
     if non_boss { tags.push(Tag::String("ws_symbiont_nb".into())); }
     if rush { tags.push(Tag::String("ws_symbiont_rush".into())); }
@@ -3479,6 +3481,8 @@ fn tick_symbionts(host: &mut dyn ServerHost, now: u64) {
 // ---------------------------------------------------------------------------
 type CoreFight=logic::CoreCheckpoint;
 static CORE_FIGHTS: LazyLock<Mutex<HashMap<u32, CoreFight>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+// Consecutive confirmed missing observations (an ephemeral recovery timer, never a defeat flag).
+static CORE_SYM_MISSING:LazyLock<Mutex<HashMap<u32,u16>>>=LazyLock::new(||Mutex::new(HashMap::new()));
 const CORE_STATE_TAG:&str="ws_corestate_";
 fn save_core_fight(host:&mut dyn ServerHost,core:EntityRef,f:CoreFight){
     let tag=format!("{CORE_STATE_TAG}{}",f.encode());
@@ -3498,6 +3502,7 @@ fn restore_core(host:&mut dyn ServerHost,storm_id:u32,core:EntityRef,tags:&[Stri
     if f.ready {f.begin(logic::core_wave_for_health(hp));}
     if let Some(st)=lock(&STORMS).get_mut(&storm_id){st.core_id=Some(core.id());st.core_hp=hp;st.hole_open=true;}
     lock(&CORE_FIGHTS).insert(storm_id,f);
+    lock(&CORE_SYM_MISSING).remove(&storm_id);
     save_core_fight(host,core,f);
 }
 /// Only spawn when the arena chunk is loaded and its entity list could be inspected.
@@ -3545,7 +3550,10 @@ fn find_or_spawn_core(host:&mut dyn ServerHost,storm_id:u32,pos:[f64;3],allow_sp
     summon_storm_core(host,storm_id,pos,BOWELS_DIM).map(|id|(id,true))
 }
 // Arena waves must spawn below the dome, not on the roof returned by a generic surface scan.
-fn core_wave_spawn_pos(host:&dyn ServerHost,level:LevelRef,x:i32,z:i32)->Option<[f64;3]>{core_spawn_clearance(host,level,x,z,3)}
+fn core_wave_spawn_pos(host:&dyn ServerHost,level:LevelRef,center:[f64;3],angle:f64,radius:f64)->Option<[f64;3]>{
+    logic::core_spawn_candidates(center,angle,radius).into_iter()
+        .find_map(|[x,z]|core_spawn_clearance(host,level,x,z,3))
+}
 fn core_spawn_clearance(host:&dyn ServerHost,level:LevelRef,x:i32,z:i32,height:i32)->Option<[f64;3]>{
     for (dx,dz) in [(0,0),(1,0),(-1,0),(0,1),(0,-1),(2,0),(-2,0),(0,2),(0,-2)]{
         let (x,z)=(x+dx,z+dz);
@@ -3565,9 +3573,7 @@ fn spawn_core_wave_mob(host: &mut dyn ServerHost, level: LevelRef, core_pos: [f6
     let kinds = ["minecraft:zombie", "minecraft:skeleton", "minecraft:spider", "minecraft:creeper", "minecraft:pillager", "minecraft:vindicator"];
     let kind = kinds[(seq as usize + wave as usize * 2) % kinds.len()];
     let a = seq as f64 * 1.7 + wave as f64 * 0.9;
-    let x = (core_pos[0] + a.cos() * 8.0).floor() as i32;
-    let z = (core_pos[2] + a.sin() * 8.0).floor() as i32;
-    let Some(sp)=core_wave_spawn_pos(host,level,x,z)else{return false};
+    let Some(sp)=core_wave_spawn_pos(host,level,core_pos,a,8.)else{return false};
     let bonus = match wave { 1 => 2.0, 2 => 4.0, _ => 8.0 };
     let mut nbt = Compound::new();
     let Some(uuid)=host.entity(storm_id).and_then(|e|e.uuid(host)) else{return false};
@@ -3612,11 +3618,11 @@ fn ensure_storm_arena(host:&mut dyn ServerHost,ent:EntityRef){
         let occupied:Vec<_>=ids.into_iter().filter(|id|*id!=ent.id()).filter_map(|id|host.entity(id)).map(|e|storm_arena(host,e)).collect();
         let mut arena=logic::arena_for_uuid(u);
         // The two loaded storm encounters must never claim the same slot.
-        for _ in 0..8{if !occupied.contains(&arena){if ent.add_tag(host,&arena_tag(arena)){let _=ent.add_tag(host,"ws_layout_2");}break}arena=logic::next_arena(arena);}
+        for _ in 0..8{if !occupied.contains(&arena){if ent.add_tag(host,&arena_tag(arena)){let _=ent.add_tag(host,"ws_layout_3");}break}arena=logic::next_arena(arena);}
     }
 }
 fn storm_arena_layout(host:&dyn ServerHost,ent:EntityRef)->u8{
-    if ent.tags(host).is_some_and(|t|t.iter().any(|v|v=="ws_layout_2")){2}else{1}
+    ent.tags(host).map(|t|logic::arena_layout_from_tag(&t)).unwrap_or(1)
 }
 fn core_guard_slot(tags:&[String])->Option<u8>{
     tags.iter().find_map(|t|t.strip_prefix("ws_core_guard_").and_then(|v|v.parse::<u8>().ok())).filter(|v|*v<logic::CORE_GUARD_COUNT)
@@ -3989,6 +3995,66 @@ fn tick_core_defense(host:&mut dyn ServerHost,level:LevelRef,core:EntityRef,f:Co
     // Remaining helpers belong to dead, outdated, or unloaded roots; they never advance a wave.
     for (_,part) in parts{lock(&CORE_DEFENSE_PARTS).remove(&part.id());let _=part.discard(host);}
 }
+/// Inspect a real loaded interior miniboss by stable parent UUID. The old separately
+/// written owner tag is optional for legacy saves; the parent, non-boss and rush tags
+/// together establish ownership in the interior dimension. Never adopt exterior bosses.
+fn core_symbiont_matches(tags:&[String],uuid:u128)->bool{
+    tags.iter().any(|t|t=="ws_symbiont")&&tags.iter().any(|t|t=="ws_symbiont_nb")&&tags.iter().any(|t|t=="ws_symbiont_rush")
+        && (core_owner_uuid(tags)==Some(uuid)||(core_owner_uuid(tags).is_none()&&sym_parent_uuid(tags)==Some(uuid)))
+}
+fn tick_core_symbiont(host:&mut dyn ServerHost,level:LevelRef,storm_id:u32,uuid:u128,base:[f64;3],f:&mut CoreFight,now:u64){
+    if now%20!=0{return}
+    let Some(ents)=level.all_entities(host)else{lock(&CORE_SYM_MISSING).remove(&storm_id);return};
+    let owner=logic::core_owner_tag(uuid);
+    let mut found=Vec::new();let mut uncertain=false;
+    for e in ents{
+        match e.kind(host){Some(k) if k.id(host)==SYMBIONT_TYPE=>{},Some(_)=>continue,None=>{uncertain=true;continue}}
+        let Some(tags)=e.tags(host)else{uncertain=true;continue};
+        if !core_symbiont_matches(&tags,uuid){continue}
+        match e.is_alive(host){
+            Some(true)=>found.push((host.living(e).and_then(|l|l.health(host)).unwrap_or(SYMBIONT_HALF_HP),e)),
+            Some(false)=>{},None=>uncertain=true,
+        }
+    }
+    if f.symbiote_defeated{
+        // Do not replay a completed miniboss or allow a late-loaded duplicate to linger.
+        lock(&CORE_SYM_MISSING).remove(&storm_id);
+        for (_,e) in found{let _=e.discard(host);lock(&SYMBIONTS).remove(&e.id());}
+        return
+    }
+    if !found.is_empty(){
+        lock(&CORE_SYM_MISSING).remove(&storm_id);
+        // Keep the most damaged survivor so recovery does not reset player progress.
+        found.sort_by(|a,b|a.0.total_cmp(&b.0).then_with(||a.1.id().cmp(&b.1.id())));
+        let e=found[0].1;
+        let _=e.add_tag(host,&owner);f.symbiote_spawned=true;
+        for (_,dup) in found.into_iter().skip(1){let _=dup.discard(host);lock(&SYMBIONTS).remove(&dup.id());}
+        if e.position(host).is_some_and(|p|p[1]<126.||p[1]>145.||!logic::in_range([base[0],p[1],base[2]],p,32.)){
+            if let Some(pos)=core_wave_spawn_pos(host,level,base,0.,6.){
+                if e.teleport_to(host,pos,None){let _=e.set_velocity(host,[0.;3]);let _=e.reset_fall_distance(host);}
+            }
+        }
+        return
+    }
+    // Before replacing a saved miniboss, verify the surrounding arena chunks, not merely
+    // the spawn block: an unloaded monster is not proof of death. Require ten observations.
+    let loaded=logic::chunk_for_position(base).is_some_and(|c|logic::chunk_neighborhood(c).iter().all(|[x,z]|level.is_loaded(host,[x*16+8,128,z*16+8])));
+    let confirmed=!uncertain&&(!f.symbiote_spawned||loaded);
+    let missing=lock(&CORE_SYM_MISSING).get(&storm_id).copied().unwrap_or(0);
+    let (next,spawn)=logic::core_symbiont_recovery(missing,f.symbiote_spawned,f.symbiote_defeated,confirmed);
+    if next==0{lock(&CORE_SYM_MISSING).remove(&storm_id);}else{lock(&CORE_SYM_MISSING).insert(storm_id,next);}
+    if spawn{
+        if let Some(pos)=core_wave_spawn_pos(host,level,base,0.,6.){
+            if spawn_symbiont(host,level,BOWELS_DIM,pos,storm_id,true,true).is_some(){
+                f.symbiote_spawned=true;lock(&CORE_SYM_MISSING).remove(&storm_id);
+                play_sound(host,level,"wither_storm:withered_symbiont_summon",[pos[0],pos[1]+2.,pos[2]],5.0,0.9);
+                for p in level.online_players(host).unwrap_or_default(){if p.entity().position(host).is_some_and(|x|arena_at(x)==arena_at(base)){
+                    let _=p.action_bar(host,Text::literal("凋零共生体出现了！击败它才能继续攻击核心。"));
+                }}
+            }
+        }
+    }
+}
 fn tick_core_fight(host: &mut dyn ServerHost, storm_id: u32, core_id: u32) {
     let Some(core)=host.entity(core_id) else{return}; // unloaded is not dead
     let (Some(level),Some(cpos))=(core.level(host),core.position(host)) else{return};
@@ -4003,7 +4069,11 @@ fn tick_core_fight(host: &mut dyn ServerHost, storm_id: u32, core_id: u32) {
     let arena=arena_at(cpos);let base=arena_pos(CORE_BASE,arena);
     sync_core_carrier(host,core,level,&owner,storm_id,f,now);
     if f.ready || sym_nearest_player(host,level,cpos,100.0).is_none() {
-        if f.ready{tick_core_defense(host,level,core,f,now,&owner);}
+        lock(&CORE_SYM_MISSING).remove(&storm_id);
+        if f.ready{
+            tick_core_defense(host,level,core,f,now,&owner);
+            if f.symbiote_defeated{tick_core_symbiont(host,level,storm_id,uuid,base,&mut f,now);}
+        }
         if f!=old{save_core_fight(host,core,f);}
         lock(&CORE_FIGHTS).insert(storm_id,f);return
     }
@@ -4011,25 +4081,14 @@ fn tick_core_fight(host: &mut dyn ServerHost, storm_id: u32, core_id: u32) {
     let max_spawn:u8=match f.wave{1=>12,2=>10,3=>16,_=>0};
     let interval:u16=match f.wave{1=>8,2=>10,_=>5};
     f.ticks=f.ticks.saturating_add(1).min(dur);
-    if (f.ticks%interval==1||f.ticks==dur) && f.spawned<max_spawn {
+    // A fully obstructed arena can require many host block reads. After the initial
+    // schedule, retry at a bounded cadence rather than searching every game tick.
+    if ((f.ticks<dur&&f.ticks%interval==1)||(f.ticks==dur&&now%5==0)) && f.spawned<max_spawn {
         if spawn_core_wave_mob(host,level,base,storm_id,f.wave,f.spawned){f.spawned+=1;}
     }
     if f.ticks>=dur&&f.spawned>=max_spawn{
-        if f.wave==2&&!f.symbiote_spawned{
-            let x=(cpos[0]+6.0).floor() as i32;let z=cpos[2].floor() as i32;
-            let spawn_pos=core_wave_spawn_pos(host,level,x,z);
-            // Recover a tagged survivor before spawning another symbiont.
-            if let Some(ents)=level.all_entities(host){
-                if ents.iter().any(|e|e.tags(host).map(|t|t.iter().any(|v|v==&owner)&&t.iter().any(|v|v=="ws_symbiont")).unwrap_or(false)){
-                    f.symbiote_spawned=true;
-                } else if let Some(id)=spawn_pos.and_then(|p|spawn_symbiont(host,level,BOWELS_DIM,p,storm_id,true,true)){
-                    if let Some(e)=host.entity(id){let _=e.add_tag(host,&owner);}
-                    f.symbiote_spawned=true;
-                    play_sound(host,level,"wither_storm:withered_symbiont_summon",[cpos[0],cpos[1]+2.0,cpos[2]],5.0,0.9);
-                    for p in level.online_players(host).unwrap_or_default(){if p.entity().position(host).is_some_and(|x|arena_at(x)==arena){let _=p.action_bar(host,Text::literal("凋零共生体出现了！击败它才能继续攻击核心。"));}}
-                }
-            }
-        }
+        if f.wave==2{tick_core_symbiont(host,level,storm_id,uuid,base,&mut f,now);}
+        else{lock(&CORE_SYM_MISSING).remove(&storm_id);if f.symbiote_defeated{tick_core_symbiont(host,level,storm_id,uuid,base,&mut f,now);}}
         if f.wave_can_finish() { f.ready=true; }
     }
     tick_core_defense(host,level,core,f,now,&owner);
@@ -4740,7 +4799,7 @@ impl Hooks for WitherStormMod {
             let id={lock(&STORMS).get(&pid).and_then(|s|s.core_id)};
             if let Some(e)=id.and_then(|id|host.entity(id)){save_core_fight(host,e,f);}
         }
-        lock(&CORE_DEFENSE_WARN).clear();
+        lock(&CORE_DEFENSE_WARN).clear();lock(&CORE_SYM_MISSING).clear();
         lock(&CORE_DEFENSE_PARTS).clear();lock(&CORE_DEFENSE_ROOTS).clear();lock(&CORE_DEFENSE_HITS).clear();*lock(&CORE_DEFENSE_FORWARDING)=None;
         bowels_release_holds(host);lock(&BOWELS_PEARL_PATHS).clear();lock(&BOWELS_PEARLS).clear();lock(&BOWELS_RETURN).clear();lock(&BOWELS_RELEASED).clear();
         lock(&BOWELS_PLANS).clear();lock(&PODIUM_READY).clear();
@@ -5517,7 +5576,8 @@ impl Hooks for WitherStormMod {
                     if let Some(uuid)=core_uuid {
                         let ids:Vec<_>=lock(&STORMS).keys().copied().collect();
                         if let Some(pid)=ids.into_iter().find(|id|host.entity(*id).and_then(|e|e.uuid(host))==Some(uuid)){
-                            let f={let mut fs=lock(&CORE_FIGHTS);fs.get_mut(&pid).map(|f|{f.symbiote_spawned=true;f.symbiote_defeated=true;*f})};
+                            let f={let mut fs=lock(&CORE_FIGHTS);fs.get_mut(&pid).filter(|f|f.wave==2&&!f.ready).map(|f|{f.symbiote_spawned=true;f.symbiote_defeated=true;*f})};
+                            if f.is_some(){lock(&CORE_SYM_MISSING).remove(&pid);}
                             let core={lock(&STORMS).get(&pid).and_then(|s|s.core_id)};
                             if let (Some(f),Some(e))=(f,core.and_then(|id|host.entity(id))){save_core_fight(host,e,f);}
                         }
@@ -5574,7 +5634,7 @@ impl Hooks for WitherStormMod {
                     }
                     let parent={lock(&STORMS).iter().find(|(_,s)|s.core_id==Some(dead_ent.id())).map(|(&id,_)|id)};
                     if let Some(pid)=parent {
-                        lock(&CORE_FIGHTS).remove(&pid);
+                        lock(&CORE_FIGHTS).remove(&pid);lock(&CORE_SYM_MISSING).remove(&pid);
                         if let Some(parent)=host.entity(pid){let _=parent.add_tag(host,"ws_core_defeated");}
                         if let Some(st) = lock(&STORMS).get_mut(&pid) {
                             st.core_id = None;
@@ -5594,7 +5654,7 @@ impl Hooks for WitherStormMod {
         if let Some(ent) = host.entity(id) {
             if let Some(group) = ent.uuid(host) { retire_loaded_fragments(host, group);bowels_release_owner(host,group); }
         }
-        lock(&CORE_FIGHTS).remove(&id);
+        lock(&CORE_FIGHTS).remove(&id);lock(&CORE_SYM_MISSING).remove(&id);
         let sym_ids: Vec<u32> = lock(&SYMBIONTS).iter().filter(|(_, sy)| sy.storm_id == id).map(|(k, _)| *k).collect();
         for sid in sym_ids {
             if let Some(se) = host.entity(sid) {
@@ -6179,7 +6239,7 @@ impl Hooks for WitherStormMod {
                     let need_core=stage>=15&&age%20==0&&!live_core&&lock(&STORMS).get(&id).map(|s|!s.dying&&!s.lethal_pending).unwrap_or(false);
                     if need_core&&tracked_core.is_some() {
                         if let Some(st)=lock(&STORMS).get_mut(&id){st.core_id=None;}
-                        lock(&CORE_FIGHTS).remove(&id);
+                        lock(&CORE_FIGHTS).remove(&id);lock(&CORE_SYM_MISSING).remove(&id);
                     }
                     if need_core {
                         let arena=storm_arena(host,ent);
@@ -7389,7 +7449,7 @@ fn saved_bowels_return(host:&dyn ServerHost,player:PlayerRef)->Option<BowelsRetu
         (Some(Tag::Int(x)),Some(Tag::Int(z))) if logic::valid_chunk([*x,*z])=>Some([*x,*z]),_=>None};
     let arena=match (comp_get(ret,"arena_x"),comp_get(ret,"arena_z")){
         (Some(Tag::Int(x)),Some(Tag::Int(z))) if logic::valid_arena([*x,*z])=>[*x,*z],_=>[0,0]};
-    let layout=if matches!(comp_get(ret,"layout"),Some(Tag::Int(2))){2}else{1};
+    let layout=match comp_get(ret,"layout"){Some(Tag::Int(v))=>logic::arena_layout_version(*v),_=>1};
     Some(BowelsReturn{pos,dim,owner,released,owner_chunk,arena,layout})
 }
 fn save_bowels_return(host:&mut dyn ServerHost,player:PlayerRef,point:Option<&BowelsReturn>)->bool{
@@ -7508,7 +7568,7 @@ fn bowels_shell_kind(x: i32, z: i32, y: i32) -> u8 {
 
 fn build_bowels_plan(arena:Arena,layout:u8) -> BowelsPlan {
     let (cx, cz) = (8i32, 16i32);
-    let bound=if layout==2{34}else{28};
+    let bound=if matches!(layout,2|3){34}else{28};
     let spawn = [8.0f64, 26.0f64];
     let mut floor_cols: Vec<(i32, i32, f64)> = Vec::new();
     for x in (cx - bound)..=(cx + bound) {
@@ -7582,6 +7642,8 @@ fn build_bowels_plan(arena:Arena,layout:u8) -> BowelsPlan {
         let [dx,dz]=logic::arena_feature_offset(arena,layout,10+i as u32);let (bx,bz)=(bx+dx,bz+dz);
         if logic::arena_column(arena,layout,bx,bz).is_some_and(|(d,_)|d<0.84){blocks.push(([bx,128,bz],5));}
     }
+    // Peripheral cover is deliberately confined to new layouts; old save geometry stays unchanged.
+    blocks.extend(logic::arena_cover_blocks(arena,layout));
     BowelsPlan {blocks:logic::dedup_last(blocks).into_iter().map(|(p,k)|(arena_block(p,arena),k)).collect()}
 }
 
@@ -7602,7 +7664,12 @@ fn bowels_marker(host:&dyn ServerHost,level:LevelRef,p:[i32;3])->bool{
     level.block(host,p).map(|k|k.id(host)=="minecraft:glowstone").unwrap_or(false)
 }
 fn set_bowels_marker(host:&mut dyn ServerHost,level:LevelRef,p:[i32;3]){
-    if !level.is_loaded(host,p)||!level.block(host,p).map(|k|logic::repair_can_fill(&k.id(host))).unwrap_or(false){return}
+    // The flat generator already fills y=0..127 with hardened flesh. Marker positions at
+    // y=124/125 are reserved, so accept that native subfloor in addition to air. Never
+    // replace any other saved block, and only allow the two reserved positions.
+    let arena=arena_at(p.map(|v|v as f64));
+    if p!=arena_block(BOWELS_DONE_MARKER,arena)&&p!=arena_block(PODIUM_DONE_MARKER,arena){return}
+    if !level.is_loaded(host,p)||!level.block(host,p).map(|k|logic::arena_marker_can_set(&k.id(host))).unwrap_or(false){return}
     let keys=lock(&STRUCT_KEYS).clone();
     if let Some(st)=palette_state(host,"minecraft:glowstone",&keys){let _=level.set_block(host,p,st,BlockUpdateFlags::CLIENTS);}
 }
@@ -7626,6 +7693,9 @@ fn process_bowels_plan(host:&mut dyn ServerHost,level:LevelRef,budget:usize,aren
 }
 fn prepare_arena(host:&mut dyn ServerHost,level:LevelRef,arena:Arena,layout:u8){
     place_bowels_podium(host,level,arena);
+    if bowels_marker(host,level,arena_block(BOWELS_DONE_MARKER,arena)){
+        lock(&BOWELS_PLANS).remove(&arena);return
+    }
     let mut plans=lock(&BOWELS_PLANS);
     let first=!plans.contains_key(&arena);
     if first{plans.insert(arena,build_bowels_plan(arena,layout));}
