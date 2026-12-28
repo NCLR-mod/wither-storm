@@ -1755,7 +1755,7 @@ impl EntityRenderer for BowelsDefenderRenderer {
         // Use a constant UV span, scaling the boxes to the shared joint distances.
         for i in 0..logic::DEFENDER_SEGMENTS{
             let a=curve[i];let b=curve[i+1];let (dz,dy)=(b[0]-a[0],b[1]-a[1]);
-            let len=dy.hypot(dz) as f32;
+            let len=logic::hypot2(dy,dz) as f32;
             if len<0.001{continue}
             draw.push();
             draw.translate([0.,a[1] as f32,a[0] as f32]);

@@ -1,0 +1,5205 @@
+{
+  "imports": [
+    {
+      "id": 2094,
+      "owner": "ClientHost",
+      "method": "panel_search_rect",
+      "symbol": "ClientHost::panel_search_rect#f97354218f1b0391"
+    },
+    {
+      "id": 2095,
+      "owner": "ClientHost",
+      "method": "recipe_catalysts",
+      "symbol": "ClientHost::recipe_catalysts#b27829745c924721"
+    },
+    {
+      "id": 2096,
+      "owner": "ClientHost",
+      "method": "recipe_fluids",
+      "symbol": "ClientHost::recipe_fluids#28aff7d876c12b02"
+    },
+    {
+      "id": 2097,
+      "owner": "Backend",
+      "method": "level_loaded_structure_bounds",
+      "symbol": "Backend::level_loaded_structure_bounds#e75edd53dea28d20"
+    },
+    {
+      "id": 2098,
+      "owner": "Backend",
+      "method": "level_spawn_chunk_range",
+      "symbol": "Backend::level_spawn_chunk_range#67626e8438fcd9b7"
+    },
+    {
+      "id": 2099,
+      "owner": "ClientHost",
+      "method": "native_glass_frame",
+      "symbol": "ClientHost::native_glass_frame#ae833e51a6301197"
+    },
+    {
+      "id": 2100,
+      "owner": "ClientHost",
+      "method": "present_mod_panel",
+      "symbol": "ClientHost::present_mod_panel#8e2acd7d2005453f"
+    },
+    {
+      "id": 2101,
+      "owner": "ClientHost",
+      "method": "local_offhand",
+      "symbol": "ClientHost::local_offhand#9761c23ab7bad5cb"
+    },
+    {
+      "id": 2102,
+      "owner": "ClientHost",
+      "method": "emit_mod_event",
+      "symbol": "ClientHost::emit_mod_event#b070042d0ad5cf67"
+    },
+    {
+      "id": 2103,
+      "owner": "ClientHost",
+      "method": "local_food_env",
+      "symbol": "ClientHost::local_food_env#9038da0198310ba8"
+    },
+    {
+      "id": 2104,
+      "owner": "ClientHost",
+      "method": "global_model_files",
+      "symbol": "ClientHost::global_model_files#71f834dc27e5be07"
+    },
+    {
+      "id": 2105,
+      "owner": "ClientHost",
+      "method": "read_global_model_file",
+      "symbol": "ClientHost::read_global_model_file#35a7b63f2e5a3e5e"
+    },
+    {
+      "id": 2106,
+      "owner": "Host",
+      "method": "register_portal_block",
+      "symbol": "Host::register_portal_block#b0ddc6ae40b44c83"
+    },
+    {
+      "id": 2107,
+      "owner": "ServerHost",
+      "method": "nclr_lan_online_mode",
+      "symbol": "ServerHost::nclr_lan_online_mode#94eeabd1b7a8b5ff"
+    },
+    {
+      "id": 2108,
+      "owner": "ServerHost",
+      "method": "nclr_lan_set_online_mode",
+      "symbol": "ServerHost::nclr_lan_set_online_mode#f234341d56a18ee9"
+    }
+  ],
+  "exports": [
+    {
+      "id": 2,
+      "owner": "Hooks",
+      "method": "visuals"
+    },
+    {
+      "id": 3,
+      "owner": "Hooks",
+      "method": "emissive"
+    },
+    {
+      "id": 4,
+      "owner": "Hooks",
+      "method": "world_lifecycle"
+    },
+    {
+      "id": 5,
+      "owner": "Hooks",
+      "method": "server_about_to_start"
+    },
+    {
+      "id": 6,
+      "owner": "Hooks",
+      "method": "server_starting"
+    },
+    {
+      "id": 7,
+      "owner": "Hooks",
+      "method": "server_started"
+    },
+    {
+      "id": 9,
+      "owner": "Hooks",
+      "method": "server_stopped"
+    },
+    {
+      "id": 11,
+      "owner": "Hooks",
+      "method": "level_tick_pre"
+    },
+    {
+      "id": 12,
+      "owner": "Hooks",
+      "method": "level_tick_post"
+    },
+    {
+      "id": 13,
+      "owner": "Hooks",
+      "method": "block_changed"
+    },
+    {
+      "id": 14,
+      "owner": "Hooks",
+      "method": "command"
+    },
+    {
+      "id": 15,
+      "owner": "Hooks",
+      "method": "register_client_commands"
+    },
+    {
+      "id": 16,
+      "owner": "Hooks",
+      "method": "zoom"
+    },
+    {
+      "id": 17,
+      "owner": "Hooks",
+      "method": "minimap"
+    },
+    {
+      "id": 18,
+      "owner": "Hooks",
+      "method": "setting_changed"
+    },
+    {
+      "id": 19,
+      "owner": "Hooks",
+      "method": "panel_event"
+    },
+    {
+      "id": 22,
+      "owner": "Hooks",
+      "method": "menu_clicked"
+    },
+    {
+      "id": 23,
+      "owner": "Hooks",
+      "method": "menu_closed"
+    },
+    {
+      "id": 24,
+      "owner": "Hooks",
+      "method": "break_block"
+    },
+    {
+      "id": 25,
+      "owner": "Hooks",
+      "method": "right_click_block"
+    },
+    {
+      "id": 26,
+      "owner": "Hooks",
+      "method": "block_spread"
+    },
+    {
+      "id": 27,
+      "owner": "Hooks",
+      "method": "piston_pre"
+    },
+    {
+      "id": 28,
+      "owner": "Hooks",
+      "method": "piston_post"
+    },
+    {
+      "id": 29,
+      "owner": "Hooks",
+      "method": "explosion_detonate"
+    },
+    {
+      "id": 30,
+      "owner": "Hooks",
+      "method": "fill_bucket"
+    },
+    {
+      "id": 31,
+      "owner": "Hooks",
+      "method": "attack_entity"
+    },
+    {
+      "id": 32,
+      "owner": "Hooks",
+      "method": "player_died"
+    },
+    {
+      "id": 33,
+      "owner": "Hooks",
+      "method": "mob_spawned"
+    },
+    {
+      "id": 34,
+      "owner": "Hooks",
+      "method": "mob_killed"
+    },
+    {
+      "id": 35,
+      "owner": "Hooks",
+      "method": "item_picked_up"
+    },
+    {
+      "id": 36,
+      "owner": "Hooks",
+      "method": "on_equip"
+    },
+    {
+      "id": 38,
+      "owner": "Hooks",
+      "method": "entity_interact"
+    },
+    {
+      "id": 39,
+      "owner": "Hooks",
+      "method": "left_click_block"
+    },
+    {
+      "id": 40,
+      "owner": "Hooks",
+      "method": "player_tick_pre"
+    },
+    {
+      "id": 41,
+      "owner": "Hooks",
+      "method": "player_tick_post"
+    },
+    {
+      "id": 42,
+      "owner": "Hooks",
+      "method": "entity_join_level"
+    },
+    {
+      "id": 44,
+      "owner": "Hooks",
+      "method": "entity_leave_level"
+    },
+    {
+      "id": 45,
+      "owner": "Hooks",
+      "method": "should_apply_effect_tick_this_tick"
+    },
+    {
+      "id": 46,
+      "owner": "Hooks",
+      "method": "apply_effect_tick"
+    },
+    {
+      "id": 47,
+      "owner": "Hooks",
+      "method": "on_effect_added"
+    },
+    {
+      "id": 48,
+      "owner": "Hooks",
+      "method": "mob_effect_added"
+    },
+    {
+      "id": 49,
+      "owner": "Hooks",
+      "method": "chunk_load"
+    },
+    {
+      "id": 50,
+      "owner": "Hooks",
+      "method": "chunk_unload"
+    },
+    {
+      "id": 51,
+      "owner": "Hooks",
+      "method": "player_logged_in"
+    },
+    {
+      "id": 52,
+      "owner": "Hooks",
+      "method": "player_logged_out"
+    },
+    {
+      "id": 53,
+      "owner": "Hooks",
+      "method": "component_types"
+    },
+    {
+      "id": 54,
+      "owner": "Hooks",
+      "method": "block_step_on"
+    },
+    {
+      "id": 55,
+      "owner": "Hooks",
+      "method": "consume_effect"
+    },
+    {
+      "id": 56,
+      "owner": "Hooks",
+      "method": "loot_table_load"
+    },
+    {
+      "id": 57,
+      "owner": "Hooks",
+      "method": "loot_drops"
+    },
+    {
+      "id": 58,
+      "owner": "Hooks",
+      "method": "enchant_effect"
+    },
+    {
+      "id": 59,
+      "owner": "Hooks",
+      "method": "screen_render_post"
+    },
+    {
+      "id": 60,
+      "owner": "Hooks",
+      "method": "modify_default_components"
+    },
+    {
+      "id": 61,
+      "owner": "Hooks",
+      "method": "screen_mouse_button_pressed_pre"
+    },
+    {
+      "id": 62,
+      "owner": "Hooks",
+      "method": "screen_mouse_button_released_pre"
+    },
+    {
+      "id": 64,
+      "owner": "Hooks",
+      "method": "shader_params"
+    },
+    {
+      "id": 65,
+      "owner": "Hooks",
+      "method": "block_highlight"
+    },
+    {
+      "id": 66,
+      "owner": "Hooks",
+      "method": "render_hand"
+    },
+    {
+      "id": 67,
+      "owner": "Hooks",
+      "method": "client_resources_reloaded"
+    },
+    {
+      "id": 68,
+      "owner": "Hooks",
+      "method": "can_eat"
+    },
+    {
+      "id": 69,
+      "owner": "Hooks",
+      "method": "living_entity_use_item_start"
+    },
+    {
+      "id": 71,
+      "owner": "Hooks",
+      "method": "screen_mouse_scrolled_pre"
+    },
+    {
+      "id": 72,
+      "owner": "Hooks",
+      "method": "player_command"
+    },
+    {
+      "id": 73,
+      "owner": "Hooks",
+      "method": "screen_key_pressed_pre"
+    },
+    {
+      "id": 74,
+      "owner": "Hooks",
+      "method": "screen_char_typed_pre"
+    },
+    {
+      "id": 75,
+      "owner": "Hooks",
+      "method": "data_pack_files"
+    },
+    {
+      "id": 76,
+      "owner": "Hooks",
+      "method": "biome_colors"
+    },
+    {
+      "id": 77,
+      "owner": "Hooks",
+      "method": "compute_fov"
+    },
+    {
+      "id": 78,
+      "owner": "Hooks",
+      "method": "camera_distance"
+    },
+    {
+      "id": 80,
+      "owner": "Hooks",
+      "method": "mouse_button_pre"
+    },
+    {
+      "id": 81,
+      "owner": "Hooks",
+      "method": "mouse_button_post"
+    },
+    {
+      "id": 82,
+      "owner": "Hooks",
+      "method": "player_respawn_position"
+    },
+    {
+      "id": 83,
+      "owner": "Hooks",
+      "method": "player_respawned"
+    },
+    {
+      "id": 84,
+      "owner": "Hooks",
+      "method": "render_fog"
+    },
+    {
+      "id": 85,
+      "owner": "Hooks",
+      "method": "screen_key_released_pre"
+    },
+    {
+      "id": 86,
+      "owner": "Hooks",
+      "method": "music"
+    },
+    {
+      "id": 87,
+      "owner": "Hooks",
+      "method": "music_layers"
+    },
+    {
+      "id": 88,
+      "owner": "Hooks",
+      "method": "datapack_sync"
+    },
+    {
+      "id": 89,
+      "owner": "Hooks",
+      "method": "recipes_received"
+    },
+    {
+      "id": 90,
+      "owner": "Hooks",
+      "method": "input_key"
+    },
+    {
+      "id": 91,
+      "owner": "Hooks",
+      "method": "mouse_scrolling"
+    },
+    {
+      "id": 92,
+      "owner": "Hooks",
+      "method": "screen_mouse_dragged_pre"
+    },
+    {
+      "id": 93,
+      "owner": "Hooks",
+      "method": "mod_container_viewers"
+    },
+    {
+      "id": 95,
+      "owner": "Hooks",
+      "method": "experience_orb_can_merge"
+    },
+    {
+      "id": 96,
+      "owner": "Hooks",
+      "method": "experience_orb_merge"
+    },
+    {
+      "id": 97,
+      "owner": "Hooks",
+      "method": "living_entity_use_item_tick"
+    },
+    {
+      "id": 98,
+      "owner": "Hooks",
+      "method": "living_entity_use_item_stop"
+    },
+    {
+      "id": 99,
+      "owner": "Hooks",
+      "method": "loot_function"
+    },
+    {
+      "id": 100,
+      "owner": "Hooks",
+      "method": "loot_condition"
+    },
+    {
+      "id": 101,
+      "owner": "Hooks",
+      "method": "level_load"
+    },
+    {
+      "id": 102,
+      "owner": "Hooks",
+      "method": "level_unload"
+    },
+    {
+      "id": 103,
+      "owner": "Hooks",
+      "method": "client_level_load"
+    },
+    {
+      "id": 104,
+      "owner": "Hooks",
+      "method": "client_level_unload"
+    },
+    {
+      "id": 107,
+      "owner": "Hooks",
+      "method": "entity_mount"
+    },
+    {
+      "id": 108,
+      "owner": "Hooks",
+      "method": "interaction_key_mapping_triggered"
+    },
+    {
+      "id": 109,
+      "owner": "Hooks",
+      "method": "gui_layer_pre"
+    },
+    {
+      "id": 110,
+      "owner": "Hooks",
+      "method": "gui_layer_post"
+    },
+    {
+      "id": 111,
+      "owner": "Hooks",
+      "method": "map_decorations"
+    },
+    {
+      "id": 112,
+      "owner": "Hooks",
+      "method": "player_start_tracking"
+    },
+    {
+      "id": 113,
+      "owner": "Hooks",
+      "method": "player_stop_tracking"
+    },
+    {
+      "id": 114,
+      "owner": "Hooks",
+      "method": "data_map_types"
+    },
+    {
+      "id": 115,
+      "owner": "Hooks",
+      "method": "living_breathe"
+    },
+    {
+      "id": 116,
+      "owner": "Hooks",
+      "method": "blocks"
+    },
+    {
+      "id": 117,
+      "owner": "Hooks",
+      "method": "items"
+    },
+    {
+      "id": 118,
+      "owner": "Hooks",
+      "method": "entity_tick_pre"
+    },
+    {
+      "id": 119,
+      "owner": "Hooks",
+      "method": "entity_tick_post"
+    },
+    {
+      "id": 120,
+      "owner": "Hooks",
+      "method": "entity_tick_listened"
+    },
+    {
+      "id": 121,
+      "owner": "Hooks",
+      "method": "living_equipment_change"
+    },
+    {
+      "id": 122,
+      "owner": "Hooks",
+      "method": "living_equipment_listened"
+    },
+    {
+      "id": 123,
+      "owner": "Hooks",
+      "method": "sign_changed"
+    },
+    {
+      "id": 124,
+      "owner": "Hooks",
+      "method": "standalone_models"
+    },
+    {
+      "id": 125,
+      "owner": "Hooks",
+      "method": "player_container_open"
+    },
+    {
+      "id": 126,
+      "owner": "Hooks",
+      "method": "player_container_close"
+    },
+    {
+      "id": 127,
+      "owner": "Hooks",
+      "method": "player_toggle_flight"
+    },
+    {
+      "id": 128,
+      "owner": "Hooks",
+      "method": "anvil_damaged"
+    },
+    {
+      "id": 129,
+      "owner": "Hooks",
+      "method": "arrow_loose"
+    },
+    {
+      "id": 130,
+      "owner": "Hooks",
+      "method": "beacon_state_change"
+    },
+    {
+      "id": 131,
+      "owner": "Hooks",
+      "method": "bell_ring"
+    },
+    {
+      "id": 132,
+      "owner": "Hooks",
+      "method": "block_break_progress_update"
+    },
+    {
+      "id": 133,
+      "owner": "Hooks",
+      "method": "block_burn"
+    },
+    {
+      "id": 134,
+      "owner": "Hooks",
+      "method": "block_cook"
+    },
+    {
+      "id": 135,
+      "owner": "Hooks",
+      "method": "block_damage_abort"
+    },
+    {
+      "id": 136,
+      "owner": "Hooks",
+      "method": "block_dispense_armor"
+    },
+    {
+      "id": 137,
+      "owner": "Hooks",
+      "method": "block_fade"
+    },
+    {
+      "id": 138,
+      "owner": "Hooks",
+      "method": "block_failed_dispense"
+    },
+    {
+      "id": 139,
+      "owner": "Hooks",
+      "method": "block_form"
+    },
+    {
+      "id": 141,
+      "owner": "Hooks",
+      "method": "block_lock_check"
+    },
+    {
+      "id": 142,
+      "owner": "Hooks",
+      "method": "block_receive_game"
+    },
+    {
+      "id": 143,
+      "owner": "Hooks",
+      "method": "block_shear_entity"
+    },
+    {
+      "id": 144,
+      "owner": "Hooks",
+      "method": "brewing_complete"
+    },
+    {
+      "id": 145,
+      "owner": "Hooks",
+      "method": "brewing_fuel"
+    },
+    {
+      "id": 146,
+      "owner": "Hooks",
+      "method": "brewing_start"
+    },
+    {
+      "id": 147,
+      "owner": "Hooks",
+      "method": "broadcast_message"
+    },
+    {
+      "id": 148,
+      "owner": "Hooks",
+      "method": "campfire_start"
+    },
+    {
+      "id": 149,
+      "owner": "Hooks",
+      "method": "cauldron_level_changed"
+    },
+    {
+      "id": 150,
+      "owner": "Hooks",
+      "method": "item_consumption_teleport"
+    },
+    {
+      "id": 151,
+      "owner": "Hooks",
+      "method": "compost_item"
+    },
+    {
+      "id": 152,
+      "owner": "Hooks",
+      "method": "crafter_craft"
+    },
+    {
+      "id": 153,
+      "owner": "Hooks",
+      "method": "creeper_ignite"
+    },
+    {
+      "id": 154,
+      "owner": "Hooks",
+      "method": "creeper_power"
+    },
+    {
+      "id": 155,
+      "owner": "Hooks",
+      "method": "critical_hit"
+    },
+    {
+      "id": 156,
+      "owner": "Hooks",
+      "method": "difficulty_changed"
+    },
+    {
+      "id": 157,
+      "owner": "Hooks",
+      "method": "dragon_egg_form"
+    },
+    {
+      "id": 158,
+      "owner": "Hooks",
+      "method": "enchant_item"
+    },
+    {
+      "id": 160,
+      "owner": "Hooks",
+      "method": "entities_load"
+    },
+    {
+      "id": 161,
+      "owner": "Hooks",
+      "method": "entities_unload"
+    },
+    {
+      "id": 162,
+      "owner": "Hooks",
+      "method": "entity_break_door"
+    },
+    {
+      "id": 163,
+      "owner": "Hooks",
+      "method": "entity_breed"
+    },
+    {
+      "id": 164,
+      "owner": "Hooks",
+      "method": "entity_change_block"
+    },
+    {
+      "id": 165,
+      "owner": "Hooks",
+      "method": "entity_drop_item"
+    },
+    {
+      "id": 166,
+      "owner": "Hooks",
+      "method": "entity_enter_block"
+    },
+    {
+      "id": 167,
+      "owner": "Hooks",
+      "method": "entity_enter_love_mode"
+    },
+    {
+      "id": 168,
+      "owner": "Hooks",
+      "method": "entity_portal"
+    },
+    {
+      "id": 169,
+      "owner": "Hooks",
+      "method": "entity_pose_change"
+    },
+    {
+      "id": 170,
+      "owner": "Hooks",
+      "method": "entity_shoot_bow"
+    },
+    {
+      "id": 171,
+      "owner": "Hooks",
+      "method": "entity_tame"
+    },
+    {
+      "id": 172,
+      "owner": "Hooks",
+      "method": "entity_teleport"
+    },
+    {
+      "id": 173,
+      "owner": "Hooks",
+      "method": "entity_toggle_glide"
+    },
+    {
+      "id": 174,
+      "owner": "Hooks",
+      "method": "entity_unleash"
+    },
+    {
+      "id": 175,
+      "owner": "Hooks",
+      "method": "exp_bottle"
+    },
+    {
+      "id": 176,
+      "owner": "Hooks",
+      "method": "pickup_xp"
+    },
+    {
+      "id": 177,
+      "owner": "Hooks",
+      "method": "explosion_prime"
+    },
+    {
+      "id": 178,
+      "owner": "Hooks",
+      "method": "firework_explode"
+    },
+    {
+      "id": 179,
+      "owner": "Hooks",
+      "method": "fluid_level_change"
+    },
+    {
+      "id": 180,
+      "owner": "Hooks",
+      "method": "framerate_limit"
+    },
+    {
+      "id": 181,
+      "owner": "Hooks",
+      "method": "furnace_burn"
+    },
+    {
+      "id": 182,
+      "owner": "Hooks",
+      "method": "furnace_extract"
+    },
+    {
+      "id": 183,
+      "owner": "Hooks",
+      "method": "furnace_smelt"
+    },
+    {
+      "id": 184,
+      "owner": "Hooks",
+      "method": "furnace_start_smelt"
+    },
+    {
+      "id": 185,
+      "owner": "Hooks",
+      "method": "hopper_inventory_search"
+    },
+    {
+      "id": 186,
+      "owner": "Hooks",
+      "method": "hopper_pickup_item"
+    },
+    {
+      "id": 187,
+      "owner": "Hooks",
+      "method": "ingredient"
+    },
+    {
+      "id": 188,
+      "owner": "Hooks",
+      "method": "inventory_block_start"
+    },
+    {
+      "id": 189,
+      "owner": "Hooks",
+      "method": "inventory_move_item"
+    },
+    {
+      "id": 190,
+      "owner": "Hooks",
+      "method": "item_crafted"
+    },
+    {
+      "id": 191,
+      "owner": "Hooks",
+      "method": "item_despawn"
+    },
+    {
+      "id": 192,
+      "owner": "Hooks",
+      "method": "item_expire"
+    },
+    {
+      "id": 193,
+      "owner": "Hooks",
+      "method": "item_spawn"
+    },
+    {
+      "id": 194,
+      "owner": "Hooks",
+      "method": "leaves_decay"
+    },
+    {
+      "id": 195,
+      "owner": "Hooks",
+      "method": "lightning_strike"
+    },
+    {
+      "id": 196,
+      "owner": "Hooks",
+      "method": "moisture_change"
+    },
+    {
+      "id": 197,
+      "owner": "Hooks",
+      "method": "anvil_craft_post"
+    },
+    {
+      "id": 198,
+      "owner": "Hooks",
+      "method": "anvil_craft_pre"
+    },
+    {
+      "id": 199,
+      "owner": "Hooks",
+      "method": "armor_stand_manipulate"
+    },
+    {
+      "id": 200,
+      "owner": "Hooks",
+      "method": "bucket_empty"
+    },
+    {
+      "id": 201,
+      "owner": "Hooks",
+      "method": "container_opened"
+    },
+    {
+      "id": 202,
+      "owner": "Hooks",
+      "method": "creative_slot"
+    },
+    {
+      "id": 203,
+      "owner": "Hooks",
+      "method": "food_level_changed"
+    },
+    {
+      "id": 204,
+      "owner": "Hooks",
+      "method": "hanging_break"
+    },
+    {
+      "id": 205,
+      "owner": "Hooks",
+      "method": "hanging_place"
+    },
+    {
+      "id": 206,
+      "owner": "Hooks",
+      "method": "player_changed_dimension"
+    },
+    {
+      "id": 207,
+      "owner": "Hooks",
+      "method": "player_clone"
+    },
+    {
+      "id": 208,
+      "owner": "Hooks",
+      "method": "player_commands_sent"
+    },
+    {
+      "id": 209,
+      "owner": "Hooks",
+      "method": "player_destroy_item"
+    },
+    {
+      "id": 210,
+      "owner": "Hooks",
+      "method": "player_fish"
+    },
+    {
+      "id": 211,
+      "owner": "Hooks",
+      "method": "player_flower_pot_manipulate"
+    },
+    {
+      "id": 212,
+      "owner": "Hooks",
+      "method": "player_game_mode_changed"
+    },
+    {
+      "id": 213,
+      "owner": "Hooks",
+      "method": "player_insert_lectern_book"
+    },
+    {
+      "id": 214,
+      "owner": "Hooks",
+      "method": "player_item_frame_change"
+    },
+    {
+      "id": 215,
+      "owner": "Hooks",
+      "method": "player_item_mend"
+    },
+    {
+      "id": 216,
+      "owner": "Hooks",
+      "method": "player_lectern_page_change"
+    },
+    {
+      "id": 217,
+      "owner": "Hooks",
+      "method": "player_login"
+    },
+    {
+      "id": 218,
+      "owner": "Hooks",
+      "method": "player_sprint"
+    },
+    {
+      "id": 219,
+      "owner": "Hooks",
+      "method": "player_swap_hands"
+    },
+    {
+      "id": 220,
+      "owner": "Hooks",
+      "method": "player_take_lectern_book"
+    },
+    {
+      "id": 221,
+      "owner": "Hooks",
+      "method": "player_teleported"
+    },
+    {
+      "id": 222,
+      "owner": "Hooks",
+      "method": "player_totem"
+    },
+    {
+      "id": 223,
+      "owner": "Hooks",
+      "method": "resource_pack_status"
+    },
+    {
+      "id": 224,
+      "owner": "Hooks",
+      "method": "spawn_change"
+    },
+    {
+      "id": 225,
+      "owner": "Hooks",
+      "method": "tnt_primed"
+    },
+    {
+      "id": 226,
+      "owner": "Hooks",
+      "method": "vehicle_create"
+    },
+    {
+      "id": 227,
+      "owner": "Hooks",
+      "method": "vehicle_damage"
+    },
+    {
+      "id": 228,
+      "owner": "Hooks",
+      "method": "vehicle_destroy"
+    },
+    {
+      "id": 229,
+      "owner": "Hooks",
+      "method": "vehicle_moved"
+    },
+    {
+      "id": 230,
+      "owner": "Hooks",
+      "method": "world_border_bounds_changed"
+    },
+    {
+      "id": 231,
+      "owner": "Hooks",
+      "method": "world_border_center_changed"
+    },
+    {
+      "id": 232,
+      "owner": "Hooks",
+      "method": "player_advancement_done"
+    },
+    {
+      "id": 233,
+      "owner": "Hooks",
+      "method": "player_advancement_progress"
+    },
+    {
+      "id": 234,
+      "owner": "Hooks",
+      "method": "player_arm_swing"
+    },
+    {
+      "id": 235,
+      "owner": "Hooks",
+      "method": "player_attack_cooldown_reset"
+    },
+    {
+      "id": 236,
+      "owner": "Hooks",
+      "method": "player_bed_enter"
+    },
+    {
+      "id": 237,
+      "owner": "Hooks",
+      "method": "player_bed_leave"
+    },
+    {
+      "id": 238,
+      "owner": "Hooks",
+      "method": "player_bucket_entity"
+    },
+    {
+      "id": 239,
+      "owner": "Hooks",
+      "method": "player_bundle_item_select"
+    },
+    {
+      "id": 240,
+      "owner": "Hooks",
+      "method": "player_change_beacon_effect"
+    },
+    {
+      "id": 241,
+      "owner": "Hooks",
+      "method": "player_client_loaded_world"
+    },
+    {
+      "id": 242,
+      "owner": "Hooks",
+      "method": "player_deep_sleep"
+    },
+    {
+      "id": 243,
+      "owner": "Hooks",
+      "method": "player_edit_book"
+    },
+    {
+      "id": 244,
+      "owner": "Hooks",
+      "method": "player_egg_throw"
+    },
+    {
+      "id": 245,
+      "owner": "Hooks",
+      "method": "player_elytra_boost"
+    },
+    {
+      "id": 246,
+      "owner": "Hooks",
+      "method": "player_exp_cooldown_change"
+    },
+    {
+      "id": 247,
+      "owner": "Hooks",
+      "method": "player_input"
+    },
+    {
+      "id": 248,
+      "owner": "Hooks",
+      "method": "player_item_cooldown"
+    },
+    {
+      "id": 249,
+      "owner": "Hooks",
+      "method": "player_switch_hotbar_slot_pre"
+    },
+    {
+      "id": 250,
+      "owner": "Hooks",
+      "method": "player_switch_hotbar_slot_post"
+    },
+    {
+      "id": 251,
+      "owner": "Hooks",
+      "method": "player_jump"
+    },
+    {
+      "id": 252,
+      "owner": "Hooks",
+      "method": "player_kicked"
+    },
+    {
+      "id": 253,
+      "owner": "Hooks",
+      "method": "player_launch_projectile"
+    },
+    {
+      "id": 254,
+      "owner": "Hooks",
+      "method": "player_level_change"
+    },
+    {
+      "id": 255,
+      "owner": "Hooks",
+      "method": "player_loom_pattern_select"
+    },
+    {
+      "id": 256,
+      "owner": "Hooks",
+      "method": "player_map_filled"
+    },
+    {
+      "id": 257,
+      "owner": "Hooks",
+      "method": "player_name_entity"
+    },
+    {
+      "id": 258,
+      "owner": "Hooks",
+      "method": "player_open_sign"
+    },
+    {
+      "id": 259,
+      "owner": "Hooks",
+      "method": "player_pick_item"
+    },
+    {
+      "id": 260,
+      "owner": "Hooks",
+      "method": "player_pickup_arrow"
+    },
+    {
+      "id": 261,
+      "owner": "Hooks",
+      "method": "player_ready_arrow"
+    },
+    {
+      "id": 262,
+      "owner": "Hooks",
+      "method": "player_recipe_book_click"
+    },
+    {
+      "id": 263,
+      "owner": "Hooks",
+      "method": "player_recipe_book_settings_change"
+    },
+    {
+      "id": 264,
+      "owner": "Hooks",
+      "method": "player_recipe_discovered"
+    },
+    {
+      "id": 265,
+      "owner": "Hooks",
+      "method": "player_riptide"
+    },
+    {
+      "id": 266,
+      "owner": "Hooks",
+      "method": "player_shear_entity"
+    },
+    {
+      "id": 267,
+      "owner": "Hooks",
+      "method": "player_shield_disable"
+    },
+    {
+      "id": 268,
+      "owner": "Hooks",
+      "method": "player_stat_award"
+    },
+    {
+      "id": 269,
+      "owner": "Hooks",
+      "method": "player_stonecutter_recipe_select"
+    },
+    {
+      "id": 270,
+      "owner": "Hooks",
+      "method": "player_stop_spectating_entity"
+    },
+    {
+      "id": 271,
+      "owner": "Hooks",
+      "method": "player_stop_using_item"
+    },
+    {
+      "id": 272,
+      "owner": "Hooks",
+      "method": "player_swap_with_equipment_slot"
+    },
+    {
+      "id": 273,
+      "owner": "Hooks",
+      "method": "player_teleport_end_gateway"
+    },
+    {
+      "id": 274,
+      "owner": "Hooks",
+      "method": "player_toggle_entity_age_lock"
+    },
+    {
+      "id": 275,
+      "owner": "Hooks",
+      "method": "player_toggle_sneak"
+    },
+    {
+      "id": 276,
+      "owner": "Hooks",
+      "method": "player_trade"
+    },
+    {
+      "id": 277,
+      "owner": "Hooks",
+      "method": "player_unleash_entity"
+    },
+    {
+      "id": 278,
+      "owner": "Hooks",
+      "method": "player_velocity"
+    },
+    {
+      "id": 279,
+      "owner": "Hooks",
+      "method": "portal_create"
+    },
+    {
+      "id": 280,
+      "owner": "Hooks",
+      "method": "potion_splash"
+    },
+    {
+      "id": 281,
+      "owner": "Hooks",
+      "method": "prepare_hopper_transfer"
+    },
+    {
+      "id": 282,
+      "owner": "Hooks",
+      "method": "prepare_item_craft"
+    },
+    {
+      "id": 283,
+      "owner": "Hooks",
+      "method": "prepare_item_enchant"
+    },
+    {
+      "id": 284,
+      "owner": "Hooks",
+      "method": "prepare_smithing"
+    },
+    {
+      "id": 285,
+      "owner": "Hooks",
+      "method": "projectile_launch"
+    },
+    {
+      "id": 286,
+      "owner": "Hooks",
+      "method": "raid_spawn_wave"
+    },
+    {
+      "id": 287,
+      "owner": "Hooks",
+      "method": "raid_state_change"
+    },
+    {
+      "id": 288,
+      "owner": "Hooks",
+      "method": "sculk_bloom"
+    },
+    {
+      "id": 289,
+      "owner": "Hooks",
+      "method": "sleep_finished_time"
+    },
+    {
+      "id": 290,
+      "owner": "Hooks",
+      "method": "sponge_absorb"
+    },
+    {
+      "id": 291,
+      "owner": "Hooks",
+      "method": "tab_complete"
+    },
+    {
+      "id": 292,
+      "owner": "Hooks",
+      "method": "target_hit"
+    },
+    {
+      "id": 293,
+      "owner": "Hooks",
+      "method": "thunder_change"
+    },
+    {
+      "id": 294,
+      "owner": "Hooks",
+      "method": "time_skip"
+    },
+    {
+      "id": 295,
+      "owner": "Hooks",
+      "method": "trade_select"
+    },
+    {
+      "id": 296,
+      "owner": "Hooks",
+      "method": "trade_with_villager"
+    },
+    {
+      "id": 297,
+      "owner": "Hooks",
+      "method": "vault_change_state"
+    },
+    {
+      "id": 298,
+      "owner": "Hooks",
+      "method": "vault_loot"
+    },
+    {
+      "id": 299,
+      "owner": "Hooks",
+      "method": "weather_change"
+    },
+    {
+      "id": 300,
+      "owner": "Hooks",
+      "method": "whitelist_state_update"
+    },
+    {
+      "id": 301,
+      "owner": "Hooks",
+      "method": "world_border_bounds_change_finish"
+    },
+    {
+      "id": 302,
+      "owner": "Hooks",
+      "method": "world_saved"
+    },
+    {
+      "id": 303,
+      "owner": "Hooks",
+      "method": "living_drown"
+    },
+    {
+      "id": 304,
+      "owner": "Hooks",
+      "method": "living_fall"
+    },
+    {
+      "id": 305,
+      "owner": "Hooks",
+      "method": "living_heal"
+    },
+    {
+      "id": 306,
+      "owner": "Hooks",
+      "method": "living_jump"
+    },
+    {
+      "id": 307,
+      "owner": "Hooks",
+      "method": "container_loot_filled"
+    },
+    {
+      "id": 308,
+      "owner": "Hooks",
+      "method": "add_attribute_tooltips"
+    },
+    {
+      "id": 309,
+      "owner": "Hooks",
+      "method": "add_client_reload_listeners"
+    },
+    {
+      "id": 310,
+      "owner": "Hooks",
+      "method": "add_pack_finders"
+    },
+    {
+      "id": 311,
+      "owner": "Hooks",
+      "method": "add_section_geometry"
+    },
+    {
+      "id": 312,
+      "owner": "Hooks",
+      "method": "add_server_reload_listeners"
+    },
+    {
+      "id": 313,
+      "owner": "Hooks",
+      "method": "alter_ground"
+    },
+    {
+      "id": 314,
+      "owner": "Hooks",
+      "method": "animal_tame"
+    },
+    {
+      "id": 315,
+      "owner": "Hooks",
+      "method": "anvil_update"
+    },
+    {
+      "id": 316,
+      "owner": "Hooks",
+      "method": "arm_pose_transform"
+    },
+    {
+      "id": 317,
+      "owner": "Hooks",
+      "method": "armor_hurt"
+    },
+    {
+      "id": 318,
+      "owner": "Hooks",
+      "method": "arrow_nock"
+    },
+    {
+      "id": 319,
+      "owner": "Hooks",
+      "method": "baby_entity_spawn"
+    },
+    {
+      "id": 320,
+      "owner": "Hooks",
+      "method": "bake_model_loader"
+    },
+    {
+      "id": 321,
+      "owner": "Hooks",
+      "method": "block_drops"
+    },
+    {
+      "id": 322,
+      "owner": "Hooks",
+      "method": "block_entity_type_add_blocks"
+    },
+    {
+      "id": 323,
+      "owner": "Hooks",
+      "method": "block_grow_feature"
+    },
+    {
+      "id": 324,
+      "owner": "Hooks",
+      "method": "block_screen_effect_draw"
+    },
+    {
+      "id": 325,
+      "owner": "Hooks",
+      "method": "block_tool_modification"
+    },
+    {
+      "id": 326,
+      "owner": "Hooks",
+      "method": "bonemeal"
+    },
+    {
+      "id": 327,
+      "owner": "Hooks",
+      "method": "build_creative_mode_tab_contents"
+    },
+    {
+      "id": 328,
+      "owner": "Hooks",
+      "method": "calculate_player_turn"
+    },
+    {
+      "id": 329,
+      "owner": "Hooks",
+      "method": "camera_pose"
+    },
+    {
+      "id": 330,
+      "owner": "Hooks",
+      "method": "camera_submersion"
+    },
+    {
+      "id": 331,
+      "owner": "Hooks",
+      "method": "camera_type_cycle"
+    },
+    {
+      "id": 332,
+      "owner": "Hooks",
+      "method": "can_continue_sleeping"
+    },
+    {
+      "id": 333,
+      "owner": "Hooks",
+      "method": "can_player_sleep"
+    },
+    {
+      "id": 334,
+      "owner": "Hooks",
+      "method": "chat_recipient"
+    },
+    {
+      "id": 335,
+      "owner": "Hooks",
+      "method": "chat_suggestion_applied"
+    },
+    {
+      "id": 336,
+      "owner": "Hooks",
+      "method": "chunk_ticket_level_updated"
+    },
+    {
+      "id": 337,
+      "owner": "Hooks",
+      "method": "chunk_watch"
+    },
+    {
+      "id": 338,
+      "owner": "Hooks",
+      "method": "chunk_sent"
+    },
+    {
+      "id": 339,
+      "owner": "Hooks",
+      "method": "chunk_unwatch"
+    },
+    {
+      "id": 340,
+      "owner": "Hooks",
+      "method": "client_attack_target"
+    },
+    {
+      "id": 341,
+      "owner": "Hooks",
+      "method": "client_chat"
+    },
+    {
+      "id": 342,
+      "owner": "Hooks",
+      "method": "client_chat_received"
+    },
+    {
+      "id": 343,
+      "owner": "Hooks",
+      "method": "client_chunk_load"
+    },
+    {
+      "id": 344,
+      "owner": "Hooks",
+      "method": "client_chunk_unload"
+    },
+    {
+      "id": 345,
+      "owner": "Hooks",
+      "method": "client_information_updated"
+    },
+    {
+      "id": 346,
+      "owner": "Hooks",
+      "method": "client_mining_predict"
+    },
+    {
+      "id": 347,
+      "owner": "Hooks",
+      "method": "client_packet"
+    },
+    {
+      "id": 348,
+      "owner": "Hooks",
+      "method": "client_packet_send"
+    },
+    {
+      "id": 349,
+      "owner": "Hooks",
+      "method": "client_pause_change_pre"
+    },
+    {
+      "id": 350,
+      "owner": "Hooks",
+      "method": "client_pause_change_post"
+    },
+    {
+      "id": 351,
+      "owner": "Hooks",
+      "method": "client_player_change_game_type"
+    },
+    {
+      "id": 352,
+      "owner": "Hooks",
+      "method": "client_player_clone"
+    },
+    {
+      "id": 353,
+      "owner": "Hooks",
+      "method": "client_player_logging_in"
+    },
+    {
+      "id": 354,
+      "owner": "Hooks",
+      "method": "client_player_logging_out"
+    },
+    {
+      "id": 356,
+      "owner": "Hooks",
+      "method": "menu_background"
+    },
+    {
+      "id": 357,
+      "owner": "Hooks",
+      "method": "client_setup"
+    },
+    {
+      "id": 358,
+      "owner": "Hooks",
+      "method": "client_stopped"
+    },
+    {
+      "id": 359,
+      "owner": "Hooks",
+      "method": "client_stopping"
+    },
+    {
+      "id": 362,
+      "owner": "Hooks",
+      "method": "component_hover"
+    },
+    {
+      "id": 363,
+      "owner": "Hooks",
+      "method": "compute_fov_modifier"
+    },
+    {
+      "id": 364,
+      "owner": "Hooks",
+      "method": "console_line"
+    },
+    {
+      "id": 365,
+      "owner": "Hooks",
+      "method": "crafting_result"
+    },
+    {
+      "id": 366,
+      "owner": "Hooks",
+      "method": "create_fluid_source"
+    },
+    {
+      "id": 367,
+      "owner": "Hooks",
+      "method": "create_skull_models"
+    },
+    {
+      "id": 368,
+      "owner": "Hooks",
+      "method": "create_spawn_position"
+    },
+    {
+      "id": 369,
+      "owner": "Hooks",
+      "method": "crop_grow_pre"
+    },
+    {
+      "id": 370,
+      "owner": "Hooks",
+      "method": "crop_grow_post"
+    },
+    {
+      "id": 371,
+      "owner": "Hooks",
+      "method": "custom_click_action"
+    },
+    {
+      "id": 372,
+      "owner": "Hooks",
+      "method": "modify_custom_spawners"
+    },
+    {
+      "id": 373,
+      "owner": "Hooks",
+      "method": "custom_spawner_tick"
+    },
+    {
+      "id": 374,
+      "owner": "Hooks",
+      "method": "customize_boss_event_progress"
+    },
+    {
+      "id": 375,
+      "owner": "Hooks",
+      "method": "customize_chat_overlay"
+    },
+    {
+      "id": 376,
+      "owner": "Hooks",
+      "method": "data_maps_updated"
+    },
+    {
+      "id": 377,
+      "owner": "Hooks",
+      "method": "debug_entry_lines"
+    },
+    {
+      "id": 378,
+      "owner": "Hooks",
+      "method": "debug_renderer_draw"
+    },
+    {
+      "id": 379,
+      "owner": "Hooks",
+      "method": "default_components_bound"
+    },
+    {
+      "id": 380,
+      "owner": "Hooks",
+      "method": "dimension_transition_screen_draw"
+    },
+    {
+      "id": 381,
+      "owner": "Hooks",
+      "method": "effect_particle_modification"
+    },
+    {
+      "id": 382,
+      "owner": "Hooks",
+      "method": "enchanted_block_loot"
+    },
+    {
+      "id": 383,
+      "owner": "Hooks",
+      "method": "enchanted_entity_loot"
+    },
+    {
+      "id": 384,
+      "owner": "Hooks",
+      "method": "enchantment_level_set"
+    },
+    {
+      "id": 385,
+      "owner": "Hooks",
+      "method": "ender_entity_teleport"
+    },
+    {
+      "id": 386,
+      "owner": "Hooks",
+      "method": "enderman_anger"
+    },
+    {
+      "id": 387,
+      "owner": "Hooks",
+      "method": "entity_change_block_pre"
+    },
+    {
+      "id": 388,
+      "owner": "Hooks",
+      "method": "entity_constructing"
+    },
+    {
+      "id": 389,
+      "owner": "Hooks",
+      "method": "entity_entering_section"
+    },
+    {
+      "id": 390,
+      "owner": "Hooks",
+      "method": "entity_interact_specific"
+    },
+    {
+      "id": 391,
+      "owner": "Hooks",
+      "method": "entity_invulnerability_check"
+    },
+    {
+      "id": 392,
+      "owner": "Hooks",
+      "method": "entity_mob_griefing"
+    },
+    {
+      "id": 393,
+      "owner": "Hooks",
+      "method": "entity_move"
+    },
+    {
+      "id": 394,
+      "owner": "Hooks",
+      "method": "entity_outline"
+    },
+    {
+      "id": 396,
+      "owner": "Hooks",
+      "method": "entity_size"
+    },
+    {
+      "id": 397,
+      "owner": "Hooks",
+      "method": "entity_struck_by_lightning"
+    },
+    {
+      "id": 398,
+      "owner": "Hooks",
+      "method": "entity_travel_to_dimension"
+    },
+    {
+      "id": 399,
+      "owner": "Hooks",
+      "method": "explosion_knockback"
+    },
+    {
+      "id": 400,
+      "owner": "Hooks",
+      "method": "explosion_start"
+    },
+    {
+      "id": 401,
+      "owner": "Hooks",
+      "method": "extend_poi_types"
+    },
+    {
+      "id": 402,
+      "owner": "Hooks",
+      "method": "extract_block_screen_effect"
+    },
+    {
+      "id": 403,
+      "owner": "Hooks",
+      "method": "farmland_trample"
+    },
+    {
+      "id": 404,
+      "owner": "Hooks",
+      "method": "finalize_spawn"
+    },
+    {
+      "id": 405,
+      "owner": "Hooks",
+      "method": "flip_frame"
+    },
+    {
+      "id": 406,
+      "owner": "Hooks",
+      "method": "fluid_flow"
+    },
+    {
+      "id": 407,
+      "owner": "Hooks",
+      "method": "fluid_place_block"
+    },
+    {
+      "id": 408,
+      "owner": "Hooks",
+      "method": "fluid_tick"
+    },
+    {
+      "id": 409,
+      "owner": "Hooks",
+      "method": "fluid_tooltip"
+    },
+    {
+      "id": 410,
+      "owner": "Hooks",
+      "method": "game_rule_changed"
+    },
+    {
+      "id": 411,
+      "owner": "Hooks",
+      "method": "game_shutting_down"
+    },
+    {
+      "id": 412,
+      "owner": "Hooks",
+      "method": "gather_effect_screen_tooltips"
+    },
+    {
+      "id": 413,
+      "owner": "Hooks",
+      "method": "gather_skipped_attribute_tooltips"
+    },
+    {
+      "id": 414,
+      "owner": "Hooks",
+      "method": "get_arm_pose"
+    },
+    {
+      "id": 415,
+      "owner": "Hooks",
+      "method": "get_enchantment_level"
+    },
+    {
+      "id": 416,
+      "owner": "Hooks",
+      "method": "grindstone_place"
+    },
+    {
+      "id": 417,
+      "owner": "Hooks",
+      "method": "grindstone_take"
+    },
+    {
+      "id": 418,
+      "owner": "Hooks",
+      "method": "gui_layer_draw"
+    },
+    {
+      "id": 419,
+      "owner": "Hooks",
+      "method": "gui_render_post"
+    },
+    {
+      "id": 420,
+      "owner": "Hooks",
+      "method": "ingredient_test"
+    },
+    {
+      "id": 421,
+      "owner": "Hooks",
+      "method": "instantiate_block_state_definition"
+    },
+    {
+      "id": 422,
+      "owner": "Hooks",
+      "method": "item_attribute_modifier"
+    },
+    {
+      "id": 423,
+      "owner": "Hooks",
+      "method": "item_fished"
+    },
+    {
+      "id": 424,
+      "owner": "Hooks",
+      "method": "item_model_property"
+    },
+    {
+      "id": 425,
+      "owner": "Hooks",
+      "method": "item_model_range_property"
+    },
+    {
+      "id": 426,
+      "owner": "Hooks",
+      "method": "item_model_select_property"
+    },
+    {
+      "id": 427,
+      "owner": "Hooks",
+      "method": "item_model_update"
+    },
+    {
+      "id": 428,
+      "owner": "Hooks",
+      "method": "item_picked_up_partial"
+    },
+    {
+      "id": 429,
+      "owner": "Hooks",
+      "method": "item_picked_up_post"
+    },
+    {
+      "id": 430,
+      "owner": "Hooks",
+      "method": "item_smelted"
+    },
+    {
+      "id": 431,
+      "owner": "Hooks",
+      "method": "item_stacked_on_other"
+    },
+    {
+      "id": 432,
+      "owner": "Hooks",
+      "method": "item_tint_source"
+    },
+    {
+      "id": 433,
+      "owner": "Hooks",
+      "method": "item_tooltip"
+    },
+    {
+      "id": 434,
+      "owner": "Hooks",
+      "method": "item_toss"
+    },
+    {
+      "id": 435,
+      "owner": "Hooks",
+      "method": "key_mapping_pre"
+    },
+    {
+      "id": 436,
+      "owner": "Hooks",
+      "method": "left_click_empty"
+    },
+    {
+      "id": 437,
+      "owner": "Hooks",
+      "method": "level_save"
+    },
+    {
+      "id": 438,
+      "owner": "Hooks",
+      "method": "play_level_sound_at_position"
+    },
+    {
+      "id": 439,
+      "owner": "Hooks",
+      "method": "play_level_sound_at_entity"
+    },
+    {
+      "id": 440,
+      "owner": "Hooks",
+      "method": "living_change_target"
+    },
+    {
+      "id": 441,
+      "owner": "Hooks",
+      "method": "living_conversion_post"
+    },
+    {
+      "id": 442,
+      "owner": "Hooks",
+      "method": "living_conversion_pre"
+    },
+    {
+      "id": 443,
+      "owner": "Hooks",
+      "method": "living_damage_post"
+    },
+    {
+      "id": 446,
+      "owner": "Hooks",
+      "method": "living_death_message"
+    },
+    {
+      "id": 447,
+      "owner": "Hooks",
+      "method": "living_death_post"
+    },
+    {
+      "id": 448,
+      "owner": "Hooks",
+      "method": "living_destroy_block"
+    },
+    {
+      "id": 449,
+      "owner": "Hooks",
+      "method": "living_drops"
+    },
+    {
+      "id": 450,
+      "owner": "Hooks",
+      "method": "get_equipment_drop_chance"
+    },
+    {
+      "id": 452,
+      "owner": "Hooks",
+      "method": "living_get_projectile"
+    },
+    {
+      "id": 453,
+      "owner": "Hooks",
+      "method": "living_jump_power"
+    },
+    {
+      "id": 454,
+      "owner": "Hooks",
+      "method": "living_speed"
+    },
+    {
+      "id": 455,
+      "owner": "Hooks",
+      "method": "living_flying_speed"
+    },
+    {
+      "id": 456,
+      "owner": "Hooks",
+      "method": "living_shield_block"
+    },
+    {
+      "id": 457,
+      "owner": "Hooks",
+      "method": "living_use_totem"
+    },
+    {
+      "id": 458,
+      "owner": "Hooks",
+      "method": "living_visibility"
+    },
+    {
+      "id": 459,
+      "owner": "Hooks",
+      "method": "map_decoration_types"
+    },
+    {
+      "id": 460,
+      "owner": "Hooks",
+      "method": "menu_extra_data"
+    },
+    {
+      "id": 461,
+      "owner": "Hooks",
+      "method": "menu_links"
+    },
+    {
+      "id": 462,
+      "owner": "Hooks",
+      "method": "mob_despawn"
+    },
+    {
+      "id": 463,
+      "owner": "Hooks",
+      "method": "mob_effect_applicable"
+    },
+    {
+      "id": 464,
+      "owner": "Hooks",
+      "method": "mob_effect_expired"
+    },
+    {
+      "id": 465,
+      "owner": "Hooks",
+      "method": "mob_effect_remove"
+    },
+    {
+      "id": 466,
+      "owner": "Hooks",
+      "method": "mob_spawn_placement_check"
+    },
+    {
+      "id": 467,
+      "owner": "Hooks",
+      "method": "mob_spawn_position_check"
+    },
+    {
+      "id": 468,
+      "owner": "Hooks",
+      "method": "mob_split"
+    },
+    {
+      "id": 469,
+      "owner": "Hooks",
+      "method": "register_configs"
+    },
+    {
+      "id": 470,
+      "owner": "Hooks",
+      "method": "config_loading"
+    },
+    {
+      "id": 471,
+      "owner": "Hooks",
+      "method": "config_reloading"
+    },
+    {
+      "id": 472,
+      "owner": "Hooks",
+      "method": "config_unloading"
+    },
+    {
+      "id": 473,
+      "owner": "Hooks",
+      "method": "mod_mismatch"
+    },
+    {
+      "id": 474,
+      "owner": "Hooks",
+      "method": "model_baking_completed"
+    },
+    {
+      "id": 475,
+      "owner": "Hooks",
+      "method": "movement_input"
+    },
+    {
+      "id": 476,
+      "owner": "Hooks",
+      "method": "note_block_change"
+    },
+    {
+      "id": 477,
+      "owner": "Hooks",
+      "method": "potential_spawns"
+    },
+    {
+      "id": 478,
+      "owner": "Hooks",
+      "method": "village_siege"
+    },
+    {
+      "id": 479,
+      "owner": "Hooks",
+      "method": "neighbor_notify"
+    },
+    {
+      "id": 480,
+      "owner": "Hooks",
+      "method": "note_block_play"
+    },
+    {
+      "id": 481,
+      "owner": "Hooks",
+      "method": "permissions_changed"
+    },
+    {
+      "id": 482,
+      "owner": "Hooks",
+      "method": "player_break_speed"
+    },
+    {
+      "id": 483,
+      "owner": "Hooks",
+      "method": "player_brewed_potion"
+    },
+    {
+      "id": 484,
+      "owner": "Hooks",
+      "method": "player_destroyed_block"
+    },
+    {
+      "id": 485,
+      "owner": "Hooks",
+      "method": "player_enchant_item"
+    },
+    {
+      "id": 486,
+      "owner": "Hooks",
+      "method": "player_flyable_fall"
+    },
+    {
+      "id": 487,
+      "owner": "Hooks",
+      "method": "player_harvest_check"
+    },
+    {
+      "id": 488,
+      "owner": "Hooks",
+      "method": "player_heart_type"
+    },
+    {
+      "id": 489,
+      "owner": "Hooks",
+      "method": "player_inventory_changed"
+    },
+    {
+      "id": 490,
+      "owner": "Hooks",
+      "method": "player_item_smithed"
+    },
+    {
+      "id": 491,
+      "owner": "Hooks",
+      "method": "player_move"
+    },
+    {
+      "id": 492,
+      "owner": "Hooks",
+      "method": "player_name_format"
+    },
+    {
+      "id": 493,
+      "owner": "Hooks",
+      "method": "player_passage_cross"
+    },
+    {
+      "id": 494,
+      "owner": "Hooks",
+      "method": "player_set_spawn"
+    },
+    {
+      "id": 495,
+      "owner": "Hooks",
+      "method": "player_spawn_phantoms"
+    },
+    {
+      "id": 496,
+      "owner": "Hooks",
+      "method": "player_start_spectating_entity"
+    },
+    {
+      "id": 497,
+      "owner": "Hooks",
+      "method": "player_stays_on_ground_surface"
+    },
+    {
+      "id": 498,
+      "owner": "Hooks",
+      "method": "player_tab_list_name_format"
+    },
+    {
+      "id": 499,
+      "owner": "Hooks",
+      "method": "player_xp_change"
+    },
+    {
+      "id": 500,
+      "owner": "Hooks",
+      "method": "player_xp_level_change"
+    },
+    {
+      "id": 501,
+      "owner": "Hooks",
+      "method": "portal_spawn"
+    },
+    {
+      "id": 502,
+      "owner": "Hooks",
+      "method": "potion_brew_post"
+    },
+    {
+      "id": 503,
+      "owner": "Hooks",
+      "method": "potion_brew_pre"
+    },
+    {
+      "id": 504,
+      "owner": "Hooks",
+      "method": "recipe_book_categories"
+    },
+    {
+      "id": 505,
+      "owner": "Hooks",
+      "method": "recipe_property_sets"
+    },
+    {
+      "id": 506,
+      "owner": "Hooks",
+      "method": "recipe_sources"
+    },
+    {
+      "id": 507,
+      "owner": "Hooks",
+      "method": "register_block_state_models"
+    },
+    {
+      "id": 508,
+      "owner": "Hooks",
+      "method": "register_block_tint_sources"
+    },
+    {
+      "id": 509,
+      "owner": "Hooks",
+      "method": "register_cauldron_fluid_content"
+    },
+    {
+      "id": 510,
+      "owner": "Hooks",
+      "method": "register_cauldron_interaction"
+    },
+    {
+      "id": 511,
+      "owner": "Hooks",
+      "method": "register_color_resolvers"
+    },
+    {
+      "id": 512,
+      "owner": "Hooks",
+      "method": "register_debug_entries"
+    },
+    {
+      "id": 513,
+      "owner": "Hooks",
+      "method": "register_debug_renderers"
+    },
+    {
+      "id": 514,
+      "owner": "Hooks",
+      "method": "register_dimension_transition_screen"
+    },
+    {
+      "id": 515,
+      "owner": "Hooks",
+      "method": "register_enchantment_damage_effects"
+    },
+    {
+      "id": 516,
+      "owner": "Hooks",
+      "method": "register_entity_layers"
+    },
+    {
+      "id": 518,
+      "owner": "Hooks",
+      "method": "register_entity_spectator_shaders"
+    },
+    {
+      "id": 519,
+      "owner": "Hooks",
+      "method": "register_fluid_models"
+    },
+    {
+      "id": 520,
+      "owner": "Hooks",
+      "method": "register_game_tests"
+    },
+    {
+      "id": 521,
+      "owner": "Hooks",
+      "method": "register_gui_layers"
+    },
+    {
+      "id": 522,
+      "owner": "Hooks",
+      "method": "register_item_models"
+    },
+    {
+      "id": 523,
+      "owner": "Hooks",
+      "method": "register_item_tint_sources"
+    },
+    {
+      "id": 524,
+      "owner": "Hooks",
+      "method": "register_json_animation_types"
+    },
+    {
+      "id": 525,
+      "owner": "Hooks",
+      "method": "register_layer_definitions"
+    },
+    {
+      "id": 526,
+      "owner": "Hooks",
+      "method": "register_load_conditions"
+    },
+    {
+      "id": 527,
+      "owner": "Hooks",
+      "method": "register_model_loaders"
+    },
+    {
+      "id": 528,
+      "owner": "Hooks",
+      "method": "register_particle_groups"
+    },
+    {
+      "id": 529,
+      "owner": "Hooks",
+      "method": "register_particle_providers"
+    },
+    {
+      "id": 530,
+      "owner": "Hooks",
+      "method": "register_preset_editors"
+    },
+    {
+      "id": 531,
+      "owner": "Hooks",
+      "method": "register_range_select_item_model_property"
+    },
+    {
+      "id": 532,
+      "owner": "Hooks",
+      "method": "register_render_pipelines"
+    },
+    {
+      "id": 534,
+      "owner": "Hooks",
+      "method": "register_select_item_model_property"
+    },
+    {
+      "id": 535,
+      "owner": "Hooks",
+      "method": "register_special_model_renderer"
+    },
+    {
+      "id": 536,
+      "owner": "Hooks",
+      "method": "register_sprite_sources"
+    },
+    {
+      "id": 537,
+      "owner": "Hooks",
+      "method": "register_texture_atlases"
+    },
+    {
+      "id": 538,
+      "owner": "Hooks",
+      "method": "register_villager_professions"
+    },
+    {
+      "id": 539,
+      "owner": "Hooks",
+      "method": "render_arm"
+    },
+    {
+      "id": 540,
+      "owner": "Hooks",
+      "method": "render_frame_post"
+    },
+    {
+      "id": 541,
+      "owner": "Hooks",
+      "method": "render_frame_pre"
+    },
+    {
+      "id": 542,
+      "owner": "Hooks",
+      "method": "render_gui_post"
+    },
+    {
+      "id": 543,
+      "owner": "Hooks",
+      "method": "render_gui_pre"
+    },
+    {
+      "id": 544,
+      "owner": "Hooks",
+      "method": "render_item_in_frame"
+    },
+    {
+      "id": 545,
+      "owner": "Hooks",
+      "method": "render_level_stage"
+    },
+    {
+      "id": 546,
+      "owner": "Hooks",
+      "method": "render_living_post"
+    },
+    {
+      "id": 547,
+      "owner": "Hooks",
+      "method": "render_living_pre"
+    },
+    {
+      "id": 548,
+      "owner": "Hooks",
+      "method": "render_name_tag"
+    },
+    {
+      "id": 549,
+      "owner": "Hooks",
+      "method": "render_player_post"
+    },
+    {
+      "id": 550,
+      "owner": "Hooks",
+      "method": "render_player_pre"
+    },
+    {
+      "id": 551,
+      "owner": "Hooks",
+      "method": "render_tooltip_gather_components"
+    },
+    {
+      "id": 552,
+      "owner": "Hooks",
+      "method": "render_tooltip_pre"
+    },
+    {
+      "id": 553,
+      "owner": "Hooks",
+      "method": "render_tooltip_texture"
+    },
+    {
+      "id": 554,
+      "owner": "Hooks",
+      "method": "right_click_empty"
+    },
+    {
+      "id": 555,
+      "owner": "Hooks",
+      "method": "right_click_item"
+    },
+    {
+      "id": 556,
+      "owner": "Hooks",
+      "method": "scheduled_task"
+    },
+    {
+      "id": 557,
+      "owner": "Hooks",
+      "method": "screen_closing"
+    },
+    {
+      "id": 558,
+      "owner": "Hooks",
+      "method": "screen_exclusion_areas"
+    },
+    {
+      "id": 559,
+      "owner": "Hooks",
+      "method": "screen_init_post"
+    },
+    {
+      "id": 560,
+      "owner": "Hooks",
+      "method": "screen_mouse_button_pressed_post"
+    },
+    {
+      "id": 561,
+      "owner": "Hooks",
+      "method": "screen_mouse_button_released_post"
+    },
+    {
+      "id": 562,
+      "owner": "Hooks",
+      "method": "screen_mouse_dragged_post"
+    },
+    {
+      "id": 563,
+      "owner": "Hooks",
+      "method": "screen_mouse_scrolled_post"
+    },
+    {
+      "id": 564,
+      "owner": "Hooks",
+      "method": "screen_key_pressed_post"
+    },
+    {
+      "id": 565,
+      "owner": "Hooks",
+      "method": "screen_key_released_post"
+    },
+    {
+      "id": 566,
+      "owner": "Hooks",
+      "method": "screen_char_typed_post"
+    },
+    {
+      "id": 567,
+      "owner": "Hooks",
+      "method": "screen_opening"
+    },
+    {
+      "id": 568,
+      "owner": "Hooks",
+      "method": "screen_preedit_pre"
+    },
+    {
+      "id": 569,
+      "owner": "Hooks",
+      "method": "screen_preedit_post"
+    },
+    {
+      "id": 570,
+      "owner": "Hooks",
+      "method": "screen_render_inventory_mob_effects"
+    },
+    {
+      "id": 571,
+      "owner": "Hooks",
+      "method": "screen_render_pre"
+    },
+    {
+      "id": 572,
+      "owner": "Hooks",
+      "method": "screen_render_background"
+    },
+    {
+      "id": 573,
+      "owner": "Hooks",
+      "method": "screen_render_foreground"
+    },
+    {
+      "id": 574,
+      "owner": "Hooks",
+      "method": "screen_room"
+    },
+    {
+      "id": 575,
+      "owner": "Hooks",
+      "method": "screen_transparent_background"
+    },
+    {
+      "id": 576,
+      "owner": "Hooks",
+      "method": "screenshot"
+    },
+    {
+      "id": 577,
+      "owner": "Hooks",
+      "method": "server_chat"
+    },
+    {
+      "id": 578,
+      "owner": "Hooks",
+      "method": "server_tick_rate_changed"
+    },
+    {
+      "id": 579,
+      "owner": "Hooks",
+      "method": "play_sound"
+    },
+    {
+      "id": 580,
+      "owner": "Hooks",
+      "method": "play_sound_source"
+    },
+    {
+      "id": 581,
+      "owner": "Hooks",
+      "method": "play_streaming_source"
+    },
+    {
+      "id": 582,
+      "owner": "Hooks",
+      "method": "sound_engine_load"
+    },
+    {
+      "id": 583,
+      "owner": "Hooks",
+      "method": "spread_players_teleport"
+    },
+    {
+      "id": 584,
+      "owner": "Hooks",
+      "method": "sprite_source"
+    },
+    {
+      "id": 586,
+      "owner": "Hooks",
+      "method": "sweep_attack"
+    },
+    {
+      "id": 587,
+      "owner": "Hooks",
+      "method": "tags_updated"
+    },
+    {
+      "id": 588,
+      "owner": "Hooks",
+      "method": "teleport_command"
+    },
+    {
+      "id": 589,
+      "owner": "Hooks",
+      "method": "texture_atlas_stitched"
+    },
+    {
+      "id": 590,
+      "owner": "Hooks",
+      "method": "tick_target_millis"
+    },
+    {
+      "id": 591,
+      "owner": "Hooks",
+      "method": "toast_add"
+    },
+    {
+      "id": 592,
+      "owner": "Hooks",
+      "method": "touch_input"
+    },
+    {
+      "id": 593,
+      "owner": "Hooks",
+      "method": "use_item_on_block"
+    },
+    {
+      "id": 594,
+      "owner": "Hooks",
+      "method": "validate_tickets"
+    },
+    {
+      "id": 595,
+      "owner": "Hooks",
+      "method": "vanilla_game_event"
+    },
+    {
+      "id": 596,
+      "owner": "Hooks",
+      "method": "viewed_level_sound"
+    },
+    {
+      "id": 597,
+      "owner": "Hooks",
+      "method": "wind_burst"
+    },
+    {
+      "id": 598,
+      "owner": "Hooks",
+      "method": "window_resize"
+    },
+    {
+      "id": 599,
+      "owner": "Hooks",
+      "method": "xp_orb_targeting"
+    },
+    {
+      "id": 600,
+      "owner": "ReloadApply",
+      "method": "apply"
+    },
+    {
+      "id": 601,
+      "owner": "BlockEntityTransform",
+      "method": "transform"
+    },
+    {
+      "id": 602,
+      "owner": "StructureType",
+      "method": "find_generation_point"
+    },
+    {
+      "id": 603,
+      "owner": "StructureType",
+      "method": "load_piece"
+    },
+    {
+      "id": 604,
+      "owner": "StructureType",
+      "method": "after_place"
+    },
+    {
+      "id": 605,
+      "owner": "StructurePiece",
+      "method": "bounding_box"
+    },
+    {
+      "id": 606,
+      "owner": "StructurePiece",
+      "method": "beardifier"
+    },
+    {
+      "id": 607,
+      "owner": "StructurePiece",
+      "method": "post_process"
+    },
+    {
+      "id": 608,
+      "owner": "StructurePiece",
+      "method": "add_additional_save_data"
+    },
+    {
+      "id": 609,
+      "owner": "BlockPart",
+      "method": "block_subscribed"
+    },
+    {
+      "id": 610,
+      "owner": "BlockPart",
+      "method": "explosion_resistance_is_pure"
+    },
+    {
+      "id": 611,
+      "owner": "BlockPart",
+      "method": "neighbor_changed"
+    },
+    {
+      "id": 612,
+      "owner": "BlockPart",
+      "method": "random_tick"
+    },
+    {
+      "id": 613,
+      "owner": "BlockPart",
+      "method": "tick_block"
+    },
+    {
+      "id": 614,
+      "owner": "BlockPart",
+      "method": "update_shape"
+    },
+    {
+      "id": 615,
+      "owner": "BlockPart",
+      "method": "block_signal"
+    },
+    {
+      "id": 616,
+      "owner": "BlockPart",
+      "method": "is_signal_source"
+    },
+    {
+      "id": 617,
+      "owner": "BlockPart",
+      "method": "has_analog_output"
+    },
+    {
+      "id": 618,
+      "owner": "BlockPart",
+      "method": "analog_output"
+    },
+    {
+      "id": 619,
+      "owner": "BlockPart",
+      "method": "can_survive"
+    },
+    {
+      "id": 620,
+      "owner": "BlockPart",
+      "method": "may_place_on"
+    },
+    {
+      "id": 621,
+      "owner": "BlockPart",
+      "method": "is_valid_bonemeal_target"
+    },
+    {
+      "id": 622,
+      "owner": "BlockPart",
+      "method": "is_bonemeal_success"
+    },
+    {
+      "id": 623,
+      "owner": "BlockPart",
+      "method": "perform_bonemeal"
+    },
+    {
+      "id": 624,
+      "owner": "BlockPart",
+      "method": "state_for_placement"
+    },
+    {
+      "id": 625,
+      "owner": "BlockPart",
+      "method": "fire_odds"
+    },
+    {
+      "id": 626,
+      "owner": "BlockPart",
+      "method": "smoke_source"
+    },
+    {
+      "id": 627,
+      "owner": "BlockPart",
+      "method": "adjacent_block_path_type"
+    },
+    {
+      "id": 628,
+      "owner": "BlockPart",
+      "method": "affect_neighbors_after_removal"
+    },
+    {
+      "id": 629,
+      "owner": "BlockPart",
+      "method": "beacon_color_multiplier"
+    },
+    {
+      "id": 630,
+      "owner": "BlockPart",
+      "method": "block_jump_factor"
+    },
+    {
+      "id": 631,
+      "owner": "BlockPart",
+      "method": "block_speed_factor"
+    },
+    {
+      "id": 632,
+      "owner": "BlockPart",
+      "method": "fall_on"
+    },
+    {
+      "id": 633,
+      "owner": "BlockPart",
+      "method": "bounce_on"
+    },
+    {
+      "id": 634,
+      "owner": "BlockPart",
+      "method": "block_path_type"
+    },
+    {
+      "id": 635,
+      "owner": "BlockPart",
+      "method": "block_render_visibility"
+    },
+    {
+      "id": 636,
+      "owner": "BlockPart",
+      "method": "is_slime_block"
+    },
+    {
+      "id": 637,
+      "owner": "BlockPart",
+      "method": "is_sticky_block"
+    },
+    {
+      "id": 638,
+      "owner": "BlockPart",
+      "method": "can_stick_to"
+    },
+    {
+      "id": 639,
+      "owner": "BlockPart",
+      "method": "use_item_on"
+    },
+    {
+      "id": 641,
+      "owner": "BlockPart",
+      "method": "bounce_restitution"
+    },
+    {
+      "id": 642,
+      "owner": "BlockPart",
+      "method": "can_be_connected_to"
+    },
+    {
+      "id": 643,
+      "owner": "BlockPart",
+      "method": "can_be_hydrated"
+    },
+    {
+      "id": 644,
+      "owner": "BlockPart",
+      "method": "can_drop_from_explosion"
+    },
+    {
+      "id": 645,
+      "owner": "BlockPart",
+      "method": "can_entity_destroy"
+    },
+    {
+      "id": 646,
+      "owner": "BlockPart",
+      "method": "can_harvest_block"
+    },
+    {
+      "id": 647,
+      "owner": "BlockPart",
+      "method": "can_sustain_plant"
+    },
+    {
+      "id": 648,
+      "owner": "BlockPart",
+      "method": "clone_item_stack"
+    },
+    {
+      "id": 649,
+      "owner": "BlockPart",
+      "method": "connects_to"
+    },
+    {
+      "id": 650,
+      "owner": "BlockPart",
+      "method": "contents_changed"
+    },
+    {
+      "id": 651,
+      "owner": "BlockPart",
+      "method": "dispense_method"
+    },
+    {
+      "id": 652,
+      "owner": "BlockPart",
+      "method": "enchant_power_bonus"
+    },
+    {
+      "id": 653,
+      "owner": "BlockPart",
+      "method": "entity_inside"
+    },
+    {
+      "id": 654,
+      "owner": "BlockPart",
+      "method": "exp_drop"
+    },
+    {
+      "id": 655,
+      "owner": "BlockPart",
+      "method": "explosion_resistance"
+    },
+    {
+      "id": 656,
+      "owner": "BlockPart",
+      "method": "falling_tick"
+    },
+    {
+      "id": 657,
+      "owner": "BlockPart",
+      "method": "friction"
+    },
+    {
+      "id": 658,
+      "owner": "BlockPart",
+      "method": "ignited_by_lava"
+    },
+    {
+      "id": 659,
+      "owner": "BlockPart",
+      "method": "is_fertile"
+    },
+    {
+      "id": 660,
+      "owner": "BlockPart",
+      "method": "is_fire_source"
+    },
+    {
+      "id": 661,
+      "owner": "BlockPart",
+      "method": "is_ladder"
+    },
+    {
+      "id": 662,
+      "owner": "BlockPart",
+      "method": "is_pathfindable"
+    },
+    {
+      "id": 663,
+      "owner": "BlockPart",
+      "method": "item_after_vertical_collision"
+    },
+    {
+      "id": 664,
+      "owner": "BlockPart",
+      "method": "light_emission"
+    },
+    {
+      "id": 665,
+      "owner": "BlockPart",
+      "method": "makes_open_trapdoor_above_climbable"
+    },
+    {
+      "id": 666,
+      "owner": "BlockPart",
+      "method": "minecart_pass"
+    },
+    {
+      "id": 667,
+      "owner": "BlockPart",
+      "method": "on_block_exploded"
+    },
+    {
+      "id": 668,
+      "owner": "BlockPart",
+      "method": "on_block_state_change"
+    },
+    {
+      "id": 669,
+      "owner": "BlockPart",
+      "method": "on_caught_fire"
+    },
+    {
+      "id": 670,
+      "owner": "BlockPart",
+      "method": "on_destroyed_by_player"
+    },
+    {
+      "id": 671,
+      "owner": "BlockPart",
+      "method": "on_destroyed_by_push_reaction"
+    },
+    {
+      "id": 672,
+      "owner": "BlockPart",
+      "method": "on_neighbor_change"
+    },
+    {
+      "id": 673,
+      "owner": "BlockPart",
+      "method": "on_tree_grow"
+    },
+    {
+      "id": 674,
+      "owner": "BlockPart",
+      "method": "piston_carries_block_entity"
+    },
+    {
+      "id": 675,
+      "owner": "BlockPart",
+      "method": "piston_push_reaction"
+    },
+    {
+      "id": 676,
+      "owner": "BlockPart",
+      "method": "play_hit_sound"
+    },
+    {
+      "id": 677,
+      "owner": "BlockPart",
+      "method": "rail_can_make_slopes"
+    },
+    {
+      "id": 678,
+      "owner": "BlockPart",
+      "method": "rail_direction"
+    },
+    {
+      "id": 679,
+      "owner": "BlockPart",
+      "method": "rail_flexible"
+    },
+    {
+      "id": 680,
+      "owner": "BlockPart",
+      "method": "rail_valid_shape"
+    },
+    {
+      "id": 681,
+      "owner": "BlockPart",
+      "method": "remove_block"
+    },
+    {
+      "id": 682,
+      "owner": "BlockPart",
+      "method": "respawn_position"
+    },
+    {
+      "id": 683,
+      "owner": "BlockPart",
+      "method": "rotate"
+    },
+    {
+      "id": 684,
+      "owner": "BlockPart",
+      "method": "should_check_weak_power"
+    },
+    {
+      "id": 685,
+      "owner": "BlockPart",
+      "method": "should_display_fluid_overlay"
+    },
+    {
+      "id": 686,
+      "owner": "BlockPart",
+      "method": "should_hide_adjacent_fluid_face"
+    },
+    {
+      "id": 687,
+      "owner": "BlockPart",
+      "method": "should_redstone_wire_connect_to"
+    },
+    {
+      "id": 688,
+      "owner": "BlockPart",
+      "method": "sound_type"
+    },
+    {
+      "id": 689,
+      "owner": "BlockPart",
+      "method": "state_at_viewpoint"
+    },
+    {
+      "id": 690,
+      "owner": "BlockPart",
+      "method": "tool_modified_state"
+    },
+    {
+      "id": 691,
+      "owner": "BlockPart",
+      "method": "weak_changes"
+    },
+    {
+      "id": 692,
+      "owner": "BlockEntityPart",
+      "method": "block_entity_subscribed"
+    },
+    {
+      "id": 693,
+      "owner": "BlockEntityPart",
+      "method": "block_entity"
+    },
+    {
+      "id": 694,
+      "owner": "BlockEntityPart",
+      "method": "block_entity_ticks"
+    },
+    {
+      "id": 695,
+      "owner": "BlockEntityPart",
+      "method": "block_entity_tick"
+    },
+    {
+      "id": 696,
+      "owner": "BlockEntityPart",
+      "method": "block_entity_update_tag"
+    },
+    {
+      "id": 697,
+      "owner": "BlockEntityPart",
+      "method": "screen"
+    },
+    {
+      "id": 698,
+      "owner": "BlockEntityPart",
+      "method": "screen_draw"
+    },
+    {
+      "id": 699,
+      "owner": "BlockEntityPart",
+      "method": "screen_click"
+    },
+    {
+      "id": 700,
+      "owner": "BlockEntityPart",
+      "method": "screen_tooltip"
+    },
+    {
+      "id": 701,
+      "owner": "BlockEntityPart",
+      "method": "menu_button"
+    },
+    {
+      "id": 702,
+      "owner": "BlockEntityPart",
+      "method": "block_entity_submit"
+    },
+    {
+      "id": 703,
+      "owner": "BlockEntityPart",
+      "method": "block_entity_render_bounding_box"
+    },
+    {
+      "id": 704,
+      "owner": "BlockEntityPart",
+      "method": "menu_quick_move"
+    },
+    {
+      "id": 705,
+      "owner": "BlockEntityPart",
+      "method": "block_entity_client_tick"
+    },
+    {
+      "id": 706,
+      "owner": "BlockEntityPart",
+      "method": "block_entity_client_ticks"
+    },
+    {
+      "id": 707,
+      "owner": "BlockEntityPart",
+      "method": "block_entity_data_received"
+    },
+    {
+      "id": 708,
+      "owner": "BlockEntityPart",
+      "method": "block_entity_on_load"
+    },
+    {
+      "id": 709,
+      "owner": "BlockEntityPart",
+      "method": "block_entity_view_distance"
+    },
+    {
+      "id": 710,
+      "owner": "BlockEntityPart",
+      "method": "on_chunk_unloaded"
+    },
+    {
+      "id": 711,
+      "owner": "BlockEntityPart",
+      "method": "pre_remove_side_effects"
+    },
+    {
+      "id": 712,
+      "owner": "BlockEntityPart",
+      "method": "stateful_block_entity"
+    },
+    {
+      "id": 713,
+      "owner": "ItemPart",
+      "method": "item_subscribed"
+    },
+    {
+      "id": 715,
+      "owner": "ItemPart",
+      "method": "use_on"
+    },
+    {
+      "id": 717,
+      "owner": "ItemPart",
+      "method": "hurt_enemy"
+    },
+    {
+      "id": 718,
+      "owner": "ItemPart",
+      "method": "inventory_tick"
+    },
+    {
+      "id": 719,
+      "owner": "ItemPart",
+      "method": "item_bar"
+    },
+    {
+      "id": 720,
+      "owner": "ItemPart",
+      "method": "dispense_item"
+    },
+    {
+      "id": 721,
+      "owner": "ItemPart",
+      "method": "tooltip_component"
+    },
+    {
+      "id": 722,
+      "owner": "ItemPart",
+      "method": "tooltip_component_draw"
+    },
+    {
+      "id": 723,
+      "owner": "ItemPart",
+      "method": "item_decorations"
+    },
+    {
+      "id": 726,
+      "owner": "ItemPart",
+      "method": "on_use_tick"
+    },
+    {
+      "id": 727,
+      "owner": "ItemPart",
+      "method": "release_using"
+    },
+    {
+      "id": 728,
+      "owner": "ItemPart",
+      "method": "apply_enchantments"
+    },
+    {
+      "id": 729,
+      "owner": "ItemPart",
+      "method": "can_equip"
+    },
+    {
+      "id": 730,
+      "owner": "ItemPart",
+      "method": "can_fit_inside_container_items"
+    },
+    {
+      "id": 731,
+      "owner": "ItemPart",
+      "method": "can_grindstone_repair"
+    },
+    {
+      "id": 732,
+      "owner": "ItemPart",
+      "method": "can_perform_action"
+    },
+    {
+      "id": 733,
+      "owner": "ItemPart",
+      "method": "contained_fluid"
+    },
+    {
+      "id": 734,
+      "owner": "ItemPart",
+      "method": "crafting_remainder"
+    },
+    {
+      "id": 735,
+      "owner": "ItemPart",
+      "method": "creator_mod_id"
+    },
+    {
+      "id": 736,
+      "owner": "ItemPart",
+      "method": "damage_item"
+    },
+    {
+      "id": 737,
+      "owner": "ItemPart",
+      "method": "empty_contents"
+    },
+    {
+      "id": 738,
+      "owner": "ItemPart",
+      "method": "highlight_tip"
+    },
+    {
+      "id": 739,
+      "owner": "ItemPart",
+      "method": "is_combine_repairable"
+    },
+    {
+      "id": 740,
+      "owner": "ItemPart",
+      "method": "is_not_replaceable_by_pick_action"
+    },
+    {
+      "id": 741,
+      "owner": "ItemPart",
+      "method": "is_piglin_currency"
+    },
+    {
+      "id": 742,
+      "owner": "ItemPart",
+      "method": "is_primary_item_for"
+    },
+    {
+      "id": 743,
+      "owner": "ItemPart",
+      "method": "on_left_click_entity"
+    },
+    {
+      "id": 744,
+      "owner": "ItemPart",
+      "method": "on_entity_swing"
+    },
+    {
+      "id": 745,
+      "owner": "ItemPart",
+      "method": "item_interact_mob"
+    },
+    {
+      "id": 746,
+      "owner": "ItemPart",
+      "method": "makes_piglins_neutral"
+    },
+    {
+      "id": 747,
+      "owner": "ItemPart",
+      "method": "on_block_placed_by"
+    },
+    {
+      "id": 748,
+      "owner": "ItemPart",
+      "method": "on_dropped_by_player"
+    },
+    {
+      "id": 749,
+      "owner": "ItemPart",
+      "method": "on_entity_item_update"
+    },
+    {
+      "id": 750,
+      "owner": "ItemPart",
+      "method": "on_item_use_first"
+    },
+    {
+      "id": 751,
+      "owner": "ItemPart",
+      "method": "should_cause_block_break_reset"
+    },
+    {
+      "id": 752,
+      "owner": "ItemPart",
+      "method": "should_cause_reequip_animation"
+    },
+    {
+      "id": 753,
+      "owner": "ItemPart",
+      "method": "xp_repair_ratio"
+    },
+    {
+      "id": 754,
+      "owner": "MenuPart",
+      "method": "menu_subscribed"
+    },
+    {
+      "id": 755,
+      "owner": "MenuPart",
+      "method": "menu_slot_rules"
+    },
+    {
+      "id": 756,
+      "owner": "MenuPart",
+      "method": "menu_still_valid"
+    },
+    {
+      "id": 757,
+      "owner": "MenuPart",
+      "method": "menu_transfer"
+    },
+    {
+      "id": 758,
+      "owner": "FluidPart",
+      "method": "fluid_subscribed"
+    },
+    {
+      "id": 759,
+      "owner": "FluidPart",
+      "method": "fluid_rules"
+    },
+    {
+      "id": 760,
+      "owner": "ServerReloadListener",
+      "method": "prepare"
+    },
+    {
+      "id": 761,
+      "owner": "LoadCondition",
+      "method": "test"
+    },
+    {
+      "id": 762,
+      "owner": "GameTestFunction",
+      "method": "run"
+    },
+    {
+      "id": 763,
+      "owner": "ClientReloadListener",
+      "method": "prepare"
+    },
+    {
+      "id": 764,
+      "owner": "BiomeColorResolver",
+      "method": "color"
+    },
+    {
+      "id": 765,
+      "owner": "BlockTintSource",
+      "method": "color"
+    },
+    {
+      "id": 766,
+      "owner": "BlockTintSource",
+      "method": "color_in_world"
+    },
+    {
+      "id": 767,
+      "owner": "BlockTintSource",
+      "method": "color_as_terrain_particle"
+    },
+    {
+      "id": 768,
+      "owner": "BlockTintSource",
+      "method": "relevant_properties"
+    },
+    {
+      "id": 769,
+      "owner": "Interaction",
+      "method": "decide"
+    },
+    {
+      "id": 770,
+      "owner": "Interaction",
+      "method": "fire"
+    },
+    {
+      "id": 771,
+      "owner": "SectionGeometry",
+      "method": "add"
+    },
+    {
+      "id": 772,
+      "owner": "ParticleProvider",
+      "method": "tick"
+    },
+    {
+      "id": 773,
+      "owner": "EnchantmentDamageEffect",
+      "method": "apply"
+    },
+    {
+      "id": 774,
+      "owner": "CommandArgumentType",
+      "method": "kind"
+    },
+    {
+      "id": 775,
+      "owner": "CommandArgumentType",
+      "method": "parse"
+    },
+    {
+      "id": 776,
+      "owner": "CommandArgumentType",
+      "method": "suggest"
+    },
+    {
+      "id": 777,
+      "owner": "EntitySelectorType",
+      "method": "base"
+    },
+    {
+      "id": 778,
+      "owner": "EntitySelectorType",
+      "method": "matches"
+    },
+    {
+      "id": 779,
+      "owner": "GroundStateProvider",
+      "method": "state_at"
+    },
+    {
+      "id": 780,
+      "owner": "PlaceProvider",
+      "method": "stack"
+    },
+    {
+      "id": 781,
+      "owner": "PlaceProvider",
+      "method": "insert"
+    },
+    {
+      "id": 782,
+      "owner": "PlaceProvider",
+      "method": "extract"
+    },
+    {
+      "id": 783,
+      "owner": "TooltipAppender",
+      "method": "append"
+    },
+    {
+      "id": 784,
+      "owner": "CriterionTest",
+      "method": "test"
+    },
+    {
+      "id": 785,
+      "owner": "CraftingRecipeHandler",
+      "method": "decode"
+    },
+    {
+      "id": 786,
+      "owner": "CraftingRecipeHandler",
+      "method": "write"
+    },
+    {
+      "id": 787,
+      "owner": "CraftingRecipeHandler",
+      "method": "matches"
+    },
+    {
+      "id": 788,
+      "owner": "CraftingRecipeHandler",
+      "method": "assemble"
+    },
+    {
+      "id": 789,
+      "owner": "CraftingRecipeHandler",
+      "method": "remaining_items"
+    },
+    {
+      "id": 790,
+      "owner": "CrashSection",
+      "method": "value"
+    },
+    {
+      "id": 791,
+      "owner": "EntityRenderLayer",
+      "method": "submit"
+    },
+    {
+      "id": 793,
+      "owner": "IPayloadHandler",
+      "method": "handle"
+    },
+    {
+      "id": 794,
+      "owner": "ItemContainerProvider",
+      "method": "slots"
+    },
+    {
+      "id": 795,
+      "owner": "PayloadWork",
+      "method": "run"
+    },
+    {
+      "id": 796,
+      "owner": "SpecialModelRenderer",
+      "method": "extract"
+    },
+    {
+      "id": 797,
+      "owner": "StartupScreen",
+      "method": "open"
+    },
+    {
+      "id": 798,
+      "owner": "StartupScreen",
+      "method": "step"
+    },
+    {
+      "id": 799,
+      "owner": "StartupScreen",
+      "method": "set"
+    },
+    {
+      "id": 800,
+      "owner": "StartupScreen",
+      "method": "label"
+    },
+    {
+      "id": 801,
+      "owner": "StartupScreen",
+      "method": "close"
+    },
+    {
+      "id": 802,
+      "owner": "StartupScreen",
+      "method": "message"
+    },
+    {
+      "id": 803,
+      "owner": "ResourceHandler<ItemResource>",
+      "method": "set_max_stack_size"
+    },
+    {
+      "id": 804,
+      "owner": "ResourceHandler<ItemResource>",
+      "method": "size"
+    },
+    {
+      "id": 805,
+      "owner": "ResourceHandler<ItemResource>",
+      "method": "resource"
+    },
+    {
+      "id": 806,
+      "owner": "ResourceHandler<ItemResource>",
+      "method": "amount"
+    },
+    {
+      "id": 807,
+      "owner": "ResourceHandler<ItemResource>",
+      "method": "capacity"
+    },
+    {
+      "id": 808,
+      "owner": "ResourceHandler<ItemResource>",
+      "method": "is_valid"
+    },
+    {
+      "id": 809,
+      "owner": "ResourceHandler<ItemResource>",
+      "method": "insert"
+    },
+    {
+      "id": 810,
+      "owner": "ResourceHandler<ItemResource>",
+      "method": "extract"
+    },
+    {
+      "id": 811,
+      "owner": "ResourceHandler<ItemResource>",
+      "method": "insert_any"
+    },
+    {
+      "id": 812,
+      "owner": "ResourceHandler<ItemResource>",
+      "method": "extract_any"
+    },
+    {
+      "id": 813,
+      "owner": "BlockCapabilityProvider<dyn ResourceHandler<ItemResource>>",
+      "method": "provide"
+    },
+    {
+      "id": 814,
+      "owner": "EnergyHandler",
+      "method": "amount"
+    },
+    {
+      "id": 815,
+      "owner": "EnergyHandler",
+      "method": "capacity"
+    },
+    {
+      "id": 816,
+      "owner": "EnergyHandler",
+      "method": "insert"
+    },
+    {
+      "id": 817,
+      "owner": "EnergyHandler",
+      "method": "extract"
+    },
+    {
+      "id": 818,
+      "owner": "BlockCapabilityProvider<dyn EnergyHandler>",
+      "method": "provide"
+    },
+    {
+      "id": 819,
+      "owner": "ItemCapabilityProvider<dyn EnergyHandler>",
+      "method": "provide"
+    },
+    {
+      "id": 820,
+      "owner": "EntityCapabilityProvider<dyn ResourceHandler<ItemResource>, Option<Direction>>",
+      "method": "provide"
+    },
+    {
+      "id": 821,
+      "owner": "EntityCapabilityProvider<dyn EnergyHandler, Option<Direction>>",
+      "method": "provide"
+    },
+    {
+      "id": 822,
+      "owner": "ResourceHandler<FluidResource>",
+      "method": "set_max_stack_size"
+    },
+    {
+      "id": 823,
+      "owner": "ResourceHandler<FluidResource>",
+      "method": "size"
+    },
+    {
+      "id": 824,
+      "owner": "ResourceHandler<FluidResource>",
+      "method": "resource"
+    },
+    {
+      "id": 825,
+      "owner": "ResourceHandler<FluidResource>",
+      "method": "amount"
+    },
+    {
+      "id": 826,
+      "owner": "ResourceHandler<FluidResource>",
+      "method": "capacity"
+    },
+    {
+      "id": 827,
+      "owner": "ResourceHandler<FluidResource>",
+      "method": "is_valid"
+    },
+    {
+      "id": 828,
+      "owner": "ResourceHandler<FluidResource>",
+      "method": "insert"
+    },
+    {
+      "id": 829,
+      "owner": "ResourceHandler<FluidResource>",
+      "method": "extract"
+    },
+    {
+      "id": 830,
+      "owner": "ResourceHandler<FluidResource>",
+      "method": "insert_any"
+    },
+    {
+      "id": 831,
+      "owner": "ResourceHandler<FluidResource>",
+      "method": "extract_any"
+    },
+    {
+      "id": 832,
+      "owner": "EntityCapabilityProvider<dyn ResourceHandler<FluidResource>, Option<Direction>>",
+      "method": "provide"
+    },
+    {
+      "id": 833,
+      "owner": "EntityCapabilityProvider<dyn ResourceHandler<ItemResource>, ()>",
+      "method": "provide"
+    },
+    {
+      "id": 834,
+      "owner": "BlockCapabilityProvider<dyn ResourceHandler<FluidResource>>",
+      "method": "provide"
+    },
+    {
+      "id": 835,
+      "owner": "ItemCapabilityProvider<dyn ResourceHandler<FluidResource>>",
+      "method": "provide"
+    },
+    {
+      "id": 836,
+      "owner": "ItemCapabilityProvider<dyn ResourceHandler<ItemResource>>",
+      "method": "provide"
+    },
+    {
+      "id": 837,
+      "owner": "ItemStorage",
+      "method": "amount"
+    },
+    {
+      "id": 838,
+      "owner": "ItemStorage",
+      "method": "space_for"
+    },
+    {
+      "id": 839,
+      "owner": "ItemStorage",
+      "method": "insert"
+    },
+    {
+      "id": 840,
+      "owner": "ItemStorage",
+      "method": "extract"
+    },
+    {
+      "id": 841,
+      "owner": "ItemStorage",
+      "method": "page"
+    },
+    {
+      "id": 842,
+      "owner": "BlockCapabilityProvider<dyn ItemStorage>",
+      "method": "provide"
+    },
+    {
+      "id": 843,
+      "owner": "Hooks",
+      "method": "resource_pack_status_v2"
+    },
+    {
+      "id": 844,
+      "owner": "Hooks",
+      "method": "living_jump_velocity"
+    },
+    {
+      "id": 845,
+      "owner": "Hooks",
+      "method": "ender_chest_opened"
+    },
+    {
+      "id": 846,
+      "owner": "Hooks",
+      "method": "living_heal_cause"
+    },
+    {
+      "id": 847,
+      "owner": "Hooks",
+      "method": "mob_died"
+    },
+    {
+      "id": 848,
+      "owner": "Hooks",
+      "method": "hurt_camera"
+    },
+    {
+      "id": 849,
+      "owner": "Hooks",
+      "method": "heart_blink"
+    },
+    {
+      "id": 850,
+      "owner": "Hooks",
+      "method": "can_swim_in_fluid"
+    },
+    {
+      "id": 851,
+      "owner": "Hooks",
+      "method": "container_mouse_input_pre"
+    },
+    {
+      "id": 852,
+      "owner": "Hooks",
+      "method": "ban_changed"
+    },
+    {
+      "id": 853,
+      "owner": "Hooks",
+      "method": "serverbound_packet_body"
+    },
+    {
+      "id": 854,
+      "owner": "Hooks",
+      "method": "item_durability_cancel"
+    },
+    {
+      "id": 855,
+      "owner": "Hooks",
+      "method": "command_block_command"
+    },
+    {
+      "id": 856,
+      "owner": "Hooks",
+      "method": "armor_stand_manipulated"
+    },
+    {
+      "id": 857,
+      "owner": "Hooks",
+      "method": "big_dripleaf_tilt"
+    },
+    {
+      "id": 858,
+      "owner": "Hooks",
+      "method": "block_animate_tick"
+    },
+    {
+      "id": 859,
+      "owner": "Hooks",
+      "method": "block_changed_by"
+    },
+    {
+      "id": 860,
+      "owner": "Hooks",
+      "method": "camera_detached"
+    },
+    {
+      "id": 861,
+      "owner": "Hooks",
+      "method": "camera_roll"
+    },
+    {
+      "id": 862,
+      "owner": "Hooks",
+      "method": "can_eat_v2"
+    },
+    {
+      "id": 863,
+      "owner": "Hooks",
+      "method": "can_eat_with_player"
+    },
+    {
+      "id": 864,
+      "owner": "Hooks",
+      "method": "chat_history_capacity"
+    },
+    {
+      "id": 865,
+      "owner": "Hooks",
+      "method": "chat_suggestions"
+    },
+    {
+      "id": 866,
+      "owner": "Hooks",
+      "method": "client_block_changed"
+    },
+    {
+      "id": 867,
+      "owner": "Hooks",
+      "method": "client_break_progress"
+    },
+    {
+      "id": 868,
+      "owner": "Hooks",
+      "method": "client_click_input"
+    },
+    {
+      "id": 869,
+      "owner": "Hooks",
+      "method": "client_packet_body"
+    },
+    {
+      "id": 870,
+      "owner": "Hooks",
+      "method": "client_packet_send_body"
+    },
+    {
+      "id": 871,
+      "owner": "Hooks",
+      "method": "client_particle_added"
+    },
+    {
+      "id": 872,
+      "owner": "Hooks",
+      "method": "client_particle_options"
+    },
+    {
+      "id": 873,
+      "owner": "Hooks",
+      "method": "client_pick"
+    },
+    {
+      "id": 874,
+      "owner": "Hooks",
+      "method": "client_player_destroyed_block"
+    },
+    {
+      "id": 875,
+      "owner": "Hooks",
+      "method": "client_targeting"
+    },
+    {
+      "id": 876,
+      "owner": "Hooks",
+      "method": "closing_save_screen_draw"
+    },
+    {
+      "id": 877,
+      "owner": "Hooks",
+      "method": "command_block_modification_limit"
+    },
+    {
+      "id": 878,
+      "owner": "Hooks",
+      "method": "compute_cloud_color"
+    },
+    {
+      "id": 879,
+      "owner": "Hooks",
+      "method": "connection_accepted"
+    },
+    {
+      "id": 880,
+      "owner": "Hooks",
+      "method": "console_command"
+    },
+    {
+      "id": 881,
+      "owner": "Hooks",
+      "method": "console_line_v2"
+    },
+    {
+      "id": 882,
+      "owner": "Hooks",
+      "method": "container_click"
+    },
+    {
+      "id": 883,
+      "owner": "Hooks",
+      "method": "container_click_sent"
+    },
+    {
+      "id": 884,
+      "owner": "Hooks",
+      "method": "container_opening"
+    },
+    {
+      "id": 885,
+      "owner": "Hooks",
+      "method": "crafting_recipe_choice"
+    },
+    {
+      "id": 886,
+      "owner": "Hooks",
+      "method": "dispenser_acts"
+    },
+    {
+      "id": 887,
+      "owner": "Hooks",
+      "method": "dragon_change_phase"
+    },
+    {
+      "id": 888,
+      "owner": "Hooks",
+      "method": "dragon_fight_tick"
+    },
+    {
+      "id": 889,
+      "owner": "Hooks",
+      "method": "dragon_fight_won"
+    },
+    {
+      "id": 890,
+      "owner": "Hooks",
+      "method": "dragon_respawn_stage"
+    },
+    {
+      "id": 891,
+      "owner": "Hooks",
+      "method": "end_crystal_destroyed"
+    },
+    {
+      "id": 892,
+      "owner": "Hooks",
+      "method": "entity_damaged_detail"
+    },
+    {
+      "id": 893,
+      "owner": "Hooks",
+      "method": "entity_enter_love_mode_pre"
+    },
+    {
+      "id": 894,
+      "owner": "Hooks",
+      "method": "entity_event_received"
+    },
+    {
+      "id": 895,
+      "owner": "Hooks",
+      "method": "entity_footstep"
+    },
+    {
+      "id": 896,
+      "owner": "Hooks",
+      "method": "explosion_positions"
+    },
+    {
+      "id": 897,
+      "owner": "Hooks",
+      "method": "export_ended"
+    },
+    {
+      "id": 898,
+      "owner": "Hooks",
+      "method": "get_enchantment_level_for"
+    },
+    {
+      "id": 899,
+      "owner": "Hooks",
+      "method": "hotbar_attack_indicator_progress"
+    },
+    {
+      "id": 900,
+      "owner": "Hooks",
+      "method": "http_response"
+    },
+    {
+      "id": 901,
+      "owner": "Hooks",
+      "method": "item_icon_draw"
+    },
+    {
+      "id": 902,
+      "owner": "Hooks",
+      "method": "item_stack_max_stack_size"
+    },
+    {
+      "id": 903,
+      "owner": "Hooks",
+      "method": "levels_reset"
+    },
+    {
+      "id": 904,
+      "owner": "Hooks",
+      "method": "living_death_protection"
+    },
+    {
+      "id": 905,
+      "owner": "Hooks",
+      "method": "living_fluid_travel"
+    },
+    {
+      "id": 906,
+      "owner": "Hooks",
+      "method": "menu_slot_take"
+    },
+    {
+      "id": 907,
+      "owner": "Hooks",
+      "method": "mob_effect_added_detail"
+    },
+    {
+      "id": 908,
+      "owner": "Hooks",
+      "method": "mod_post_effects"
+    },
+    {
+      "id": 909,
+      "owner": "Hooks",
+      "method": "mod_slot_changed"
+    },
+    {
+      "id": 910,
+      "owner": "Hooks",
+      "method": "mod_slot_will_change"
+    },
+    {
+      "id": 911,
+      "owner": "Hooks",
+      "method": "mouse_grab_pre"
+    },
+    {
+      "id": 912,
+      "owner": "Hooks",
+      "method": "permission_gather_handler"
+    },
+    {
+      "id": 913,
+      "owner": "Hooks",
+      "method": "permission_gather_nodes"
+    },
+    {
+      "id": 914,
+      "owner": "Hooks",
+      "method": "permission_handler_query"
+    },
+    {
+      "id": 915,
+      "owner": "Hooks",
+      "method": "player_air_right_click"
+    },
+    {
+      "id": 916,
+      "owner": "Hooks",
+      "method": "player_edit_book_text"
+    },
+    {
+      "id": 917,
+      "owner": "Hooks",
+      "method": "player_game_mode_cause"
+    },
+    {
+      "id": 918,
+      "owner": "Hooks",
+      "method": "player_handshake"
+    },
+    {
+      "id": 919,
+      "owner": "Hooks",
+      "method": "player_leaving"
+    },
+    {
+      "id": 920,
+      "owner": "Hooks",
+      "method": "player_login_profile"
+    },
+    {
+      "id": 921,
+      "owner": "Hooks",
+      "method": "player_login_refused"
+    },
+    {
+      "id": 922,
+      "owner": "Hooks",
+      "method": "player_login_start"
+    },
+    {
+      "id": 923,
+      "owner": "Hooks",
+      "method": "player_milk_entity"
+    },
+    {
+      "id": 924,
+      "owner": "Hooks",
+      "method": "player_move_check"
+    },
+    {
+      "id": 925,
+      "owner": "Hooks",
+      "method": "player_move_packet"
+    },
+    {
+      "id": 926,
+      "owner": "Hooks",
+      "method": "player_pong"
+    },
+    {
+      "id": 927,
+      "owner": "Hooks",
+      "method": "player_shield_disable_v2"
+    },
+    {
+      "id": 928,
+      "owner": "Hooks",
+      "method": "player_spawn_location"
+    },
+    {
+      "id": 929,
+      "owner": "Hooks",
+      "method": "player_teleport_cause"
+    },
+    {
+      "id": 930,
+      "owner": "Hooks",
+      "method": "player_turn"
+    },
+    {
+      "id": 931,
+      "owner": "Hooks",
+      "method": "prepare_block_craft"
+    },
+    {
+      "id": 932,
+      "owner": "Hooks",
+      "method": "recipe_book_changed"
+    },
+    {
+      "id": 933,
+      "owner": "Hooks",
+      "method": "recipe_book_render"
+    },
+    {
+      "id": 934,
+      "owner": "Hooks",
+      "method": "register_entity_render_state_modifiers"
+    },
+    {
+      "id": 935,
+      "owner": "Hooks",
+      "method": "register_node_commands"
+    },
+    {
+      "id": 936,
+      "owner": "Hooks",
+      "method": "register_skin_processors"
+    },
+    {
+      "id": 937,
+      "owner": "Hooks",
+      "method": "register_villager_types"
+    },
+    {
+      "id": 938,
+      "owner": "Hooks",
+      "method": "registered_player_command"
+    },
+    {
+      "id": 939,
+      "owner": "Hooks",
+      "method": "reload_overlay"
+    },
+    {
+      "id": 940,
+      "owner": "Hooks",
+      "method": "render_first_person_body"
+    },
+    {
+      "id": 941,
+      "owner": "Hooks",
+      "method": "render_frame"
+    },
+    {
+      "id": 942,
+      "owner": "Hooks",
+      "method": "living_model_posed"
+    },
+    {
+      "id": 943,
+      "owner": "Hooks",
+      "method": "render_name_tag_style"
+    },
+    {
+      "id": 944,
+      "owner": "Hooks",
+      "method": "render_stars"
+    },
+    {
+      "id": 945,
+      "owner": "Hooks",
+      "method": "render_weather"
+    },
+    {
+      "id": 946,
+      "owner": "Hooks",
+      "method": "render_worn_equipment"
+    },
+    {
+      "id": 947,
+      "owner": "Hooks",
+      "method": "replace_vanilla_commands"
+    },
+    {
+      "id": 948,
+      "owner": "Hooks",
+      "method": "replay_advanced"
+    },
+    {
+      "id": 949,
+      "owner": "Hooks",
+      "method": "replay_closed"
+    },
+    {
+      "id": 950,
+      "owner": "Hooks",
+      "method": "replay_open_failed"
+    },
+    {
+      "id": 951,
+      "owner": "Hooks",
+      "method": "replay_opened"
+    },
+    {
+      "id": 952,
+      "owner": "Hooks",
+      "method": "resolve_player_skin"
+    },
+    {
+      "id": 953,
+      "owner": "Hooks",
+      "method": "screen_init_post_v2"
+    },
+    {
+      "id": 954,
+      "owner": "Hooks",
+      "method": "screen_mouse_moved_pre"
+    },
+    {
+      "id": 955,
+      "owner": "Hooks",
+      "method": "screen_pointer_motion"
+    },
+    {
+      "id": 956,
+      "owner": "Hooks",
+      "method": "sculk_pulse_length"
+    },
+    {
+      "id": 957,
+      "owner": "Hooks",
+      "method": "server_list_ping"
+    },
+    {
+      "id": 958,
+      "owner": "Hooks",
+      "method": "server_list_row_decorations"
+    },
+    {
+      "id": 959,
+      "owner": "Hooks",
+      "method": "server_packet"
+    },
+    {
+      "id": 960,
+      "owner": "Hooks",
+      "method": "serverbound_packet"
+    },
+    {
+      "id": 961,
+      "owner": "Hooks",
+      "method": "should_cause_reequip_animation_in_slot"
+    },
+    {
+      "id": 962,
+      "owner": "Hooks",
+      "method": "sky_environment"
+    },
+    {
+      "id": 963,
+      "owner": "Hooks",
+      "method": "sleep_status_announce"
+    },
+    {
+      "id": 964,
+      "owner": "Hooks",
+      "method": "sleepers_needed"
+    },
+    {
+      "id": 965,
+      "owner": "Hooks",
+      "method": "sprite_source_read"
+    },
+    {
+      "id": 966,
+      "owner": "Hooks",
+      "method": "station_closing"
+    },
+    {
+      "id": 967,
+      "owner": "Hooks",
+      "method": "structure_block_size_limit"
+    },
+    {
+      "id": 968,
+      "owner": "Hooks",
+      "method": "structure_grow"
+    },
+    {
+      "id": 969,
+      "owner": "Hooks",
+      "method": "tab_list_latency_draw"
+    },
+    {
+      "id": 970,
+      "owner": "Hooks",
+      "method": "tab_list_latency_width"
+    },
+    {
+      "id": 971,
+      "owner": "Hooks",
+      "method": "tick_weather_effects"
+    },
+    {
+      "id": 972,
+      "owner": "Hooks",
+      "method": "vanilla_block_shapes"
+    },
+    {
+      "id": 973,
+      "owner": "Hooks",
+      "method": "world_save_start"
+    },
+    {
+      "id": 974,
+      "owner": "Hooks",
+      "method": "hud_status_layout"
+    },
+    {
+      "id": 975,
+      "owner": "BlockPart",
+      "method": "can_survive_v2"
+    },
+    {
+      "id": 976,
+      "owner": "BlockPart",
+      "method": "may_place_on_v2"
+    },
+    {
+      "id": 977,
+      "owner": "BlockPart",
+      "method": "add_destroy_effects"
+    },
+    {
+      "id": 978,
+      "owner": "BlockPart",
+      "method": "add_hit_effects"
+    },
+    {
+      "id": 979,
+      "owner": "BlockPart",
+      "method": "can_sustain_plant_v2"
+    },
+    {
+      "id": 980,
+      "owner": "BlockPart",
+      "method": "destroy_progress"
+    },
+    {
+      "id": 981,
+      "owner": "BlockPart",
+      "method": "map_color"
+    },
+    {
+      "id": 982,
+      "owner": "BlockPart",
+      "method": "mirror"
+    },
+    {
+      "id": 983,
+      "owner": "BlockPart",
+      "method": "on_place"
+    },
+    {
+      "id": 984,
+      "owner": "BlockPart",
+      "method": "play_break_sound"
+    },
+    {
+      "id": 985,
+      "owner": "BlockPart",
+      "method": "set_placed_by"
+    },
+    {
+      "id": 986,
+      "owner": "BlockPart",
+      "method": "sound_type_v2"
+    },
+    {
+      "id": 987,
+      "owner": "BlockEntityPart",
+      "method": "block_entity_tick_post"
+    },
+    {
+      "id": 988,
+      "owner": "BlockEntityPart",
+      "method": "can_place_item"
+    },
+    {
+      "id": 989,
+      "owner": "BlockEntityPart",
+      "method": "menu_button_valid"
+    },
+    {
+      "id": 990,
+      "owner": "BlockEntityPart",
+      "method": "screen_draw_v2"
+    },
+    {
+      "id": 991,
+      "owner": "ItemPart",
+      "method": "get_equip_sound"
+    },
+    {
+      "id": 992,
+      "owner": "ItemPart",
+      "method": "item_can_glide"
+    },
+    {
+      "id": 993,
+      "owner": "ItemPart",
+      "method": "item_glide_tick"
+    },
+    {
+      "id": 994,
+      "owner": "ItemPart",
+      "method": "item_name"
+    },
+    {
+      "id": 995,
+      "owner": "ItemPart",
+      "method": "item_stacked_on_other"
+    },
+    {
+      "id": 996,
+      "owner": "ItemPart",
+      "method": "on_stop_using"
+    },
+    {
+      "id": 997,
+      "owner": "MenuPart",
+      "method": "blockless_menu_still_valid"
+    },
+    {
+      "id": 998,
+      "owner": "MenuPart",
+      "method": "menu_screen"
+    },
+    {
+      "id": 999,
+      "owner": "MenuPart",
+      "method": "menu_screen_click"
+    },
+    {
+      "id": 1000,
+      "owner": "MenuPart",
+      "method": "menu_screen_draw"
+    },
+    {
+      "id": 1001,
+      "owner": "MenuPart",
+      "method": "menu_screen_tooltip"
+    },
+    {
+      "id": 1002,
+      "owner": "MenuPart",
+      "method": "menu_slot_changed"
+    },
+    {
+      "id": 1003,
+      "owner": "MenuPart",
+      "method": "menu_slot_pickup"
+    },
+    {
+      "id": 1004,
+      "owner": "MenuPart",
+      "method": "recipe_book_ghost"
+    },
+    {
+      "id": 1005,
+      "owner": "MenuPart",
+      "method": "recipe_book_place"
+    },
+    {
+      "id": 1006,
+      "owner": "SkinProcessor",
+      "method": "process"
+    },
+    {
+      "id": 1007,
+      "owner": "CraftingRecipeHandlerV2",
+      "method": "decode"
+    },
+    {
+      "id": 1008,
+      "owner": "CraftingRecipeHandlerV2",
+      "method": "write"
+    },
+    {
+      "id": 1009,
+      "owner": "CraftingRecipeHandlerV2",
+      "method": "matches"
+    },
+    {
+      "id": 1010,
+      "owner": "CraftingRecipeHandlerV2",
+      "method": "assemble"
+    },
+    {
+      "id": 1011,
+      "owner": "CraftingRecipeHandlerV2",
+      "method": "remaining_items"
+    },
+    {
+      "id": 1012,
+      "owner": "AudioStreamSource",
+      "method": "push"
+    },
+    {
+      "id": 1013,
+      "owner": "AudioStreamSource",
+      "method": "set_placement"
+    },
+    {
+      "id": 1014,
+      "owner": "AudioStreamSource",
+      "method": "set_volume"
+    },
+    {
+      "id": 1015,
+      "owner": "AudioStreamSource",
+      "method": "state"
+    },
+    {
+      "id": 1016,
+      "owner": "AudioStreamSource",
+      "method": "buffered_ms"
+    },
+    {
+      "id": 1017,
+      "owner": "AudioStreamSource",
+      "method": "stop"
+    },
+    {
+      "id": 1018,
+      "owner": "EntityRenderStateModifier",
+      "method": "modify"
+    },
+    {
+      "id": 1019,
+      "owner": "MicrophoneSource",
+      "method": "poll"
+    },
+    {
+      "id": 1020,
+      "owner": "MicrophoneSource",
+      "method": "running"
+    },
+    {
+      "id": 1021,
+      "owner": "MicrophoneSource",
+      "method": "stop"
+    },
+    {
+      "id": 1022,
+      "owner": "ResourceHandler<ItemResource>",
+      "method": "backing"
+    },
+    {
+      "id": 1023,
+      "owner": "ResourceHandler<FluidResource>",
+      "method": "backing"
+    },
+    {
+      "id": 1024,
+      "owner": "Hooks",
+      "method": "mob_projectile_launch"
+    },
+    {
+      "id": 278738613,
+      "owner": "Hooks",
+      "method": "placement_input"
+    },
+    {
+      "id": 299241672,
+      "owner": "Hooks",
+      "method": "wasm_mob_goal"
+    },
+    {
+      "id": 701446605,
+      "owner": "Hooks",
+      "method": "placement_target_input"
+    },
+    {
+      "id": 913038254,
+      "owner": "Hooks",
+      "method": "compute_sky_color"
+    },
+    {
+      "id": 36155362,
+      "owner": "Hooks",
+      "method": "camera_overlay_filter"
+    },
+    {
+      "id": 646967064,
+      "owner": "Hooks",
+      "method": "view_bobbing"
+    },
+    {
+      "id": 997746514,
+      "owner": "Hooks",
+      "method": "entity_shadows"
+    },
+    {
+      "id": 678221340,
+      "owner": "Hooks",
+      "method": "entity_render_filter"
+    },
+    {
+      "id": 452243586,
+      "owner": "Hooks",
+      "method": "block_entity_render_filter"
+    },
+    {
+      "id": 81577520,
+      "owner": "Hooks",
+      "method": "chunk_render_filter"
+    },
+    {
+      "id": 194965925,
+      "owner": "Hooks",
+      "method": "world_border_render"
+    },
+    {
+      "id": 255089467,
+      "owner": "Hooks",
+      "method": "screen_render_transform"
+    },
+    {
+      "id": 338673609,
+      "owner": "Hooks",
+      "method": "client_entity_tick_filter"
+    },
+    {
+      "id": 278668031,
+      "owner": "Hooks",
+      "method": "client_block_entity_tick_filter"
+    },
+    {
+      "id": 160514183,
+      "owner": "Hooks",
+      "method": "chunk_save_filter"
+    },
+    {
+      "id": 187698186,
+      "owner": "Hooks",
+      "method": "chat_background_color"
+    },
+    {
+      "id": 840819630,
+      "owner": "Hooks",
+      "method": "chat_history_persistence"
+    },
+    {
+      "id": 752970083,
+      "owner": "Hooks",
+      "method": "register_flat_presets"
+    },
+    {
+      "id": 105772252,
+      "owner": "Hooks",
+      "method": "tab_list_visibility"
+    },
+    {
+      "id": 365152654,
+      "owner": "Hooks",
+      "method": "mod_event"
+    },
+    {
+      "id": 737354052,
+      "owner": "Hooks",
+      "method": "remove_creative_mode_tab_contents"
+    },
+    {
+      "id": 756724248,
+      "owner": "Hooks",
+      "method": "client_packet_filter"
+    }
+  ],
+  "declared_exports": [
+    "BlockPart::use_without_item",
+    "EntityRenderer::submit",
+    "Hooks::block_ignite",
+    "Hooks::camera_shake",
+    "Hooks::client_disconnecting",
+    "Hooks::client_tick_post",
+    "Hooks::client_tick_pre",
+    "Hooks::compute_fog_color",
+    "Hooks::ender_pearl_teleport",
+    "Hooks::entity_place",
+    "Hooks::health_hud",
+    "Hooks::hears_projectile_impacts",
+    "Hooks::living_damage_pre",
+    "Hooks::living_death",
+    "Hooks::living_entity_use_item_finish",
+    "Hooks::living_experience_drop",
+    "Hooks::living_incoming_damage",
+    "Hooks::living_knockback",
+    "Hooks::projectile_impact",
+    "Hooks::register",
+    "Hooks::register_commands",
+    "Hooks::register_entity_renderers",
+    "Hooks::register_runtime_sprites",
+    "Hooks::run_mod_command",
+    "Hooks::server_stopping",
+    "Hooks::server_tick",
+    "Hooks::submit_custom_geometry",
+    "Hooks::subscribed",
+    "ItemPart::tooltip",
+    "ItemPart::use_animation",
+    "ItemPart::use_duration",
+    "ItemPart::use_item"
+  ]
+}

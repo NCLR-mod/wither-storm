@@ -149,7 +149,7 @@ pub fn pearl_charge_ticks(level:u32)->i32{25-5*level.min(3) as i32}
 pub struct DefenseAim{pub center:[f64;3],pub dir:[f64;2],pub distance:f64,pub wave:u8}
 pub fn defense_aim(center:[f64;3],target:[f64;3],wave:u8)->Option<DefenseAim>{
     if !(1..=2).contains(&wave)||!center.iter().chain(target.iter()).all(|v|v.is_finite()){return None}
-    let d=[target[0]-center[0],target[2]-center[2]];let len=d[0].hypot(d[1]);
+    let d=[target[0]-center[0],target[2]-center[2]];let len=hypot2(d[0],d[1]);
     if len>10.0||target[1]<center[1]-2.||target[1]>center[1]+4.{return None}
     let dir=if len<0.001{[0.,1.]}else{[d[0]/len,d[1]/len]};
     Some(DefenseAim{center,dir,distance:if wave==1{7.}else{len.clamp(1.,7.)},wave})
@@ -162,9 +162,9 @@ impl DefenseAim{
         let forward=dx*self.dir[0]+dz*self.dir[1];
         let side=(dx*self.dir[1]-dz*self.dir[0]).abs();
         let hit=if self.wave==1{(-0.5..=self.distance).contains(&forward)&&side<=1.6}
-            else{(forward-self.distance).hypot(side)<=2.8};
+            else{hypot2(forward-self.distance,side)<=2.8};
         if !hit{return None}
-        let len=dx.hypot(dz);let dir=if len<0.001{self.dir}else{[dx/len,dz/len]};
+        let len=hypot2(dx,dz);let dir=if len<0.001{self.dir}else{[dx/len,dz/len]};
         Some([dir[0]*0.9,0.42,dir[1]*0.9])
     }
 }
@@ -279,8 +279,8 @@ pub fn arena_cover_blocks(arena:[i32;2],layout:u8)->Vec<([i32;3],u8)>{
         let sx=if x<8{-1}else{1};
         let safe=|x:i32,z:i32|{
             arena_column(arena,layout,x,z).is_some_and(|(d,top)|d<0.78&&top>=136)
-                && ((x-8) as f64).hypot((z-8) as f64)>=14.
-                && ((x-8) as f64).hypot((z-26) as f64)>=5.
+                && hypot2((x-8) as f64,(z-8) as f64)>=14.
+                && hypot2((x-8) as f64,(z-26) as f64)>=5.
                 && !((x-8).abs()<=3&&(6..=30).contains(&z))
         };
         if !safe(x,z)||!safe(x+sx,z)||!safe(x,z+1){continue}
@@ -339,7 +339,7 @@ pub fn core_defense_pulse(wave:u8,ready:bool,now:u64)->u8{
 }
 pub fn core_defense_push(center:[f64;3],p:[f64;3])->Option<[f64;3]>{
     if !center.iter().chain(p.iter()).all(|v|v.is_finite()){return None}
-    let dx=p[0]-center[0];let dz=p[2]-center[2];let d=dx.hypot(dz);
+    let dx=p[0]-center[0];let dz=p[2]-center[2];let d=hypot2(dx,dz);
     if d>7.0||p[1]<center[1]-8.0||p[1]>center[1]+5.0{return None}
     if d<0.001{Some([0.9,0.42,0.0])}else{Some([dx/d*0.9,0.42,dz/d*0.9])}
 }
@@ -403,6 +403,15 @@ impl FragmentIdentity {
         (group != 0 && role < 2).then_some(Self { group, role })
     }
 }
+/// Stable planar distance without a platform-specific libm `hypot` import.
+/// The installed iOS WASM std contract did not include that extra symbol in the original mod.
+pub fn hypot2(x:f64,y:f64)->f64{
+    let (a,b)=(x.abs(),y.abs());
+    if a.is_infinite()||b.is_infinite(){return f64::INFINITY}
+    if a.is_nan()||b.is_nan(){return f64::NAN}
+    let hi=a.max(b);if hi==0.{return 0.}
+    let r=a.min(b)/hi;hi*(1.+r*r).sqrt()
+}
 pub fn distance_sq(a: [f64; 3], b: [f64; 3]) -> f64 {
     a.iter().zip(b).map(|(x,y)| (x-y).powi(2)).sum()
 }
@@ -418,7 +427,7 @@ pub fn fragment_motion(pos: [f64; 3], parent: [f64; 3], yaw: f64, role: u8) -> [
     let dx = desired[0]-pos[0];
     let dz = desired[2]-pos[2];
     if distance_sq(pos,desired) > 128.0*128.0 { return [dx,desired[1]-pos[1],dz]; }
-    let scale = (1.2/dx.hypot(dz).max(1.2)).min(1.0);
+    let scale = (1.2/hypot2(dx,dz).max(1.2)).min(1.0);
     [dx*scale, (desired[1]-pos[1]).clamp(-0.65,0.65), dz*scale]
 }
 /// Server-side tapered beam geometry. The cutoff is the first solid collision.
@@ -824,8 +833,8 @@ mod tests {
             if let Some(base)=&baseline{different|=base!=&b;}else{baseline=Some(b.clone());}
             for ([x,y,z],k) in b{
                 assert!((128..=132).contains(&y)&&k<=5);
-                assert!(((x-8) as f64).hypot((z-8) as f64)>=14.);
-                assert!(((x-8) as f64).hypot((z-26) as f64)>=5.);
+                assert!(hypot2((x-8) as f64,(z-8) as f64)>=14.);
+                assert!(hypot2((x-8) as f64,(z-26) as f64)>=5.);
                 assert!((x-8).abs()>3||!(6..=30).contains(&z));
                 assert_eq!(arena_column(a,2,x,z),arena_column(a,3,x,z));
                 assert!(arena_column(a,3,x,z).unwrap().0<0.78);
@@ -847,6 +856,13 @@ mod tests {
         let mut missing=0;
         for _ in 0..9{let (n,spawn)=core_symbiont_recovery(missing,true,false,true);assert!(!spawn);missing=n;}
         assert_eq!(core_symbiont_recovery(missing,true,false,true),(200,true));
+    }
+    #[test] fn planar_distance_is_stable_without_platform_hypot(){
+        assert_eq!(hypot2(-3.,4.),5.);
+        assert_eq!(hypot2(0.,0.),0.);
+        assert!(hypot2(f64::MAX/2.,f64::MAX/2.).is_finite());
+        assert_eq!(hypot2(f64::INFINITY,f64::NAN),f64::INFINITY);
+        assert!(hypot2(f64::NAN,1.).is_nan());
     }
     #[test] fn a_sync_packet_extends_lifetime() {
         assert!(!stale_sync(100,0));
