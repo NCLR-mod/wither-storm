@@ -3508,6 +3508,21 @@ fn find_or_spawn_core(host:&mut dyn ServerHost,storm_id:u32,pos:[f64;3],allow_sp
     if !allow_spawn||occupied||!legacy.is_empty(){return None}
     summon_storm_core(host,storm_id,pos,BOWELS_DIM).map(|id|(id,true))
 }
+// Arena waves must spawn below the dome, not on the roof returned by a generic surface scan.
+fn core_wave_spawn_pos(host:&dyn ServerHost,level:LevelRef,x:i32,z:i32)->Option<[f64;3]>{
+    for (dx,dz) in [(0,0),(1,0),(-1,0),(0,1),(0,-1),(2,0),(-2,0),(0,2),(0,-2)]{
+        let (x,z)=(x+dx,z+dz);
+        for y in 128..=136 {
+            if !level.is_loaded(host,[x,y,z]){continue}
+            let air=|p|level.block(host,p).map(|k|k.id(host).ends_with("air")).unwrap_or(false);
+            let solid=level.block(host,[x,y-1,z]).map(|k|{let n=k.id(host);!n.ends_with("air")&&!matches!(n.as_str(),"minecraft:lava"|"minecraft:water")}).unwrap_or(false);
+            if solid&&air([x,y,z])&&air([x,y+1,z])&&air([x,y+2,z]){
+                return Some([x as f64+0.5,y as f64,z as f64+0.5]);
+            }
+        }
+    }
+    None
+}
 fn spawn_core_wave_mob(host: &mut dyn ServerHost, level: LevelRef, core_pos: [f64; 3], storm_id: u32, wave: u8, seq: u8) -> bool {
     let dim = level.dimension_id().to_string();
     let kinds = ["minecraft:zombie", "minecraft:skeleton", "minecraft:spider", "minecraft:creeper", "minecraft:pillager", "minecraft:vindicator"];
@@ -3515,8 +3530,7 @@ fn spawn_core_wave_mob(host: &mut dyn ServerHost, level: LevelRef, core_pos: [f6
     let a = seq as f64 * 1.7 + wave as f64 * 0.9;
     let x = (core_pos[0] + a.cos() * 8.0).floor() as i32;
     let z = (core_pos[2] + a.sin() * 8.0).floor() as i32;
-    let iy = core_pos[1].floor() as i32;
-    let y = surface_y(host, level, x, z, iy).map(|v| v as f64 + 1.0).unwrap_or(core_pos[1] + 0.5);
+    let Some(sp)=core_wave_spawn_pos(host,level,x,z)else{return false};
     let bonus = match wave { 1 => 2.0, 2 => 4.0, _ => 8.0 };
     let mut nbt = Compound::new();
     let Some(uuid)=host.entity(storm_id).and_then(|e|e.uuid(host)) else{return false};
@@ -3525,7 +3539,7 @@ fn spawn_core_wave_mob(host: &mut dyn ServerHost, level: LevelRef, core_pos: [f6
     if storm_id != 0 { let pt = format!("ws_parent_{storm_id}"); tags.push(Tag::String(pt.as_str().into())); }
     nbt.insert("Tags".into(), Tag::List(tags));
     nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
-    if let Some(eid) = host.summon(&dim, kind, [x as f64 + 0.5, y, z as f64 + 0.5], nbt) {
+    if let Some(eid) = host.summon(&dim, kind, sp, nbt) {
         if let Some(ent) = host.entity(eid) {
             if let Some(l) = host.living(ent) {
                 let base = if kind.ends_with("spider") { 16.0 } else if kind.ends_with("creeper") { 20.0 } else { 20.0 };
@@ -3537,11 +3551,124 @@ fn spawn_core_wave_mob(host: &mut dyn ServerHost, level: LevelRef, core_pos: [f6
                 }
             }
         }
-        send_particles(host, level, 1, [x as f64 + 0.5, y + 0.6, z as f64 + 0.5], [0.5, 0.7, 0.5], 0.15, 10);
+        send_particles(host, level, 1, [sp[0],sp[1]+0.6,sp[2]], [0.5, 0.7, 0.5], 0.15, 10);
         true
     } else { false }
 }
 
+const CORE_BASE:[f64;3]=[8.5,141.0,8.5];
+fn core_guard_slot(tags:&[String])->Option<u8>{
+    tags.iter().find_map(|t|t.strip_prefix("ws_core_guard_").and_then(|v|v.parse::<u8>().ok())).filter(|v|*v<logic::CORE_GUARD_COUNT)
+}
+fn sync_core_carrier(host:&mut dyn ServerHost,core:EntityRef,level:LevelRef,owner:&str,storm_id:u32,f:CoreFight,now:u64){
+    let Some(pos)=core.position(host)else{return};
+    let target=[CORE_BASE[0],logic::core_next_height(pos[1],CORE_BASE[1],f.ready),CORE_BASE[2]];
+    if !logic::in_range(pos,target,0.001) {let _=core.teleport_to(host,target,None);}
+    let target=core.position(host).unwrap_or(pos);
+    // Synchronize existing display during motion, repair missing carrier after successful entity scan.
+    if now%5!=0{return}
+    let Some(ents)=level.all_entities(host)else{return};
+    let mut found=false;
+    for e in ents{
+        let Some(t)=e.tags(host)else{continue};
+        if !t.iter().any(|v|v==owner)||!t.iter().any(|v|v=="ws_core_visual"){continue}
+        if !e.kind(host).map(|k|k.id(host)=="minecraft:command_block_minecart").unwrap_or(false){continue}
+        if found{let _=e.discard(host);continue}
+        found=true;
+        let _=e.teleport_to(host,target,None);
+        let _=e.set_velocity(host,[0.;3]);
+    }
+    if !found&&level.is_loaded(host,target.map(|v|v.floor() as i32)){
+        let mut nbt=Compound::new();
+        nbt.insert("Tags".into(),Tag::List(vec![Tag::String(owner.into()),Tag::String("ws_core_visual".into()),Tag::String(format!("ws_core_vis_{storm_id}").as_str().into())]));
+        nbt.insert("NoGravity".into(),Tag::Byte(1));nbt.insert("Invulnerable".into(),Tag::Byte(1));nbt.insert("Silent".into(),Tag::Byte(1));
+        let _=host.summon(BOWELS_DIM,"minecraft:command_block_minecart",target,nbt);
+    }
+}
+fn core_guard_anchor(host:&dyn ServerHost,level:LevelRef,slot:u8)->Option<[f64;3]>{
+    let pos=logic::core_guard_position(slot)?;
+    let x=pos[0].floor() as i32;let z=pos[2].floor() as i32;let y=pos[1] as i32;
+    // Shulker shell attachment runs even with NoAI. Use an actually loaded floor and clear lid space.
+    for (dx,dz) in [(0,0),(1,0),(-1,0),(0,1),(0,-1),(1,1),(-1,-1)]{
+        let p=[x+dx,y,z+dz];
+        if !level.is_loaded(host,p){continue}
+        let clear=|q|level.block(host,q).map(|k|k.id(host).ends_with("air")).unwrap_or(false);
+        let ground=level.block(host,[p[0],y-1,p[2]]).map(|k|k.id(host)).unwrap_or_default();
+        if matches!(ground.as_str(),"wither_storm:hardened_flesh_block"|"wither_storm:infected_flesh_block"|"wither_storm:tainted_flesh_block")&&clear(p)&&clear([p[0],y+1,p[2]]){
+            return Some([p[0] as f64+0.5,y as f64,p[2] as f64+0.5]);
+        }
+    }
+    None
+}
+fn spawn_core_guard(host:&mut dyn ServerHost,level:LevelRef,owner:&str,slot:u8)->Option<u32>{
+    let pos=core_guard_anchor(host,level,slot)?;
+    let mut nbt=Compound::new();
+    nbt.insert("Tags".into(),Tag::List(vec![Tag::String(owner.into()),Tag::String(format!("ws_core_guard_{slot}").as_str().into())]));
+    nbt.insert("CustomName".into(),text_component("腹腔守卫"));
+    nbt.insert("CustomNameVisible".into(),Tag::Byte(1));
+    nbt.insert("NoAI".into(),Tag::Byte(1));nbt.insert("NoGravity".into(),Tag::Byte(1));
+    nbt.insert("Peek".into(),Tag::Byte(100));
+    nbt.insert("PersistenceRequired".into(),Tag::Byte(1));
+    let id=host.summon(level.dimension_id(),"minecraft:shulker",pos,nbt)?;
+    if let Some(e)=host.entity(id){
+        if let Some(l)=host.living(e){
+            let _=l.set_attribute_base(host,"minecraft:max_health",24.0);
+            let _=l.set_health(host,24.0);
+        }
+    }
+    Some(id)
+}
+fn tick_core_guards(host:&mut dyn ServerHost,level:LevelRef,owner:&str,f:CoreFight,now:u64){
+    if f.wave!=3||f.ready||now%10!=0{return}
+    let Some(ents)=level.all_entities(host)else{return};
+    let mut slots:[Option<EntityRef>;3]=[None;3];
+    for e in ents{
+        let Some(t)=e.tags(host)else{continue};
+        if !t.iter().any(|v|v==owner){continue}
+        let Some(slot)=core_guard_slot(&t)else{continue};
+        if f.guard_defeated(slot){let _=e.discard(host);continue}
+        if slots[slot as usize].is_some(){let _=e.discard(host);continue}
+        slots[slot as usize]=Some(e);
+    }
+    for slot in 0..logic::CORE_GUARD_COUNT{
+        if f.guard_defeated(slot){continue}
+        let Some(e)=slots[slot as usize].or_else(||spawn_core_guard(host,level,owner,slot).and_then(|id|host.entity(id))) else{continue};
+        let Some(mut anchor)=e.position(host)else{continue};
+        if let Some(home)=core_guard_anchor(host,level,slot){
+            if !logic::in_range(anchor,home,0.6)&&e.teleport_to(host,home,None){
+                anchor=home;
+                let mut nbt=Compound::new();nbt.insert("Peek".into(),Tag::Byte(100));
+                let _=e.merge_nbt(host,nbt);
+            }
+        }
+        if let Some((pid,pos))=sym_nearest_player(host,level,anchor,22.0){
+            if let Some(p)=host.entity(pid){
+                let target=[anchor[0],anchor[1]+0.8,anchor[2]];
+                let _=p.set_velocity(host,logic::pull_velocity(pos,target,0.42));
+                if now%20==0&&logic::in_range(anchor,pos,4.0){let _=p.hurt(host,"minecraft:magic",3.0,Some(e),Some(e));}
+                send_particles(host,level,0,target,[0.4,0.4,0.4],0.06,5);
+            }
+        }
+    }
+}
+fn core_guard_death(host:&mut dyn ServerHost,dead:EntityRef,tags:&[String],slot:u8){
+    let Some(uuid)=core_owner_uuid(tags)else{return};
+    let owner=logic::core_owner_tag(uuid);
+    let Some(level)=dead.level(host)else{return};
+    let Some(ents)=level.all_entities(host)else{return};
+    for core in ents{
+        let Some(ct)=core.tags(host)else{continue};
+        if !ct.iter().any(|t|t=="ws_core")||!ct.iter().any(|t|t==&owner){continue}
+        let parent={lock(&STORMS).iter().find(|(_,s)|s.core_id==Some(core.id())).map(|(&id,_)|id)};
+        let cached=parent.and_then(|id|lock(&CORE_FIGHTS).get(&id).copied());
+        let Some(mut f)=cached.or_else(||ct.iter().find_map(|t|t.strip_prefix(CORE_STATE_TAG).and_then(CoreFight::decode)))else{return};
+        f.defeat_guard(slot);
+        save_core_fight(host,core,f);
+        if let Some(id)=parent{lock(&CORE_FIGHTS).insert(id,f);}
+        if let Some(pos)=dead.position(host){send_particles(host,level,0,pos,[0.6,0.6,0.6],0.2,20);}
+        break
+    }
+}
 fn tick_core_fight(host: &mut dyn ServerHost, storm_id: u32, core_id: u32) {
     let Some(core)=host.entity(core_id) else{return}; // unloaded is not dead
     let (Some(level),Some(cpos))=(core.level(host),core.position(host)) else{return};
@@ -3552,6 +3679,8 @@ fn tick_core_fight(host: &mut dyn ServerHost, storm_id: u32, core_id: u32) {
     let mut f=lock(&CORE_FIGHTS).get(&storm_id).copied().unwrap_or_else(CoreFight::initial);
     let old=f;
     if f.ready {f.begin(logic::core_wave_for_health(hp));}
+    let now=*lock(&TICK_COUNTER);
+    sync_core_carrier(host,core,level,&owner,storm_id,f,now);
     if f.ready || sym_nearest_player(host,level,cpos,100.0).is_none() {
         if f!=old{save_core_fight(host,core,f);}
         lock(&CORE_FIGHTS).insert(storm_id,f);return
@@ -3561,17 +3690,17 @@ fn tick_core_fight(host: &mut dyn ServerHost, storm_id: u32, core_id: u32) {
     let interval:u16=match f.wave{1=>8,2=>10,_=>5};
     f.ticks=f.ticks.saturating_add(1).min(dur);
     if (f.ticks%interval==1||f.ticks==dur) && f.spawned<max_spawn {
-        if spawn_core_wave_mob(host,level,cpos,storm_id,f.wave,f.spawned){f.spawned+=1;}
+        if spawn_core_wave_mob(host,level,CORE_BASE,storm_id,f.wave,f.spawned){f.spawned+=1;}
     }
     if f.ticks>=dur&&f.spawned>=max_spawn{
         if f.wave==2&&!f.symbiote_spawned{
             let x=(cpos[0]+6.0).floor() as i32;let z=cpos[2].floor() as i32;
-            let y=surface_y(host,level,x,z,cpos[1].floor() as i32).map(|v|v as f64+1.0).unwrap_or(cpos[1]+0.5);
+            let spawn_pos=core_wave_spawn_pos(host,level,x,z);
             // Recover a tagged survivor before spawning another symbiont.
             if let Some(ents)=level.all_entities(host){
                 if ents.iter().any(|e|e.tags(host).map(|t|t.iter().any(|v|v==&owner)&&t.iter().any(|v|v=="ws_symbiont")).unwrap_or(false)){
                     f.symbiote_spawned=true;
-                } else if let Some(id)=spawn_symbiont(host,level,BOWELS_DIM,[x as f64+0.5,y,z as f64+0.5],storm_id,true,true){
+                } else if let Some(id)=spawn_pos.and_then(|p|spawn_symbiont(host,level,BOWELS_DIM,p,storm_id,true,true)){
                     if let Some(e)=host.entity(id){let _=e.add_tag(host,&owner);}
                     f.symbiote_spawned=true;
                     play_sound(host,level,"wither_storm:withered_symbiont_summon",[cpos[0],cpos[1]+2.0,cpos[2]],5.0,0.9);
@@ -3579,8 +3708,9 @@ fn tick_core_fight(host: &mut dyn ServerHost, storm_id: u32, core_id: u32) {
                 }
             }
         }
-        if f.wave!=2||f.symbiote_defeated { f.ready=true; }
+        if f.wave_can_finish() { f.ready=true; }
     }
+    tick_core_guards(host,level,&owner,f,now);
     if f!=old&&(f.ticks%20==0||f.spawned!=old.spawned||f.ready!=old.ready||f.wave!=old.wave||f.symbiote_spawned!=old.symbiote_spawned){
         save_core_fight(host,core,f);
     }
@@ -4880,6 +5010,10 @@ impl Hooks for WitherStormMod {
         // 腹腔命令方块核心被摧毁：解除本体无敌并触发拆解/崩解/撕裂死亡过场。
         if let Some(dead_ent) = host.entity(event.entity) {
             if let Some(tags) = dead_ent.tags(host) {
+                if let Some(slot)=core_guard_slot(&tags){
+                    core_guard_death(host,dead_ent,&tags,slot);
+                    return Flow::Continue;
+                }
                 if tags.iter().any(|t| t == FRAGMENT_MARK) {
                     lock(&FRAGMENTS).remove(&dead_ent.id());
                     if let Some(identity) = parse_fragment(&tags) {
@@ -4953,7 +5087,7 @@ impl Hooks for WitherStormMod {
                                 if e.id()==dead_ent.id(){continue}
                                 let Some(t)=e.tags(host) else{continue};
                                 if !t.iter().any(|v|v==&owner){continue}
-                                if t.iter().any(|v|v=="ws_core_visual"){let _=e.discard(host);}
+                                if t.iter().any(|v|v=="ws_core_visual")||core_guard_slot(&t).is_some(){let _=e.discard(host);}
                                 else if t.iter().any(|v|v=="ws_core_mob"||v=="ws_symbiont"){let _=e.hurt(host,"minecraft:out_of_world",100000.0,None,None);}
                             }
                         }
@@ -6577,7 +6711,7 @@ fn tick_sickness(host:&mut dyn ServerHost,now:u64){
                 }
                 continue
             }
-            if logic::sickness_immune(&kind.id(host))||tags.iter().any(|t|matches!(t.as_str(),"ws_core"|"ws_minion"|"ws_symbiont"|"wither_storm")){continue}
+            if logic::sickness_immune(&kind.id(host))||core_guard_slot(&tags).is_some()||tags.iter().any(|t|matches!(t.as_str(),"ws_core"|"ws_minion"|"ws_symbiont"|"wither_storm")){continue}
             let previous=mob_sickness(&tags);
             let inside=near(level.dimension_id(),pos);
             let legacy=tags.iter().any(|t|t=="ws_infected");

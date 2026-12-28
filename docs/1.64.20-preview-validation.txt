@@ -1,0 +1,48 @@
+1.64.20-preview local validation (2026-12-28 CST)
+warning: `wither_storm` (lib) generated 30 warnings (run `cargo fix --lib -p wither_storm` to apply 10 suggestions)
+    Finished `horizon-wasm` profile [optimized] target(s) in 3m 58s
+Built ./target/horizon-mod/wither_storm.hmod
+warning: `wither_storm` (lib) generated 30 warnings (run `cargo fix --lib -p wither_storm` to apply 10 suggestions)
+    Finished `horizon-wasm` profile [optimized] target(s) in 11.33s
+Built ./target/horizon-mod/wither_storm.hmod
+
+running 23 tests
+test tests::a_sync_packet_extends_lifetime ... ok
+test tests::bomb_does_not_damage_far_away_storm ... ok
+test tests::beam_uses_entire_axis_and_respects_obstruction ... ok
+test tests::bomb_is_required_to_cross_phase_five_point_five ... ok
+test tests::core_fight_starts_only_on_health_thresholds ... ok
+test tests::core_lift_and_guard_ring ... ok
+test tests::damage_windows_increase_and_alternate ... ok
+test tests::core_guard_checkpoint_and_legacy_migration ... ok
+test tests::dismantled_form_can_resume_after_grace_or_timeout ... ok
+test tests::dismantled_form_descends_without_overshooting_or_rising ... ok
+test tests::fragment_identity_distinguishes_groups_and_roles ... ok
+test tests::fragment_motion_is_bounded_and_seeks_own_side ... ok
+test tests::fragment_spawn_offsets_are_opposed ... ok
+test tests::fuse_checkpoint_round_trip_and_pulses_accelerate ... ok
+test tests::fuse_runs_for_exact_ticks_and_never_underflows ... ok
+test tests::inventory_timer_initializes_and_reaches_ejection_boundary ... ok
+test tests::pull_velocity_does_not_overshoot ... ok
+test tests::sickness_exposure_incubation_and_health_loss ... ok
+test tests::sickness_range_ignores_height_and_excludes_immune_mobs ... ok
+test tests::sickness_round_trip_cure_and_immunity ... ok
+test tests::startup_resumes_from_saved_health ... ok
+test tests::sym_checkpoint_round_trip_and_reject_invalid ... ok
+test tests::sym_transition_and_owner_isolation ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+fdede532b241cb381d9f9d6a35c21fd295ca47f58daea0a01699a4e683db4a45  repo-wither/src/lib.rs
+4785cfe78bf1d3ff4931ed87aaf53cc5e2e0c7d1b45059a5f7457c389a80bb02  repo-wither/src/logic.rs
+fdede532b241cb381d9f9d6a35c21fd295ca47f58daea0a01699a4e683db4a45  nclr-sdk/mods/wither_storm/target/horizon-mod/group/wither_storm/src/lib.rs
+4785cfe78bf1d3ff4931ed87aaf53cc5e2e0c7d1b45059a5f7457c389a80bb02  nclr-sdk/mods/wither_storm/target/horizon-mod/group/wither_storm/src/logic.rs
+ZIP CRC: PASS; entries: 925 ; resources: 915 identical
+Manifest ID/API/side/capabilities/memory: PASS; version: 1.64.20-preview
+WASM SHA-512: PASS dd8023673be3148b642cfd49d25d29e5bb4eb1ecd44a14d468e1b2aaa6ead3d69999b841bc2eff3e9017d687615429cb9fdc2b6b859afa6329ad1c79bd58447a
+WASM bytes: 19456352
+WASM toolchain: 1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67
+HMOD SHA-256: f194bcec8da4b6fd07838f1fb5ef795dc0239238c99e253ee38d0f090407326b
+WebAssembly.validate: PASS; previous horizon-prefixed exports: PASS; env memory import: PASS; imports 2316 exports 13645
+{"ok":true,"report":{"api":"0.2","capabilities":["registries"],"game":null,"id":"wither_storm","kind":"mod","requires":[],"sha256":"f194bcec8da4b6fd07838f1fb5ef795dc0239238c99e253ee38d0f090407326b","side":"both","signed":false,"size":16210604,"version":"1.64.20-preview","wasm":true}}
+Real NCLR game / iOS runtime: NOT RUN

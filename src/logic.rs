@@ -37,27 +37,52 @@ pub fn core_wave_for_health(hp: f32) -> u8 {
 pub struct CoreCheckpoint {
     pub wave: u8, pub ticks: u16, pub spawned: u8,
     pub symbiote_spawned: bool, pub symbiote_defeated: bool, pub ready: bool,
+    pub defeated_guards: u8,
 }
 impl CoreCheckpoint {
     pub fn initial() -> Self { Self { ready:true, ..Self::default() } }
     pub fn begin(&mut self, target: u8) {
         if self.ready && target > self.wave && target <= 3 {
-            self.wave=target;self.ticks=0;self.spawned=0;self.ready=false;
+            self.wave=target;self.ticks=0;self.spawned=0;self.ready=false;self.defeated_guards=0;
         }
     }
     pub fn encode(self)->String{
-        format!("{}_{}_{}_{}_{}_{}",self.wave,self.ticks,self.spawned,self.symbiote_spawned as u8,self.symbiote_defeated as u8,self.ready as u8)
+        format!("{}_{}_{}_{}_{}_{}_{}",self.wave,self.ticks,self.spawned,self.symbiote_spawned as u8,self.symbiote_defeated as u8,self.ready as u8,self.defeated_guards)
     }
     pub fn decode(s:&str)->Option<Self>{
         let v:Vec<_>=s.split('_').collect();
-        if v.len()!=6{return None}
+        if v.len()!=6&&v.len()!=7{return None}
         let b=|s:&str|match s {"0"=>Some(false),"1"=>Some(true),_=>None};
         let c=Self{wave:v[0].parse().ok()?,ticks:v[1].parse().ok()?,spawned:v[2].parse().ok()?,
-            symbiote_spawned:b(v[3])?,symbiote_defeated:b(v[4])?,ready:b(v[5])?};
+            symbiote_spawned:b(v[3])?,symbiote_defeated:b(v[4])?,ready:b(v[5])?,
+            // Preserve a completed final wave from older saves without forcing a replay.
+            defeated_guards:if v.len()==7{v[6].parse().ok()?}else if v[0]=="3"&&v[5]=="1"{7}else{0}};
         if c.wave>3||c.ticks>120||c.spawned>16||c.symbiote_defeated&&!c.symbiote_spawned||
-            c.wave==0&&!c.ready||c.wave==2&&c.ready&&!c.symbiote_defeated{return None}
+            c.wave==0&&!c.ready||c.wave==2&&c.ready&&!c.symbiote_defeated||c.defeated_guards>7||
+            c.wave!=3&&c.defeated_guards!=0||c.wave==3&&c.ready&&c.defeated_guards!=7{return None}
         Some(c)
     }
+}
+pub const CORE_GUARD_COUNT:u8=3;
+impl CoreCheckpoint {
+    pub fn guard_defeated(&self,slot:u8)->bool { slot<CORE_GUARD_COUNT && self.defeated_guards&(1<<slot)!=0 }
+    pub fn defeat_guard(&mut self,slot:u8) {
+        if self.wave==3&&slot<CORE_GUARD_COUNT{self.defeated_guards|=1<<slot;}
+    }
+    pub fn wave_can_finish(&self)->bool{
+        match self.wave{1=>true,2=>self.symbiote_defeated,3=>self.defeated_guards==7,_=>false}
+    }
+}
+pub fn core_next_height(y:f64,base:f64,ready:bool)->f64{
+    if !y.is_finite()||!base.is_finite(){return base}
+    let target=base+if ready{0.0}else{2.0};
+    y+(target-y).clamp(-0.22,0.22)
+}
+pub fn core_guard_position(slot:u8)->Option<[f64;3]>{
+    if slot>=CORE_GUARD_COUNT{return None}
+    // Fixed ring for the existing single-arena layout.
+    let a=slot as f64*std::f64::consts::TAU/CORE_GUARD_COUNT as f64;
+    Some([8.5+a.cos()*11.0,128.0,8.5+a.sin()*11.0])
 }
 pub fn core_owner_tag(uuid:u128)->String{format!("ws_core_owner_{uuid:032x}")}
 pub fn startup_age(hp: f32, base: f32, ticks: u64) -> u64 {
@@ -361,6 +386,26 @@ mod tests {
         c.symbiote_spawned=true;c.symbiote_defeated=true;assert_eq!(CoreCheckpoint::decode(&c.encode()),Some(c));
         c.begin(3);assert_eq!(c.wave,3);
         assert_eq!(core_wave_for_health(25.),3);assert_eq!(core_wave_for_health(0.),0);
+    }
+    #[test] fn core_guard_checkpoint_and_legacy_migration(){
+        let mut f=CoreCheckpoint::initial();f.begin(3);
+        assert!(!f.wave_can_finish());
+        f.defeat_guard(0);f.defeat_guard(0);f.defeat_guard(99);
+        assert_eq!(f.defeated_guards,1);assert!(!f.wave_can_finish());
+        assert_eq!(CoreCheckpoint::decode(&f.encode()),Some(f));
+        f.defeat_guard(1);f.defeat_guard(2);assert!(f.wave_can_finish());
+        f.ready=true;assert_eq!(CoreCheckpoint::decode(&f.encode()),Some(f));
+        assert_eq!(CoreCheckpoint::decode("3_120_16_1_1_1").unwrap().defeated_guards,7);
+        assert!(CoreCheckpoint::decode("3_120_16_1_1_1_3").is_none());
+        assert!(CoreCheckpoint::decode("2_100_10_1_1_1_7").is_none());
+    }
+    #[test] fn core_lift_and_guard_ring(){
+        assert!((core_next_height(141.,141.,false)-141.22).abs()<1e-9);
+        assert_eq!(core_next_height(143.,141.,false),143.);
+        assert!((core_next_height(145.,141.,true)-144.78).abs()<1e-9);
+        assert_eq!(core_next_height(141.1,141.,true),141.);
+        assert!(core_guard_position(3).is_none());
+        for i in 0..3{let p=core_guard_position(i).unwrap();assert!(((p[0]-8.5).hypot(p[2]-8.5)-11.).abs()<1e-9);}
     }
     #[test] fn a_sync_packet_extends_lifetime() {
         assert!(!stale_sync(100,0));

@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.19-preview"
-description = "凋零风暴 1.64.19-preview：腹腔核心受击驱动战斗、存档恢复及归属校验。"
+version = "1.64.20-preview"
+description = "凋零风暴 1.64.20-preview：腹腔核心升降、末段守卫及独立击破存档。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "b1284d4b4cc3fb1a71b70f7e10f62f9105d772deddd6297457559b442e705bae13a01624d6307c47633269afd0248fd4600644f6d5f94c87ffd978657aa505c4"
+sha512 = "dd8023673be3148b642cfd49d25d29e5bb4eb1ecd44a14d468e1b2aaa6ead3d69999b841bc2eff3e9017d687615429cb9fdc2b6b859afa6329ad1c79bd58447a"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
