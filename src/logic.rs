@@ -382,6 +382,67 @@ pub fn dismantled_descent(y: f64, ground: i32) -> f64 {
     let target = ground as f64 + 2.0;
     if y > target { (y - 0.75).max(target) } else { y }
 }
+/// Persistent collapse time. The visual stages and duration already existed in
+/// the mod; this makes them resumable rather than restarting on entity adoption.
+pub const COLLAPSE_TICKS: u64 = 360;
+pub const COLLAPSE_TAG: &str = "ws_collapse_";
+pub fn collapse_stage(ticks: u64) -> u8 {
+    match ticks { 0..=239 => 13, 240..=299 => 14, _ => 16 }
+}
+pub fn collapse_checkpoint(tags: &[String]) -> Option<u64> {
+    // A tag replacement is add-before-remove. If both survive, the newer
+    // checkpoint is the greater one. Reject malformed / out-of-range data.
+    tags.iter().filter_map(|t| t.strip_prefix(COLLAPSE_TAG)?.parse::<u64>().ok())
+        .filter(|&t| t <= COLLAPSE_TICKS).max()
+}
+pub fn collapse_health_fraction(ticks: u64) -> f32 {
+    (COLLAPSE_TICKS.saturating_sub(ticks) as f32 / COLLAPSE_TICKS as f32).clamp(0.0, 1.0)
+}
+pub fn collapse_descent(y: f64, ground: Option<i32>, ticks: u64) -> f64 {
+    let Some(g) = ground.filter(|&g| g >= -64) else { return y };
+    if !y.is_finite() { return y }
+    let target = g as f64 + 2.0;
+    let speed = 0.3 + (1.0 - collapse_health_fraction(ticks) as f64) * 0.75;
+    if y > target { (y - speed).max(target) } else { y }
+}
+/// (body scale, roll degrees, debris opacity). Original adaptation using the
+/// provided models: ease into a settled, progressively smaller collapse pose.
+pub fn collapse_pose(ticks: u64) -> (f32, f32, f32) {
+    let progress = 1.0 - collapse_health_fraction(ticks);
+    let eased = progress * progress * (3.0 - 2.0 * progress);
+    (1.0 - 0.68 * eased, 32.0 * eased, (1.0 - progress).powi(2))
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VictoryStatus { CoreDestroyed, Retired }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VictoryRecord { pub owner: u128, pub status: VictoryStatus }
+pub const VICTORY_HISTORY_LIMIT: usize = 64;
+impl VictoryRecord {
+    pub fn encode(self) -> String {
+        format!("{:032x}_{}", self.owner, if self.status == VictoryStatus::Retired { 1 } else { 0 })
+    }
+    pub fn decode(s: &str) -> Option<Self> {
+        let (owner, state) = s.split_once('_')?;
+        if owner.len() != 32 { return None }
+        let owner = u128::from_str_radix(owner, 16).ok()?;
+        if owner == 0 { return None }
+        let status = match state { "0" => VictoryStatus::CoreDestroyed, "1" => VictoryStatus::Retired, _ => return None };
+        Some(Self { owner, status })
+    }
+}
+/// Keep the most recent completed groups, with terminal retirement winning
+/// over older pending records. This bounds saved data on long-lived worlds.
+pub fn merge_victory(records: &mut Vec<VictoryRecord>, mut value: VictoryRecord) {
+    if value.owner == 0 { return }
+    if let Some(i) = records.iter().position(|r| r.owner == value.owner) {
+        let old = records.remove(i);
+        if old.status == VictoryStatus::Retired { value.status = VictoryStatus::Retired }
+    }
+    records.push(value);
+    if records.len() > VICTORY_HISTORY_LIMIT {
+        records.drain(..records.len() - VICTORY_HISTORY_LIMIT);
+    }
+}
 pub fn can_dismantle(stage: u8, dying: bool, recovery: u32) -> bool {
     stage == 12 && !dying && recovery == 0
 }
@@ -863,6 +924,60 @@ mod tests {
         assert!(hypot2(f64::MAX/2.,f64::MAX/2.).is_finite());
         assert_eq!(hypot2(f64::INFINITY,f64::NAN),f64::INFINITY);
         assert!(hypot2(f64::NAN,1.).is_nan());
+    }
+    #[test] fn collapse_checkpoint_resumes_at_saved_phase(){
+        assert_eq!(collapse_checkpoint(&[]),None);
+        assert_eq!(collapse_checkpoint(&["ws_core_defeated".into()]),None);
+        assert_eq!(collapse_checkpoint(&["ws_collapse_0".into(),"ws_collapse_240".into(),
+            "ws_collapse_999".into(),"ws_collapse_bad".into()]),Some(240));
+        for (t,stage) in [(0,13),(239,13),(240,14),(299,14),(300,16),(360,16)]{
+            assert_eq!(collapse_stage(t),stage);
+        }
+        assert_eq!(collapse_health_fraction(0),1.0);
+        assert_eq!(collapse_health_fraction(180),0.5);
+        assert_eq!(collapse_health_fraction(999),0.0);
+    }
+    #[test] fn collapse_descent_only_approaches_confirmed_surface(){
+        assert_eq!(collapse_descent(105.0,None,240),105.0);
+        assert_eq!(collapse_descent(10.0,Some(10),240),10.0);
+        assert_eq!(collapse_descent(-60.0,Some(-64),360),-61.05);
+        assert_eq!(collapse_descent(72.1,Some(70),360),72.0);
+        assert!(collapse_descent(105.0,Some(70),120)<105.0);
+    }
+    #[test] fn collapse_visual_eases_and_fades_without_negative_scale(){
+        let (start,roll,opacity)=collapse_pose(0);
+        assert_eq!((start,roll,opacity),(1.0,0.0,1.0));
+        let mut previous=collapse_pose(0);
+        for t in 1..=COLLAPSE_TICKS{
+            let p=collapse_pose(t);
+            assert!(p.0>0.0&&p.0<=previous.0&&p.1>=previous.1&&p.2<=previous.2);
+            previous=p;
+        }
+        assert_eq!(previous.1,32.0);
+        assert_eq!(previous.2,0.0);
+    }
+    #[test] fn victory_receipts_use_exact_uuid_and_terminal_status(){
+        let owner=0xabcd_u128;
+        let pending=VictoryRecord{owner,status:VictoryStatus::CoreDestroyed};
+        let retired=VictoryRecord{owner,status:VictoryStatus::Retired};
+        assert_eq!(VictoryRecord::decode(&pending.encode()),Some(pending));
+        assert_eq!(VictoryRecord::decode("00000000000000000000000000000000_1"),None);
+        assert_eq!(VictoryRecord::decode("bad_0"),None);
+        assert_eq!(VictoryRecord::decode("0000000000000000000000000000abcd_2"),None);
+        let mut history=Vec::new();
+        merge_victory(&mut history,pending);
+        merge_victory(&mut history,retired);
+        merge_victory(&mut history,pending);
+        assert_eq!(history,vec![retired]);
+    }
+    #[test] fn victory_receipts_are_bounded_and_isolated(){
+        let mut history=Vec::new();
+        for owner in 1..=100 {merge_victory(&mut history,VictoryRecord{owner,status:VictoryStatus::Retired});}
+        assert_eq!(history.len(),VICTORY_HISTORY_LIMIT);
+        assert_eq!(history.first().unwrap().owner,37);
+        merge_victory(&mut history,VictoryRecord{owner:50,status:VictoryStatus::CoreDestroyed});
+        assert_eq!(history.last().unwrap().status,VictoryStatus::Retired);
+        assert_eq!(history.len(),VICTORY_HISTORY_LIMIT);
     }
     #[test] fn a_sync_packet_extends_lifetime() {
         assert!(!stale_sync(100,0));

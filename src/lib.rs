@@ -108,6 +108,7 @@ struct ClientStorm {
     shake: u8,
     /// 服务端同步的主目标坐标（用于客户端按同一条射线绘制紫色牵引光束）。
     target: Option<[f32; 3]>,
+    collapse_tick: u64,
     last_sync: u64,
 }
 static CLIENT_STORMS: LazyLock<Mutex<HashMap<u32, ClientStorm>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -1465,11 +1466,12 @@ fn submit_world_debris_rings(host: &dyn ClientHost, view: &WorldRenderView, draw
         (24, 240.0, 200.0, 0.0, 40.0, 0.002, true, 6),
         (24, 250.0, 210.0, -30.0, -20.0, 0.001, true, 6),
     ];
-    let storms: Vec<(u32, u8)> = lock(&CLIENT_STORMS).iter().map(|(id, st)| (*id, st.stage)).collect();
+    let storms: Vec<(u32, u8, f32)> = lock(&CLIENT_STORMS).iter().map(|(id, st)| (*id, st.stage, if st.flags & 2 != 0 { logic::collapse_pose(st.collapse_tick).2 } else { 1.0 })).collect();
     if storms.is_empty() { return; }
     let camera = view.camera;
     let tick = view.game_time as f64 + view.partial_tick as f64;
-    for (sid, stage) in storms {
+    for (sid, stage, opacity) in storms {
+        if opacity < 0.01 { continue; }
         let Some(ent) = host.entity(sid) else { continue };
         let Some(pos) = ent.position(host) else { continue };
         let phase = STAGE_PHASE[stage.min(16) as usize];
@@ -1480,7 +1482,7 @@ fn submit_world_debris_rings(host: &dyn ClientHost, view: &WorldRenderView, draw
         let distance = (dx * dx + dy * dy + dz * dz).sqrt();
         // 原版 AbstractWitherStormRenderer.renderDebrisRings：
         // baseAlpha = clamp((400 - distance) * 0.005, 0.2, 0.5)。
-        let base_alpha = ((400.0 - distance) * 0.005).clamp(0.2, 0.5);
+        let base_alpha = ((400.0 - distance) * 0.005).clamp(0.2, 0.5) * opacity as f64;
         let mut quads: Vec<WorldQuad> = Vec::with_capacity(1600);
         for &(segments, bot, top, y, top_y, speed, clockwise, req) in rings.iter() {
             if phase < req { continue; }
@@ -1820,7 +1822,7 @@ impl EntityRenderer for StormRenderer {
         let phase = STAGE_PHASE[state.stage.min(16) as usize];
         // 原版 renderDebrisClusters / renderDebrisRings 在实体世界位姿（未旋转/未缩放）下绘制，先于风暴本体。
         draw.push();
-        draw_debris_cloud(draw, tick, entity.id, phase);
+        if state.flags & 2 == 0 { draw_debris_cloud(draw, tick, entity.id, phase); }
         // 碎屑环改由 submit_custom_geometry 用半透明 WorldQuad 绘制（见 submit_world_debris_rings）。
         draw.pop();
         // 用户要求隐藏牵引光束的紫色光柱视觉；吸附机制（beam_pickup_original）保持不变。
@@ -1828,7 +1830,9 @@ impl EntityRenderer for StormRenderer {
         // model_part/kept_model 与 draw.cube 内部都按 16 像素=1 格换算，这里不能再额外乘 1/16。
         draw.push();
         draw.rotate_about([0.0, 1.0, 0.0], 180.0 - entity.yaw, [0.0; 3]);
-        draw.scale([-2.0, -2.0, 2.0]);
+        let (collapse_scale, roll, _) = if state.flags & 2 != 0 { logic::collapse_pose(state.collapse_tick) } else { (1.0, 0.0, 1.0) };
+        if roll != 0.0 { draw.rotate_about([0.0, 0.0, 1.0], roll, [0.0; 3]); }
+        draw.scale([-2.0 * collapse_scale, -2.0 * collapse_scale, 2.0 * collapse_scale]);
         draw.translate([0.0, -1.501, 0.0]);
         let h = entity.id.wrapping_mul(2654435761);
         let mirror = [
@@ -2078,7 +2082,7 @@ fn sync_stage(host: &mut dyn ServerHost, id: u32, stage: u8, level: LevelRef) {
 }
 
 fn sync_state(host: &mut dyn ServerHost, id: u32, stage: u8, yaw: f32, pitch: f32, level: LevelRef) {
-    let (hurt, flags, injured, shake, target) = {
+    let (hurt, flags, injured, shake, target, collapse_tick) = {
         let map = lock(&STORMS);
         match map.get(&id) {
             Some(st) => {
@@ -2092,15 +2096,15 @@ fn sync_state(host: &mut dyn ServerHost, id: u32, stage: u8, yaw: f32, pitch: f3
                 if st.evolve_anim > 0 { flags |= 64; } // 进化过场动画
                 let mut inj = 0u8;
                 for i in 0..3 { if st.head_injury[i] > 0 { inj |= 1 << i; } }
-                (st.hurt, flags, inj, st.shake, st.last_target_pos)
+                (st.hurt, flags, inj, st.shake, st.last_target_pos, st.death_ticks.min(logic::COLLAPSE_TICKS))
             }
-            None => (0u8, 0u8, 0u8, 0u8, None),
+            None => (0u8, 0u8, 0u8, 0u8, None, 0),
         }
     };
     if let Some(token) = lock(&SYNC_TOKEN).clone() {
         let msg = match target {
-            Some(t) => format!("{id},{stage},{yaw:.3},{pitch:.3},{hurt},{flags},{injured},{shake},{:.2},{:.2},{:.2},1", t[0], t[1], t[2]),
-            None => format!("{id},{stage},{yaw:.3},{pitch:.3},{hurt},{flags},{injured},{shake},0,0,0,0"),
+            Some(t) => format!("{id},{stage},{yaw:.3},{pitch:.3},{hurt},{flags},{injured},{shake},{:.2},{:.2},{:.2},1,{collapse_tick}", t[0], t[1], t[2]),
+            None => format!("{id},{stage},{yaw:.3},{pitch:.3},{hurt},{flags},{injured},{shake},0,0,0,0,{collapse_tick}"),
         };
         if let Some(players) = level.online_players(host) {
             for p in players {
@@ -4174,6 +4178,22 @@ fn save_recovery_tag(host: &mut dyn ServerHost, ent: EntityRef, remaining: u32) 
     }
 }
 
+fn save_collapse_checkpoint(host: &mut dyn ServerHost, ent: EntityRef, ticks: u64) -> bool {
+    let Some(old) = ent.tags(host) else { return false };
+    // Never regress a saved collapse if a late/duplicate core callback arrives.
+    let ticks=ticks.min(logic::COLLAPSE_TICKS).max(logic::collapse_checkpoint(&old).unwrap_or(0));
+    let tag = format!("{}{ticks}", logic::COLLAPSE_TAG);
+    if !old.iter().any(|t| t == &tag) && !ent.add_tag(host, &tag) { return false }
+    for t in old {
+        if t.starts_with(logic::COLLAPSE_TAG) && t != tag { let _ = ent.remove_tag(host, &t); }
+    }
+    true
+}
+fn collapse_ground(host: &dyn ServerHost, level: LevelRef, pos: [f64;3]) -> Option<i32> {
+    if !pos.iter().all(|v| v.is_finite()) || !level.is_loaded(host, pos.map(|v| v.floor() as i32)) { return None }
+    let hit=level.clip(host,[pos[0],pos[1]+1.0,pos[2]],[pos[0],-64.0,pos[2]],ClipBlock::Collider,ClipFluid::None)?;
+    (!hit.miss && !hit.world_border && hit.block[1]>=-64).then_some(hit.block[1])
+}
 fn setup_boss_bar(_host: &mut dyn ServerHost, _bar_id: &str, _stage: u8, _players: &[PlayerRef]) {
     // 本体是内容包自定义实体 wither_storm:wither_storm（模板凋灵自带 Boss 条：名字取实体显示名、紫色、进度样式、Boss 音乐），
     // 血量也由实体属性同步；再自建一条会与它重复显示两条紫色血条，这里不再创建。
@@ -4342,6 +4362,7 @@ fn handle_sync(msg: String, _context: &mut dyn IPayloadContext) -> Result<(), St
             let entry = map.entry(id).or_default();
             entry.stage = stage.min(STAGE_COUNT - 1);
             entry.last_sync = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
+            entry.collapse_tick = parts.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(logic::COLLAPSE_TICKS);
             if parts.len() >= 4 {
                 if let (Ok(y), Ok(p)) = (parts[2].parse::<f32>(), parts[3].parse::<f32>()) {
                     entry.yaw = y;
@@ -4780,12 +4801,13 @@ impl Hooks for WitherStormMod {
     }
 
     fn server_stopping(&self, host: &mut dyn ServerHost, _event: &mut ServerStoppingEvent) {
-        let states:Vec<_>=lock(&STORMS).iter().map(|(id,st)|(*id,st.consumed,st.recovery_ticks,st.hole_open,st.hole_timer,st.hole_need)).collect();
-        for (id,consumed,recovery,open,elapsed,need) in states {
+        let states:Vec<_>=lock(&STORMS).iter().map(|(id,st)|(*id,st.consumed,st.recovery_ticks,st.hole_open,st.hole_timer,st.hole_need,st.dying||st.lethal_pending,st.death_ticks)).collect();
+        for (id,consumed,recovery,open,elapsed,need,dying,death_tick) in states {
             if let Some(ent) = host.entity(id) {
                 save_consumed_tag(host, ent, consumed);
                 save_recovery_tag(host, ent, recovery);
                 if open||need>0{save_hole(host,ent,open,elapsed,need);}
+                if dying { let _ = save_collapse_checkpoint(host,ent,death_tick.min(logic::COLLAPSE_TICKS)); }
             }
         }
         let bombs: Vec<_> = lock(&PRIMED_BOMBS).drain().collect();
@@ -4805,7 +4827,10 @@ impl Hooks for WitherStormMod {
         lock(&BOWELS_PLANS).clear();lock(&PODIUM_READY).clear();
         lock(&SUM_NEXT_CHECK).clear();
         lock(&PENDING_BLASTS).clear();
-        lock(&FRAGMENTS).clear();
+        lock(&FRAGMENTS).clear();lock(&VICTORY_HISTORY).clear();
+        lock(&STORMS).clear();lock(&GROUND_CACHE).clear();lock(&CLUSTERS).clear();
+        lock(&BLOCK_JOBS).clear();lock(&PENDING_CONSUMED).clear();lock(&HELD_ITEMS).clear();
+        ADOPT_PLAYER_SEEN.store(false,std::sync::atomic::Ordering::Relaxed);
     }
 
     fn client_disconnecting(&self, _host: &dyn ClientHost, _event: &mut ClientDisconnectingEvent) {
@@ -5497,9 +5522,10 @@ impl Hooks for WitherStormMod {
             event.container.set_post_attack_invulnerability_ticks(10);
             return;
         }
-        let Some((stage, dying, _last_hp, age)) = lock(&STORMS).get(&id).map(|s| (s.stage, s.dying, s.last_hp, s.age)) else { return };
+        let Some((stage, dying, age)) = lock(&STORMS).get(&id).map(|s| (s.stage, s.dying || s.lethal_pending, s.age)) else { return };
         // 无视无敌伤害（/kill、虚空、死亡过场）优先放行。
         if bypass { return; }
+        if dying { event.container.set_new_damage(0.0); event.container.set_post_attack_invulnerability_ticks(8); return; }
         // 原版 makeInvulnerable：召唤后 50 秒启动无敌，不移动、不受伤害。
         if stage == 0 && age < STARTUP_TICKS && !dying {
             event.container.set_new_damage(0.0);
@@ -5614,8 +5640,18 @@ impl Hooks for WitherStormMod {
                 }
                 if tags.iter().any(|t| t == "ws_core") {
                     lock(&CORE_DEFENSE_WARN).remove(&dead_ent.id());
-                    if let (Some(uuid),Some(lv))=(core_owner_uuid(&tags),dead_ent.level(host)){
-                        bowels_release_owner(host,uuid);
+                    let mapped={lock(&STORMS).iter().find(|(_,s)|s.core_id==Some(dead_ent.id())).map(|(&id,_)|id)};
+                    let owner=core_owner_uuid(&tags).or_else(||mapped.and_then(|id|host.entity(id)).and_then(|e|e.uuid(host)));
+                    let parent=owner.and_then(|u|find_storm_owner(host,u)).or_else(||mapped.and_then(|id|host.entity(id)).filter(|e|owner.is_none()||e.uuid(host)==owner));
+                    if let Some(uuid)=owner{record_victory(host,uuid,logic::VictoryStatus::CoreDestroyed);bowels_release_owner(host,uuid);}
+                    if let Some(e)=parent{
+                        let _=e.add_tag(host,"ws_core_defeated");
+                        let progress=lock(&STORMS).get(&e.id()).filter(|s|s.dying).map(|s|s.death_ticks).unwrap_or(0);
+                        let _=save_collapse_checkpoint(host,e,progress);
+                        lock(&CORE_FIGHTS).remove(&e.id());lock(&CORE_SYM_MISSING).remove(&e.id());
+                        if let Some(st)=lock(&STORMS).get_mut(&e.id()){st.core_id=None;if !st.dying{st.lethal_pending=true;}}
+                    }
+                    if let (Some(uuid),Some(lv))=(owner,dead_ent.level(host)){
                         let owner=logic::core_owner_tag(uuid);
                         if let Some(ents)=lv.all_entities(host){
                             for e in ents {
@@ -5632,17 +5668,6 @@ impl Hooks for WitherStormMod {
                         play_block_sound(host, clevel, "wither_storm:command_block_death", cpos, 6.0, 0.8);
                         send_particles(host, clevel, 0, [cpos[0], cpos[1] + 2.0, cpos[2]], [4.0, 4.0, 4.0], 0.5, 80);
                     }
-                    let parent={lock(&STORMS).iter().find(|(_,s)|s.core_id==Some(dead_ent.id())).map(|(&id,_)|id)};
-                    if let Some(pid)=parent {
-                        lock(&CORE_FIGHTS).remove(&pid);lock(&CORE_SYM_MISSING).remove(&pid);
-                        if let Some(parent)=host.entity(pid){let _=parent.add_tag(host,"ws_core_defeated");}
-                        if let Some(st) = lock(&STORMS).get_mut(&pid) {
-                            st.core_id = None;
-                            if !st.dying {
-                                st.lethal_pending = true;
-                            }
-                        }
-                    }
                     return Flow::Continue;
                 }
             }
@@ -5652,7 +5677,7 @@ impl Hooks for WitherStormMod {
         let Some(st) = removed else { return Flow::Continue };
         if lock(&STORMS).is_empty() { cure_loaded_sickness(host); }
         if let Some(ent) = host.entity(id) {
-            if let Some(group) = ent.uuid(host) { retire_loaded_fragments(host, group);bowels_release_owner(host,group); }
+            if let Some(group) = ent.uuid(host) { record_victory(host,group,logic::VictoryStatus::Retired);retire_loaded_fragments(host, group);bowels_release_owner(host,group); }
         }
         lock(&CORE_FIGHTS).remove(&id);lock(&CORE_SYM_MISSING).remove(&id);
         let sym_ids: Vec<u32> = lock(&SYMBIONTS).iter().filter(|(_, sy)| sy.storm_id == id).map(|(k, _)| *k).collect();
@@ -5689,7 +5714,14 @@ impl Hooks for WitherStormMod {
                     drop.insert("PickupDelay".into(), Tag::Short(10));
                     drop.insert("Age".into(), Tag::Short(0));
                     let ang = i as f64 * 1.1;
-                    let _ = host.summon(&st.dimension, "minecraft:item", [pos[0] + ang.cos(), pos[1] + 3.0, pos[2] + ang.sin()], drop);
+                    let mut landing=[pos[0]+ang.cos(),pos[1]+3.0,pos[2]+ang.sin()];
+                    if st.dying {
+                        if let Some(ground)=collapse_ground(host,level,landing){
+                            let safe=[landing[0],ground as f64+1.25,landing[2]];
+                            if level.is_loaded(host,safe.map(|v|v.floor() as i32)){landing=safe;}
+                        }
+                    }
+                    let _ = host.summon(level.dimension_id(), "minecraft:item", landing, drop);
                 }
                 let _ = host.commands().run_command("say 凋零风暴已被击败，风暴核心与凋零战利品已掉落。");
             }
@@ -5729,9 +5761,11 @@ impl Hooks for WitherStormMod {
         let first_player_tick = has_player && !ADOPT_PLAYER_SEEN.swap(true, std::sync::atomic::Ordering::Relaxed);
         if !has_player { ADOPT_PLAYER_SEEN.store(false, std::sync::atomic::Ordering::Relaxed); }
         if first_player_tick || now % 20 == 0 {
+            load_victories(host);
             adopt_storms(host);
             adopt_primed_bombs(host);
             adopt_fragments(host);
+            clean_completed_core_entities(host);
             ensure_fragments(host);
             tick_inventory_bombs(host);
         }
@@ -5900,47 +5934,76 @@ impl Hooks for WitherStormMod {
             let hp = host.living(ent).and_then(|l| l.health(host)).unwrap_or(BASE_HEALTH);
             let max_hp = host.living(ent).and_then(|l| l.max_health(host)).unwrap_or(BASE_HEALTH).max(1.0);
 
-            // 致命伤触发：进入原版式拆解/撕裂死亡过场（拆解 → 中间进化吞噬者 → 撕裂）。
-            if let Some(st) = lock(&STORMS).get_mut(&id) {
-                if st.lethal_pending && !st.dying {
-                    st.lethal_pending = false;
-                    st.dying = true;
-                    st.death_ticks = 0;
-                }
+            // Core victory: suspend all attacks and terrain jobs, persist the callback
+            // before starting the visible collapse, then resume precisely on adoption.
+            let resume_tick=if lock(&STORMS).get(&id).is_some_and(|s|s.lethal_pending&&!s.dying){
+                ent.tags(host).and_then(|tags|logic::collapse_checkpoint(&tags)).unwrap_or(0)
+            }else{0};
+            let begin = {
+                let mut map=lock(&STORMS);
+                if let Some(st)=map.get_mut(&id){
+                    if st.lethal_pending&&!st.dying{
+                        st.lethal_pending=false;st.dying=true;st.death_ticks=resume_tick;st.recovery_ticks=0;
+                        true
+                    }else{false}
+                }else{false}
+            };
+            if begin {
+                let _=ent.add_tag(host,"ws_core_defeated");
+                let _=save_collapse_checkpoint(host,ent,resume_tick);
             }
-            let dying_state = lock(&STORMS).get(&id).map(|s| (s.dying, s.death_ticks, s.stage, s.bar_id.clone()));
-            if let Some((true, ticks, old_stage, dying_bar_id)) = dying_state {
-                let next_ticks = ticks + 1;
-                let seq_stage: u8 = if next_ticks < 240 { 13 } else if next_ticks < 300 { 14 } else { 16 };
-                {
-                    let mut map = lock(&STORMS);
-                    if let Some(st) = map.get_mut(&id) {
-                        st.death_ticks = next_ticks;
-                        st.stage = seq_stage;
-                        st.last_hp = 1.0;
-                    }
+            let dying_state=lock(&STORMS).get(&id).map(|s|(s.dying,s.death_ticks,s.stage,s.bar_id.clone()));
+            if let Some((true,ticks,old_stage,dying_bar_id))=dying_state{
+                // Don't consume the sequence while the host has no loaded entity position.
+                let (Some(level),Some(mut pos))=(level,pos)else{continue};
+                if !pos.iter().all(|v|v.is_finite())||!level.is_loaded(host,pos.map(|v|v.floor() as i32)){continue}
+                let next_ticks=ticks.saturating_add(1).min(logic::COLLAPSE_TICKS);
+                let seq_stage=logic::collapse_stage(next_ticks);
+                if begin || ticks==0 || ticks%20==0 {
+                    lock(&BLOCK_JOBS).retain(|j|j.id!=id);
+                    lock(&PENDING_CONSUMED).remove(&id);
+                    clear_fragment_clusters(host,id);
                 }
-                if let Some(ent_ref) = host.entity(id) {
-                    if old_stage != seq_stage {
-                        set_stage_tag(host, ent_ref, old_stage, seq_stage);
-                    }
-                }
-                if let Some(level) = level {
-                    if next_ticks % 8 == 0 {
-                        if let Some(p) = pos {
-                            let snd = if next_ticks < 240 { "minecraft:entity.wither.hurt" } else { "minecraft:entity.lightning_bolt.thunder" };
-                            play_sound(host, level, snd, [p[0], p[1] + 12.0, p[2]], 7.0, 0.45 + next_ticks as f32 * 0.002);
-                            send_particles(host, level, 0, [p[0], p[1] + 16.0, p[2]], [8.0, 10.0, 8.0], 0.8, 36);
+                let _=ent.set_velocity(host,[0.0;3]);
+                let ground=collapse_ground(host,level,pos);
+                let y=logic::collapse_descent(pos[1],ground,next_ticks);
+                if y<pos[1]&&ent.teleport_to(host,[pos[0],y,pos[2]],None){pos[1]=y;}
+                let mut health_fraction=logic::collapse_health_fraction(next_ticks);
+                // The carrier's real boss bar follows its actual health; preserve a
+                // positive value until the normal final death event can award loot.
+                if let Some(living)=host.living(ent){
+                    if let (Some(hp),Some(max))=(living.health(host),living.max_health(host)){
+                        if hp.is_finite()&&max.is_finite()&&hp>0.0&&max>0.0{
+                            let target=(max*health_fraction).max(1.0).min(hp);
+                            if target<hp{let _=living.set_health(host,target);}
+                            health_fraction=(target/max).clamp(0.0,1.0);
                         }
                     }
-                    sync_state(host, id, seq_stage, 0.0, 0.0, level);
-                    if let Some(bar) = host.boss_bar(&dying_bar_id) {
-                        let _ = bar.set_name(host, Text::literal(stage_title(seq_stage)));
-                        let _ = bar.set_value(host, (100 - (next_ticks.min(360) * 100 / 360) as i32).clamp(0, 100));
+                }
+                {
+                    let mut map=lock(&STORMS);
+                    if let Some(st)=map.get_mut(&id){
+                        st.death_ticks=next_ticks;st.stage=seq_stage;st.last_hp=health_fraction;
+                        st.last_target_pos=None;st.target_id=None;st.roar=0;st.bite=0;st.eat_anim=0;st.evolve_anim=0;st.hurt=0;
+                        st.shake=if old_stage!=seq_stage||next_ticks%40==1 {10}else{0};
                     }
-                    if next_ticks >= 360 {
-                        let _ = ent.hurt(host, "minecraft:out_of_world", 100000.0, None, None);
-                    }
+                }
+                if old_stage!=seq_stage{set_stage_tag(host,ent,old_stage,seq_stage);}
+                if next_ticks%20==0||old_stage!=seq_stage{let _=save_collapse_checkpoint(host,ent,next_ticks);}
+                if next_ticks==1||old_stage!=seq_stage{
+                    play_block_sound(host,level,"wither_storm:block_cluster_shake",[pos[0],pos[1]+6.0,pos[2]],5.0,0.7);
+                }
+                if ticks<logic::COLLAPSE_TICKS&&next_ticks%8==0{
+                    let snd=if next_ticks<240{"minecraft:entity.wither.hurt"}else{"minecraft:entity.lightning_bolt.thunder"};
+                    play_sound(host,level,snd,[pos[0],pos[1]+6.0,pos[2]],5.0,0.45+next_ticks as f32*0.002);
+                    send_particles(host,level,0,[pos[0],pos[1]+8.0,pos[2]],[6.0,8.0,6.0],0.6,28);
+                    if seq_stage==16 {send_particles(host,level,2,[pos[0],pos[1]+4.0,pos[2]],[3.0,3.0,3.0],0.25,12);}
+                }
+                sync_state(host,id,seq_stage,0.0,0.0,level);
+                if let Some(bar)=host.boss_bar(&dying_bar_id){let _=bar.set_value(host,(health_fraction*100.0).round() as i32);}
+                if next_ticks>=logic::COLLAPSE_TICKS{
+                    // Reaches existing living_death once; no independent loot-spawn path.
+                    let _=ent.hurt(host,"minecraft:out_of_world",100000.0,None,None);
                 }
                 continue;
             }
@@ -7431,6 +7494,79 @@ static BOWELS_PEARL_PATHS:LazyLock<Mutex<HashMap<(u32,u32),(u128,[f64;3],u64)>>>
 static BOWELS_PEARLS:LazyLock<Mutex<HashMap<u32,PearlEntry>>>=LazyLock::new(||Mutex::new(HashMap::new()));
 static BOWELS_RELEASED:LazyLock<Mutex<std::collections::HashSet<u128>>>=LazyLock::new(||Mutex::new(std::collections::HashSet::new()));
 const BOWELS_SAVE_KEY:&str="wither_storm_bowels_return";
+const VICTORY_SAVE_KEY:&str="wither_storm_victories_v1";
+static VICTORY_HISTORY:LazyLock<Mutex<Vec<logic::VictoryRecord>>>=LazyLock::new(||Mutex::new(Vec::new()));
+fn saved_victories(data:&Compound)->Vec<logic::VictoryRecord>{
+    let mut out=Vec::new();
+    if let Some(Tag::List(items))=comp_get(data,VICTORY_SAVE_KEY){
+        for tag in items.iter().rev().take(logic::VICTORY_HISTORY_LIMIT).rev(){
+            if let Tag::String(v)=tag{if let Some(r)=logic::VictoryRecord::decode(&v.to_string_lossy()){logic::merge_victory(&mut out,r);}}
+        }
+    }
+    out
+}
+fn load_victories(host:&dyn ServerHost){
+    for p in host.players().server_players(){
+        if let Some(data)=p.persistent_data(host){
+            let mut history=lock(&VICTORY_HISTORY);
+            for r in saved_victories(&data){logic::merge_victory(&mut history,r);}
+        }
+    }
+}
+fn victory_status(owner:u128)->Option<logic::VictoryStatus>{
+    lock(&VICTORY_HISTORY).iter().find(|r|r.owner==owner).map(|r|r.status)
+}
+fn record_victory(host:&mut dyn ServerHost,owner:u128,status:logic::VictoryStatus){
+    if owner==0{return}
+    let r=logic::VictoryRecord{owner,status};
+    logic::merge_victory(&mut lock(&VICTORY_HISTORY),r);
+    for p in host.players().server_players().to_vec(){
+        if let Some(mut data)=p.persistent_data(host){
+            let mut records=saved_victories(&data);logic::merge_victory(&mut records,r);
+            comp_remove(&mut data,VICTORY_SAVE_KEY);
+            data.insert(VICTORY_SAVE_KEY.into(),Tag::List(records.into_iter().map(|v|Tag::String(v.encode().as_str().into())).collect()));
+            let _=p.set_persistent_data(host,data);
+        }
+    }
+}
+fn find_storm_owner(host:&mut dyn ServerHost,owner:u128)->Option<EntityRef>{
+    let ids:Vec<_>=lock(&STORMS).keys().copied().collect();
+    for id in ids {if let Some(e)=host.entity(id){if e.uuid(host)==Some(owner){return Some(e)}}}
+    // A saved core can die before its parent's runtime entity ID is adopted.
+    for level in online_levels(host){
+        if let Some(ents)=level.all_entities(host){
+            for e in ents{
+                if e.uuid(host)==Some(owner)&&e.tags(host).is_some_and(|t|t.iter().any(|v|v=="wither_storm")&&!t.iter().any(|v|v==FRAGMENT_MARK)){
+                    return Some(e)
+                }
+            }
+        }
+    }
+    None
+}
+fn clean_completed_core_entities(host:&mut dyn ServerHost){
+    if lock(&VICTORY_HISTORY).is_empty(){return}
+    let Some(level)=online_levels(host).into_iter().find(|l|l.dimension_id()==BOWELS_DIM)else{return};
+    let Some(entities)=level.all_entities(host)else{return};
+    for e in entities{
+        let Some(tags)=e.tags(host)else{continue};
+        let Some(owner)=core_owner_uuid(&tags)else{continue};
+        if victory_status(owner).is_none(){continue}
+        // A completed arena never revives an orphan through a late chunk load.
+        // Only entities carrying both this mod's owner and its own role tags qualify.
+        let marked=tags.iter().any(|t|matches!(t.as_str(),"ws_core"|"ws_core_visual"|"ws_core_mob"|"ws_symbiont"))
+            ||core_guard_slot(&tags).is_some()||defense_slot(&tags).is_some()||defense_part(&tags).is_some();
+        if !marked{continue}
+        if defense_slot(&tags).is_some(){defender_forget_root(host,e);}
+        lock(&CORE_DEFENSE_PARTS).remove(&e.id());
+        lock(&CORE_DEFENSE_WARN).remove(&e.id());
+        let removed=lock(&SYMBIONTS).remove(&e.id());
+        if let Some(bar_id)=removed.and_then(|s|s.bar_id){
+            if let Some(bar)=host.boss_bar(&bar_id){let _=bar.remove(host);}
+        }
+        let _=e.discard(host);
+    }
+}
 fn saved_bowels_return(host:&dyn ServerHost,player:PlayerRef)->Option<BowelsReturn>{
     let data=player.persistent_data(host)?;
     let Tag::Compound(ret)=comp_get(&data,BOWELS_SAVE_KEY)? else{return None};
@@ -8810,6 +8946,10 @@ fn adopt_fragments(host: &mut dyn ServerHost) {
             if !ent.kind(host).map(|k| k.id(host) == "wither_storm:wither_storm").unwrap_or(false) { continue; }
             let Some(tags) = ent.tags(host) else { continue };
             let Some(identity) = parse_fragment(&tags) else { continue };
+            if victory_status(identity.group)==Some(logic::VictoryStatus::Retired){
+                clear_fragment_clusters(host,ent.id());
+                let _=ent.discard(host);lock(&FRAGMENTS).remove(&ent.id());continue
+            }
             let matching: Vec<_> = lock(&FRAGMENTS).iter().filter(|(id, f)| **id != ent.id() && **f == identity).map(|(&id, _)| id).collect();
             let duplicate = matching.into_iter().any(|id| host.entity(id).is_some());
             if duplicate { let _ = ent.discard(host); continue; }
@@ -8877,6 +9017,8 @@ fn retire_loaded_fragments(host: &mut dyn ServerHost, group: u128) {
             }
             let _ = ent.discard(host);
         }
+        clear_fragment_clusters(host,id);
+        lock(&BLOCK_JOBS).retain(|j|j.id!=id);
         lock(&FRAGMENTS).remove(&id);
     }
 }
@@ -8896,6 +9038,14 @@ fn sync_fragment(host: &mut dyn ServerHost, level: LevelRef, id: u32, pitch: f32
     } else { format!("{id},{FRAGMENT_STAGE},0,0,0,{flags},0,0,0,0,0,0") };
     if let Some(token) = lock(&SYNC_TOKEN).clone() {
         for p in level.online_players(host).unwrap_or_default() { let _ = token.send(host,p,&msg); }
+    }
+}
+
+fn sync_fragment_collapse(host:&mut dyn ServerHost,level:LevelRef,id:u32,ticks:u64){
+    let flags=FRAGMENT_SYNC|2;
+    let msg=format!("{id},{FRAGMENT_STAGE},0,0,0,{flags},0,0,0,0,0,0,{}",ticks.min(logic::COLLAPSE_TICKS));
+    if let Some(token)=lock(&SYNC_TOKEN).clone(){
+        for p in level.online_players(host).unwrap_or_default(){let _=token.send(host,p,&msg);}
     }
 }
 
@@ -8981,6 +9131,23 @@ fn tick_fragments(host: &mut dyn ServerHost, now: u64) {
         let Some(ent) = host.entity(id) else { lock(&FRAGMENTS).remove(&id); clear_fragment_clusters(host,id); continue };
         if ent.tags(host).and_then(|tags| parse_fragment(&tags)) != Some(identity) { lock(&FRAGMENTS).remove(&id); clear_fragment_clusters(host,id); continue; }
         let (Some(level), Some(mut pos)) = (ent.level(host), ent.position(host)) else { continue };
+        match victory_status(identity.group){
+            Some(logic::VictoryStatus::Retired)=>{
+                clear_fragment_clusters(host,id);let _=ent.discard(host);lock(&FRAGMENTS).remove(&id);continue
+            }
+            Some(logic::VictoryStatus::CoreDestroyed)=>{
+                clear_fragment_clusters(host,id);let _=ent.set_velocity(host,[0.0;3]);
+                let y=logic::collapse_descent(pos[1],collapse_ground(host,level,pos),180);
+                if y<pos[1]{let _=ent.teleport_to(host,[pos[0],y,pos[2]],None);}
+                if now%10==0{
+                    let roots:Vec<_>=lock(&STORMS).iter().filter(|(_,s)|s.dying).map(|(&id,s)|(id,s.death_ticks)).collect();
+                    let progress=roots.into_iter().find_map(|(id,t)|host.entity(id).filter(|e|e.uuid(host)==Some(identity.group)).map(|_|t)).unwrap_or(180);
+                    sync_fragment_collapse(host,level,id,progress);
+                }
+                continue
+            }
+            None=>{}
+        }
         let Some((dimension, parent_pos, parent_yaw, core_hp)) = parents.get(&identity.group) else {
             clear_fragment_clusters(host,id);
             if now % 10 == 0 { sync_fragment(host,level,id,0.0,None,false); }
@@ -9063,8 +9230,13 @@ fn adopt_storms(host: &mut dyn ServerHost) {
         let id = ent.id();
         if lock(&STORMS).contains_key(&id) { continue; }
         let kind_id = ent.kind(host).map(|k| k.id(host)).unwrap_or_default();
-        let recovery_ticks = tags.iter().filter_map(|t| t.strip_prefix("ws_recover_")?.parse::<u32>().ok()).min().unwrap_or(0).min(logic::RECOVERY_TICKS);
-        let stage = if recovery_ticks > 0 { 13 } else {
+        let status=ent.uuid(host).and_then(victory_status);
+        let checkpoint=logic::collapse_checkpoint(&tags);
+        let core_defeated=tags.iter().any(|t|t=="ws_core_defeated")||checkpoint.is_some()||status==Some(logic::VictoryStatus::CoreDestroyed);
+        if status==Some(logic::VictoryStatus::Retired){let _=ent.discard(host);continue}
+        let death_ticks=checkpoint.unwrap_or(0);
+        let recovery_ticks = if core_defeated{0}else{tags.iter().filter_map(|t| t.strip_prefix("ws_recover_")?.parse::<u32>().ok()).min().unwrap_or(0).min(logic::RECOVERY_TICKS)};
+        let stage = if core_defeated { logic::collapse_stage(death_ticks) } else if recovery_ticks > 0 { 13 } else {
             tags.iter().filter_map(|t| t.strip_prefix("ws_stage_")?.parse::<u8>().ok()).max().unwrap_or(0).min(STAGE_COUNT - 1)
         };
         let consumed = tags.iter()
@@ -9137,10 +9309,10 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             consumed: if stage == 12 { consumed.min(STAGE_REQ[13] - 1) } else { consumed },
             tagged_consumed: consumed,
             final_torn: stage >= 15 && consumed >= FINAL_REQ,
-            dying: false,
-            death_ticks: 0,
+            dying: core_defeated,
+            death_ticks,
             recovery_ticks,
-            lethal_pending: tags.iter().any(|t|t=="ws_core_defeated"),
+            lethal_pending: false,
             core_id: None,
             hurt: 0,
             core_hp: 0.0,
@@ -9176,6 +9348,10 @@ fn adopt_storms(host: &mut dyn ServerHost) {
                 let _ = living.set_attribute_base(host, "minecraft:follow_range", 120.0);
                 let _ = living.set_attribute_base(host, "minecraft:knockback_resistance", 0.6);
             }
+        }
+        if core_defeated{
+            let _=ent.add_tag(host,"ws_core_defeated");let _=save_collapse_checkpoint(host,ent,death_ticks);
+            if let Some(owner)=ent.uuid(host){record_victory(host,owner,logic::VictoryStatus::CoreDestroyed);}
         }
         set_stage_tag(host, ent, stage, stage);
         sync_state(host, id, stage, 0.0, 0.0, level);
