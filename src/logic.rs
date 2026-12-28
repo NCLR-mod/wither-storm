@@ -141,6 +141,55 @@ pub fn dedup_last<T:Copy>(blocks:Vec<([i32;3],T)>)->Vec<([i32;3],T)>{
     }
     out
 }
+/// The charge duration decreases with Quick Charge, capped at its normal maximum.
+pub fn pearl_charge_ticks(level:u32)->i32{25-5*level.min(3) as i32}
+
+/// Fixed attack geometry captured at the warning, not retargeted on impact.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct DefenseAim{pub center:[f64;3],pub dir:[f64;2],pub distance:f64,pub wave:u8}
+pub fn defense_aim(center:[f64;3],target:[f64;3],wave:u8)->Option<DefenseAim>{
+    if !(1..=2).contains(&wave)||!center.iter().chain(target.iter()).all(|v|v.is_finite()){return None}
+    let d=[target[0]-center[0],target[2]-center[2]];let len=d[0].hypot(d[1]);
+    if len>10.0||target[1]<center[1]-2.||target[1]>center[1]+4.{return None}
+    let dir=if len<0.001{[0.,1.]}else{[d[0]/len,d[1]/len]};
+    Some(DefenseAim{center,dir,distance:if wave==1{7.}else{len.clamp(1.,7.)},wave})
+}
+impl DefenseAim{
+    pub fn point(self,d:f64)->[f64;3]{[self.center[0]+self.dir[0]*d,self.center[1],self.center[2]+self.dir[1]*d]}
+    pub fn push(self,p:[f64;3])->Option<[f64;3]>{
+        if !p.iter().all(|v|v.is_finite())||p[1]<self.center[1]-2.||p[1]>self.center[1]+3.{return None}
+        let dx=p[0]-self.center[0];let dz=p[2]-self.center[2];
+        let forward=dx*self.dir[0]+dz*self.dir[1];
+        let side=(dx*self.dir[1]-dz*self.dir[0]).abs();
+        let hit=if self.wave==1{(-0.5..=self.distance).contains(&forward)&&side<=1.6}
+            else{(forward-self.distance).hypot(side)<=2.8};
+        if !hit{return None}
+        let len=dx.hypot(dz);let dir=if len<0.001{self.dir}else{[dx/len,dz/len]};
+        Some([dir[0]*0.9,0.42,dir[1]*0.9])
+    }
+}
+
+/// Layout 1 is the old fixed arena; layout 2 is deterministic from the persisted grid slot.
+pub fn arena_column(arena:[i32;2],layout:u8,x:i32,z:i32)->Option<(f64,i32)>{
+    let (rx,rz,phase)=if layout==2{
+        let h=arena_seed(arena,0);
+        (26.+(h%6) as f64,26.+((h>>8)%6) as f64,((h>>16)%360) as f64*std::f64::consts::PI/180.)
+    }else{(28.,28.,0.)};
+    let dx=(x-8) as f64/rx;let dz=(z-16) as f64/rz;
+    let mut d=(dx*dx+dz*dz).sqrt();
+    if layout==2{let a=dz.atan2(dx);d/=1.+0.05*(3.*a+phase).sin()+0.025*(5.*a-phase).cos();}
+    if d>1.{return None}
+    let top=140+(6.*(1.-d*d).max(0.).sqrt()).round() as i32;
+    Some((d,top))
+}
+fn arena_seed(arena:[i32;2],i:u32)->u32{
+    let mut a=(arena[0] as u32).wrapping_mul(0x9e3779b9)^(arena[1] as u32).rotate_left(17)^i.wrapping_mul(0x85ebca6b);
+    a^=a>>16;a=a.wrapping_mul(0x7feb352d);a^=a>>15;a=a.wrapping_mul(0x846ca68b);a^(a>>16)
+}
+pub fn arena_feature_offset(arena:[i32;2],layout:u8,index:u32)->[i32;2]{
+    if layout!=2{return [0,0]}
+    let h=arena_seed(arena,index+1);[(h%5) as i32-2,((h>>8)%5) as i32-2]
+}
 pub fn pearl_launch_velocity(yaw:f64,pitch:f64)->Option<[f64;3]>{
     if !yaw.is_finite()||!pitch.is_finite(){return None}
     let (y,p)=(yaw.to_radians(),pitch.clamp(-90.,90.).to_radians());
@@ -488,6 +537,31 @@ mod tests {
         assert_eq!(chunk_neighborhood([0,0]).len(),9);
         assert!(chunk_for_position([f64::NAN,0.,0.]).is_none());
         assert!(chunk_neighborhood([1_874_998,0]).iter().all(|p|valid_chunk(*p)));
+    }
+    #[test] fn pearl_charge_duration_respects_quick_charge(){
+        assert_eq!([0,1,2,3,99].map(pearl_charge_ticks),[25,20,15,10,10]);
+    }
+    #[test] fn defense_strike_is_fixed_and_dodgeable(){
+        let a=defense_aim([0.;3],[5.,0.,0.],1).unwrap();
+        assert!(a.push([5.,0.,1.]).is_some());
+        assert!(a.push([5.,0.,2.]).is_none());assert!(a.push([-3.,0.,0.]).is_none());
+        assert!(a.push([5.,4.,0.]).is_none());assert!(a.push([8.,0.,0.]).is_none());
+        let b=defense_aim([0.;3],[5.,0.,0.],2).unwrap();
+        assert!(b.push([7.,0.,1.]).is_some());assert!(b.push([0.,0.,0.]).is_none());
+        assert!(b.push([5.,0.,3.]).is_none());assert!(b.push([f64::NAN,0.,0.]).is_none());
+        assert!(defense_aim([0.;3],[0.,0.,12.],2).is_none());
+    }
+    #[test] fn layout_two_varies_but_keeps_entry_and_core_clear(){
+        let a=[256,512];let b=[512,768];
+        let footprint=|arena,layout|(-26..=42).flat_map(move|x|(-18..=50).map(move|z|(x,z)))
+            .filter_map(|(x,z)|arena_column(arena,layout,x,z).map(|(_,t)|(x,z,t))).collect::<Vec<_>>();
+        assert_eq!(footprint(a,2),footprint(a,2));assert_ne!(footprint(a,2),footprint(b,2));
+        assert_eq!(footprint(a,1),footprint(b,1));
+        for (x,z) in [(8,16),(8,26),(0,0),(16,16)]{let (d,t)=arena_column(a,2,x,z).unwrap();assert!(d<0.84&&t>=144);}
+        assert!(arena_column(a,2,43,16).is_none());
+        assert_eq!(arena_column(a,1,8,16),Some((0.,146)));
+        assert_eq!(arena_feature_offset(a,1,100),[0,0]);
+        assert_eq!(arena_feature_offset(a,2,3),arena_feature_offset(a,2,3));
     }
     #[test] fn arena_layout_is_stable_and_legacy_safe(){
         let a=arena_for_uuid(0x123456789abcdef);let b=arena_for_uuid(0x987654abcdef);

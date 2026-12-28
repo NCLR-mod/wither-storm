@@ -1746,12 +1746,13 @@ struct BowelsDefenderRenderer;
 impl EntityRenderer for BowelsDefenderRenderer {
     fn submit(&self,entity:&EntityRenderState,draw:&mut dyn BlockEntityDrawContext)->Result<(),String>{
         let t=entity.age+entity.partial;
-        let old_tint=DRAW_TINT.swap(0xFFFFFF,std::sync::atomic::Ordering::Relaxed);
+        let tint=if entity.living.is_some_and(|l|l.has_red_overlay){0xFF7777}else{0xFFFFFF};
+        let old_tint=DRAW_TINT.swap(tint,std::sync::atomic::Ordering::Relaxed);
         let old_sprite=DRAW_SPRITE.swap(0,std::sync::atomic::Ordering::Relaxed);
         draw.push();
         draw.translate([0.,0.15,0.]);
-        draw.rotate_about([0.,1.,0.],180.-entity.yaw,[0.;3]);
-        draw.rotate_about([1.,0.,0.],90.,[0.;3]);
+        draw.rotate_about([0.,1.,0.],-entity.yaw,[0.;3]);
+        draw.rotate_about([1.,0.,0.],90.+entity.pitch.clamp(-25.,65.),[0.;3]);
         draw_tentacle_seg(draw,0,[12.,11.,10.,9.,8.,6.],(t*0.13).sin()*1.5,0.02,0.04);
         draw.pop();
         DRAW_TINT.store(old_tint,std::sync::atomic::Ordering::Relaxed);
@@ -3529,14 +3530,15 @@ fn find_or_spawn_core(host:&mut dyn ServerHost,storm_id:u32,pos:[f64;3],allow_sp
     summon_storm_core(host,storm_id,pos,BOWELS_DIM).map(|id|(id,true))
 }
 // Arena waves must spawn below the dome, not on the roof returned by a generic surface scan.
-fn core_wave_spawn_pos(host:&dyn ServerHost,level:LevelRef,x:i32,z:i32)->Option<[f64;3]>{
+fn core_wave_spawn_pos(host:&dyn ServerHost,level:LevelRef,x:i32,z:i32)->Option<[f64;3]>{core_spawn_clearance(host,level,x,z,3)}
+fn core_spawn_clearance(host:&dyn ServerHost,level:LevelRef,x:i32,z:i32,height:i32)->Option<[f64;3]>{
     for (dx,dz) in [(0,0),(1,0),(-1,0),(0,1),(0,-1),(2,0),(-2,0),(0,2),(0,-2)]{
         let (x,z)=(x+dx,z+dz);
         for y in 128..=136 {
             if !level.is_loaded(host,[x,y,z]){continue}
-            let air=|p|level.block(host,p).map(|k|k.id(host).ends_with("air")).unwrap_or(false);
-            let solid=level.block(host,[x,y-1,z]).map(|k|{let n=k.id(host);!n.ends_with("air")&&!matches!(n.as_str(),"minecraft:lava"|"minecraft:water")}).unwrap_or(false);
-            if solid&&air([x,y,z])&&air([x,y+1,z])&&air([x,y+2,z]){
+            let air=|p|level.block(host,p).map(|k|logic::repair_can_fill(&k.id(host))).unwrap_or(false);
+            let solid=level.block(host,[x,y-1,z]).map(|k|{let n=k.id(host);!logic::repair_can_fill(&n)&&!matches!(n.as_str(),"minecraft:lava"|"minecraft:water")}).unwrap_or(false);
+            if solid&&(0..height).all(|dy|air([x,y+dy,z])){
                 return Some([x as f64+0.5,y as f64,z as f64+0.5]);
             }
         }
@@ -3595,8 +3597,11 @@ fn ensure_storm_arena(host:&mut dyn ServerHost,ent:EntityRef){
         let occupied:Vec<_>=ids.into_iter().filter(|id|*id!=ent.id()).filter_map(|id|host.entity(id)).map(|e|storm_arena(host,e)).collect();
         let mut arena=logic::arena_for_uuid(u);
         // The two loaded storm encounters must never claim the same slot.
-        for _ in 0..8{if !occupied.contains(&arena){let _=ent.add_tag(host,&arena_tag(arena));break}arena=logic::next_arena(arena);}
+        for _ in 0..8{if !occupied.contains(&arena){if ent.add_tag(host,&arena_tag(arena)){let _=ent.add_tag(host,"ws_layout_2");}break}arena=logic::next_arena(arena);}
     }
+}
+fn storm_arena_layout(host:&dyn ServerHost,ent:EntityRef)->u8{
+    if ent.tags(host).is_some_and(|t|t.iter().any(|v|v=="ws_layout_2")){2}else{1}
 }
 fn core_guard_slot(tags:&[String])->Option<u8>{
     tags.iter().find_map(|t|t.strip_prefix("ws_core_guard_").and_then(|v|v.parse::<u8>().ok())).filter(|v|*v<logic::CORE_GUARD_COUNT)
@@ -3712,7 +3717,7 @@ fn core_guard_death(host:&mut dyn ServerHost,dead:EntityRef,tags:&[String],slot:
     }
 }
 const CORE_DEFENDER_TYPE:&str="wither_storm:bowels_defender";
-static CORE_DEFENSE_WARN:LazyLock<Mutex<HashMap<u32,(u8,u64)>>>=LazyLock::new(||Mutex::new(HashMap::new()));
+static CORE_DEFENSE_WARN:LazyLock<Mutex<HashMap<u32,(u8,u64,logic::DefenseAim)>>>=LazyLock::new(||Mutex::new(HashMap::new()));
 fn defense_slot(tags:&[String])->Option<(u8,u8)>{
     tags.iter().find_map(|t|{
         let (w,s)=t.strip_prefix("ws_defense_")?.split_once('_')?;
@@ -3723,7 +3728,7 @@ fn defense_slot(tags:&[String])->Option<(u8,u8)>{
 fn spawn_core_defender(host:&mut dyn ServerHost,level:LevelRef,owner:&str,base:[f64;3],wave:u8,slot:u8)->Option<EntityRef>{
     let angle=slot as f64*std::f64::consts::PI+if wave==1{0.6}else{2.0};
     let x=(base[0]+angle.cos()*6.5).floor() as i32;let z=(base[2]+angle.sin()*6.5).floor() as i32;
-    let pos=core_wave_spawn_pos(host,level,x,z)?;
+    let pos=core_spawn_clearance(host,level,x,z,4)?;
     let mut nbt=Compound::new();
     nbt.insert("Tags".into(),Tag::List(vec![Tag::String(owner.into()),Tag::String(format!("ws_defense_{wave}_{slot}").as_str().into())]));
     nbt.insert("PersistenceRequired".into(),Tag::Byte(1));nbt.insert("NoAI".into(),Tag::Byte(1));
@@ -3776,19 +3781,39 @@ fn tick_core_defense(host:&mut dyn ServerHost,level:LevelRef,core:EntityRef,f:Co
         let Some(center)=e.position(host)else{continue};
         let phase=logic::core_defense_pulse(f.wave,false,now+slot as u64*40);
         if phase==1{
-            lock(&CORE_DEFENSE_WARN).insert(e.id(),(f.wave,now));
-            send_particles(host,level,0,[center[0],center[1]+1.0,center[2]],[1.4,1.0,1.4],0.08,24);
+            lock(&CORE_DEFENSE_WARN).remove(&e.id());
+            let Some((_,target))=sym_nearest_player(host,level,center,10.)else{continue};
+            let Some(aim)=logic::defense_aim(center,target,f.wave)else{continue};
+            let yaw=(-aim.dir[0]).atan2(aim.dir[1]).to_degrees() as f32;
+            let _=e.set_rotation(host,yaw,-25.);
+            lock(&CORE_DEFENSE_WARN).insert(e.id(),(f.wave,now,aim));
+            if f.wave==1{
+                for i in 1..=7{let mut pos=aim.point(i as f64);pos[1]+=0.2;send_particles(host,level,0,pos,[0.3,0.1,0.3],0.02,4);}
+            }else{
+                for i in 0..12{let a=i as f64*std::f64::consts::TAU/12.;let mut pos=aim.point(aim.distance);pos[0]+=a.cos()*2.8;pos[1]+=0.2;pos[2]+=a.sin()*2.8;send_particles(host,level,0,pos,[0.12,0.1,0.12],0.02,3);}
+            }
             play_sound(host,level,"wither_storm:tentacle_spike_stab",center,1.2,0.65);
         }else if phase==2{
-            if lock(&CORE_DEFENSE_WARN).remove(&e.id())!=Some((f.wave,now.saturating_sub(15))){continue}
+            let Some((wave,at,aim))=lock(&CORE_DEFENSE_WARN).remove(&e.id())else{continue};
+            if wave!=f.wave||at!=now.saturating_sub(15)||!logic::in_range(center,aim.center,0.2){continue}
+            let yaw=(-aim.dir[0]).atan2(aim.dir[1]).to_degrees() as f32;
+            let _=e.set_rotation(host,yaw,65.);
             for p in level.online_players(host).unwrap_or_default(){
                 if !sym_player_eligible(host,p,level){continue}
                 let en=p.entity();let Some(pos)=en.position(host)else{continue};
-                if let Some(v)=logic::core_defense_push(center,pos){
+                if let Some(v)=aim.push(pos){
+                    let from=[center[0],center[1]+1.,center[2]];let to=[pos[0],pos[1]+0.8,pos[2]];
+                    if !level.clip(host,from,to,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border){continue}
                     let _=en.set_velocity(host,v);
                     let _=en.hurt(host,"minecraft:magic",if f.wave==1{2.0}else{4.0},Some(e),Some(e));
                     send_particles(host,level,1,pos,[0.4,0.7,0.4],0.15,12);
                 }
+            }
+        }else{
+            let pending=lock(&CORE_DEFENSE_WARN).get(&e.id()).is_some_and(|(w,t,_)|*w==f.wave&&now.saturating_sub(*t)<=15);
+            if !pending{
+                lock(&CORE_DEFENSE_WARN).remove(&e.id());
+                if let Some([yaw,pitch])=e.rotation(host){if pitch.abs()>0.1{let _=e.set_rotation(host,yaw,0.);}}
             }
         }
     }
@@ -4142,42 +4167,45 @@ fn handle_sickness(msg: String, _context: &mut dyn IPayloadContext) -> Result<()
 // The uploaded package already provides a distinct pearl-crossbow item. Its charge
 // lives on the actual stack, rather than on a player ID or an inventory slot.
 const PEARL_CHARGE_KEY:&str="ws_pearl_loaded";
+const PEARL_CROSSBOW:&str="wither_storm:crossbow_ender_pearl";
+fn pearl_loaded(stack:&ItemStack)->bool{matches!(comp_get(&inventory_bomb_data(stack),PEARL_CHARGE_KEY),Some(Tag::Byte(1)))}
+fn pearl_charge_duration(stack:&ItemStack)->i32{
+    logic::pearl_charge_ticks(stack.enchantments().into_iter().filter(|(id,_)|id=="minecraft:quick_charge").map(|(_,l)|l).max().unwrap_or(0))
+}
+fn pearl_ammo(host:&dyn ServerHost,p:PlayerRef)->Option<(u32,ItemStack)>{
+    p.inventory_slots(host)?.into_iter().filter(|(i,s)|(*i<=35||*i==40)&&s.count()>0&&s.item().id(host)=="minecraft:ender_pearl")
+        .min_by_key(|(i,_)|if *i==40{0}else{*i+1})
+}
 struct PearlCrossbowPart;
 #[mod_api::horizon_part]
 impl ItemPart for PearlCrossbowPart {
+    fn use_duration(&self,_host:&dyn Host,event:&mut UseDurationEvent<'_>){
+        event.duration=if pearl_loaded(event.stack){0}else{pearl_charge_duration(event.stack)};
+    }
+    fn use_animation(&self,_host:&dyn ClientHost,event:&mut UseAnimationEvent<'_>){
+        *event.animation=UseAnimation::Crossbow;
+    }
+    fn tooltip(&self,_host:&dyn ClientHost,event:&mut TooltipEvent<'_>){
+        let label=if pearl_loaded(event.stack){"已装填末影珍珠".to_string()}else{format!("长按装填：{} tick",pearl_charge_duration(event.stack))};
+        event.lines.push((Text::literal(label),0xFFFFFFFF));
+    }
     fn use_item(&self, host:HostSide<'_>, event:&mut UseItemEvent<'_>)->Option<InteractionResult>{
-        let HostSide::Server(host)=host else{return Some(InteractionResult::Success)};
+        let HostSide::Server(host)=host else{return if pearl_loaded(event.stack){Some(InteractionResult::Success)}else{None}};
         let p=host.player(event.player)?;
         if p.is_spectator(host).unwrap_or(true){return Some(InteractionResult::Fail)}
         let e=p.entity();let living=host.living(e)?;
         let level=e.level(host)?;
         let Some(mut stack)=living.hand_item(host,event.hand)else{return Some(InteractionResult::Fail)};
-        if stack.item().id(host)!="wither_storm:crossbow_ender_pearl"||stack.count()!=1{return Some(InteractionResult::Fail)}
+        if stack.item().id(host)!=PEARL_CROSSBOW||stack.count()!=1{return Some(InteractionResult::Fail)}
         let mut data=inventory_bomb_data(&stack);
-        let loaded=matches!(comp_get(&data,PEARL_CHARGE_KEY),Some(Tag::Byte(1)));
         let creative=p.is_creative(host).unwrap_or(false);
-        if !loaded{
-            let ammo=if creative{None}else{
-                let Some(slots)=p.inventory_slots(host)else{return Some(InteractionResult::Fail)};
-                let Some(a)=slots.into_iter().filter(|(i,s)|(*i<=35||*i==40)&&s.item().id(host)=="minecraft:ender_pearl")
-                    .min_by_key(|(i,_)|if *i==40{0}else{*i+1})else{
-                    let _=p.action_bar(host,Text::literal("需要末影珍珠"));return Some(InteractionResult::Fail)
-                };Some(a)
-            };
-            data.insert(PEARL_CHARGE_KEY.into(),Tag::Byte(1));
-            let mut patch=Compound::new();patch.insert("minecraft:custom_data".into(),Tag::Compound(data));
-            if stack.apply_components(&patch).is_err(){return Some(InteractionResult::Fail)}
-            if let Some((slot,a))=&ammo{
-                if p.set_inventory_slot(host,*slot,a.clone().shrink(1)).is_err(){return Some(InteractionResult::Fail)}
+        if !pearl_loaded(&stack){
+            if !creative&&pearl_ammo(host,p).is_none(){
+                let _=p.action_bar(host,Text::literal("需要末影珍珠"));return Some(InteractionResult::Fail)
             }
-            if living.set_hand_item(host,event.hand,Some(stack))!=Ok(true){
-                if let Some((slot,a))=ammo{let _=p.set_inventory_slot(host,slot,Some(a));}
-                return Some(InteractionResult::Fail)
-            }
-            let _=p.set_item_cooldown(host,"wither_storm:crossbow_ender_pearl",20);
-            if let Some(pos)=e.position(host){play_sound(host,level,"minecraft:item.crossbow.loading_end",pos,1.0,1.0);}
-            let _=p.action_bar(host,Text::literal("末影珍珠已装填"));
-            return Some(InteractionResult::Success)
+            if let Some(pos)=e.position(host){play_sound(host,level,"minecraft:item.crossbow.loading_start",pos,0.8,1.0);}
+            // Let the engine begin its mod-item use timer; releasing before completion consumes nothing.
+            return None
         }
         let eye=e.eye_position(host)?;let rot=e.rotation(host)?;
         let Some(v)=logic::pearl_launch_velocity(rot[0] as f64,rot[1] as f64)else{return Some(InteractionResult::Fail)};
@@ -4496,6 +4524,31 @@ fn refresh_held_items(host: &mut dyn ServerHost) {
 
 #[mod_api::horizon_mod]
 impl Hooks for WitherStormMod {
+    fn living_entity_use_item_finish(&self,host:HostSide<'_>,event:&mut LivingEntityUseItemFinishEvent<'_>){
+        let HostSide::Server(host)=host else{return};
+        if event.stack.item().id(host)!=PEARL_CROSSBOW||pearl_loaded(event.stack){return}
+        let p=match event.entity{
+            Some(id)=>host.players().server_players().into_iter().find(|p|p.entity().id()==id as u32),
+            None=>host.players().acting_player().or_else(||host.players().singleplayer_profile().and_then(|p|host.player(p.uuid))),
+        };
+        let Some(p)=p else{return};
+        if p.is_spectator(host).unwrap_or(true){return}
+        let Some(mut stack)=event.result.as_ref().cloned()else{return};
+        if stack.item().id(host)!=PEARL_CROSSBOW||stack.count()!=1||pearl_loaded(&stack){return}
+        let mut data=inventory_bomb_data(&stack);data.insert(PEARL_CHARGE_KEY.into(),Tag::Byte(1));
+        let mut patch=Compound::new();patch.insert("minecraft:custom_data".into(),Tag::Compound(data));
+        if stack.apply_components(&patch).is_err(){return}
+        if !p.is_creative(host).unwrap_or(false){
+            let Some((slot,ammo))=pearl_ammo(host,p)else{return};
+            if p.set_inventory_slot(host,slot,ammo.shrink(1)).is_err(){return}
+        }
+        // The finish hook owns the replacement; the native engine commits it to the active hand.
+        *event.result=Some(stack);
+        let e=p.entity();
+        if let (Some(level),Some(pos))=(e.level(host),e.position(host)){play_sound(host,level,"minecraft:item.crossbow.loading_end",pos,1.,1.);}
+        let _=p.action_bar(host,Text::literal("末影珍珠已装填"));
+    }
+
     fn server_stopping(&self, host: &mut dyn ServerHost, _event: &mut ServerStoppingEvent) {
         let states:Vec<_>=lock(&STORMS).iter().map(|(id,st)|(*id,st.consumed,st.recovery_ticks,st.hole_open,st.hole_timer,st.hole_need)).collect();
         for (id,consumed,recovery,open,elapsed,need) in states {
@@ -5132,7 +5185,7 @@ impl Hooks for WitherStormMod {
         for id in ids{
             let Some((anchor,uuid,dim))=bowels_opening(host,id)else{continue};
             if dim!=level.dimension_id()||!logic::bowels_entry_near(anchor,event.hit_at){continue}
-            let r=BowelsReturn{pos:event.from,dim,owner:Some(uuid),released:false,owner_chunk:None,arena:[0,0]};
+            let r=BowelsReturn{pos:event.from,dim,owner:Some(uuid),released:false,owner_chunk:None,arena:[0,0],layout:1};
             if bowels_enter(host,p,level,r){lock(&BOWELS_PEARLS).remove(&event.owner.id());return Flow::Cancel}
         }
         Flow::Continue
@@ -5932,7 +5985,7 @@ impl Hooks for WitherStormMod {
                         let arena=storm_arena(host,ent);
                         let core_pos=arena_pos(CORE_BASE,arena);
                         if let Some(bl)=host.level(BOWELS_DIM).filter(|_|hole_ready){
-                            if bl.online_players(host).unwrap_or_default().iter().any(|p|p.entity().position(host).is_some_and(|v|arena_at(v)==arena)){prepare_arena(host,bl,arena);}
+                            if bl.online_players(host).unwrap_or_default().iter().any(|p|p.entity().position(host).is_some_and(|v|arena_at(v)==arena)){let layout=storm_arena_layout(host,ent);prepare_arena(host,bl,arena,layout);}
                         }
                         if let Some((cid,created)) = find_or_spawn_core(host, id, core_pos, hole_ready) {
                             if let Some(st) = lock(&STORMS).get_mut(&id) {
@@ -7059,7 +7112,7 @@ fn tentacle_lash(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], stor
 const BOWELS_DIM: &str = "wither_storm:bowels";
 const BOWELS_SPAWN: [f64; 3] = [8.5, 128.0, 26.5];
 #[derive(Clone)]
-struct BowelsReturn { pos:[f64;3],dim:String,owner:Option<u128>,released:bool,owner_chunk:Option<[i32;2]>,arena:Arena }
+struct BowelsReturn { pos:[f64;3],dim:String,owner:Option<u128>,released:bool,owner_chunk:Option<[i32;2]>,arena:Arena,layout:u8 }
 static BOWELS_TICKET:LazyLock<Mutex<Option<TicketController>>>=LazyLock::new(||Mutex::new(None));
 static BOWELS_HOLDS:LazyLock<Mutex<HashMap<u128,(String,[i32;2])>>>=LazyLock::new(||Mutex::new(HashMap::new()));
 fn bowels_owner_chunk(host:&mut dyn ServerHost,uuid:u128)->Option<[i32;2]>{
@@ -7136,7 +7189,8 @@ fn saved_bowels_return(host:&dyn ServerHost,player:PlayerRef)->Option<BowelsRetu
         (Some(Tag::Int(x)),Some(Tag::Int(z))) if logic::valid_chunk([*x,*z])=>Some([*x,*z]),_=>None};
     let arena=match (comp_get(ret,"arena_x"),comp_get(ret,"arena_z")){
         (Some(Tag::Int(x)),Some(Tag::Int(z))) if logic::valid_arena([*x,*z])=>[*x,*z],_=>[0,0]};
-    Some(BowelsReturn{pos,dim,owner,released,owner_chunk,arena})
+    let layout=if matches!(comp_get(ret,"layout"),Some(Tag::Int(2))){2}else{1};
+    Some(BowelsReturn{pos,dim,owner,released,owner_chunk,arena,layout})
 }
 fn save_bowels_return(host:&mut dyn ServerHost,player:PlayerRef,point:Option<&BowelsReturn>)->bool{
     let Some(mut data)=player.persistent_data(host) else{return false};
@@ -7148,6 +7202,7 @@ fn save_bowels_return(host:&mut dyn ServerHost,player:PlayerRef,point:Option<&Bo
         if let Some(uuid)=p.owner{ret.insert("owner".into(),Tag::String(format!("{uuid:032x}").as_str().into()));}
         ret.insert("released".into(),Tag::Byte(p.released as i8));
         if let Some([x,z])=p.owner_chunk{ret.insert("owner_cx".into(),Tag::Int(x));ret.insert("owner_cz".into(),Tag::Int(z));}
+        ret.insert("layout".into(),Tag::Int(p.layout as i32));
         ret.insert("arena_x".into(),Tag::Int(p.arena[0]));ret.insert("arena_z".into(),Tag::Int(p.arena[1]));
         data.insert(BOWELS_SAVE_KEY.into(),Tag::Compound(ret));
     }
@@ -7190,7 +7245,7 @@ fn bowels_enter(host:&mut dyn ServerHost,player:PlayerRef,level:LevelRef,mut poi
     if !sym_player_eligible(host,player,level)||saved_bowels_return(host,player).is_some(){return false}
     if let Some(uuid)=point.owner{
         let ids:Vec<_>=lock(&STORMS).keys().copied().collect();
-        for id in ids{if let Some(e)=host.entity(id){if e.uuid(host)==Some(uuid){point.arena=storm_arena(host,e);break}}}
+        for id in ids{if let Some(e)=host.entity(id){if e.uuid(host)==Some(uuid){point.arena=storm_arena(host,e);point.layout=storm_arena_layout(host,e);break}}}
     }
     // Loaded encounters at different offsets are isolated; refuse a rare slot collision.
     if let Some(bl)=host.level(BOWELS_DIM){
@@ -7251,26 +7306,14 @@ fn bowels_shell_kind(x: i32, z: i32, y: i32) -> u8 {
     }
 }
 
-fn bowels_dome_top(x: i32, z: i32) -> i32 {
-    let dx = (x - 8) as f64 / 28.0;
-    let dz = (z - 16) as f64 / 28.0;
-    let d = (dx * dx + dz * dz).sqrt();
-    if d > 1.0 { return 0; }
-    140 + (6.0 * (1.0 - d * d).max(0.0).sqrt()).round() as i32
-}
-
-fn build_bowels_plan(arena:Arena) -> BowelsPlan {
+fn build_bowels_plan(arena:Arena,layout:u8) -> BowelsPlan {
     let (cx, cz) = (8i32, 16i32);
-    let rx = 28.0f64;
-    let rz = 28.0f64;
+    let bound=if layout==2{34}else{28};
     let spawn = [8.0f64, 26.0f64];
     let mut floor_cols: Vec<(i32, i32, f64)> = Vec::new();
-    for x in (cx - 28)..=(cx + 28) {
-        for z in (cz - 28)..=(cz + 28) {
-            let dx = (x - cx) as f64 / rx;
-            let dz = (z - cz) as f64 / rz;
-            let d = (dx * dx + dz * dz).sqrt();
-            if d > 1.0 { continue; }
+    for x in (cx - bound)..=(cx + bound) {
+        for z in (cz - bound)..=(cz + bound) {
+            if logic::arena_column(arena,layout,x,z).is_none(){continue}
             let ds = (x as f64 - spawn[0]).powi(2) + (z as f64 - spawn[1]).powi(2);
             floor_cols.push((x, z, ds));
         }
@@ -7290,14 +7333,9 @@ fn build_bowels_plan(arena:Arena) -> BowelsPlan {
     }
     // 穹顶、洞壁与穹顶垂下的肉瘤/石钟乳，按离出生点距离排序，近处先成形。
     let mut shell: Vec<([i32; 3], u8, f64)> = Vec::new();
-    for x in (cx - 28)..=(cx + 28) {
-        for z in (cz - 28)..=(cz + 28) {
-            let dx = (x - cx) as f64 / rx;
-            let dz = (z - cz) as f64 / rz;
-            let d = (dx * dx + dz * dz).sqrt();
-            if d > 1.0 { continue; }
-            let top = bowels_dome_top(x, z);
-            if top <= 0 { continue; }
+    for x in (cx - bound)..=(cx + bound) {
+        for z in (cz - bound)..=(cz + bound) {
+            let Some((d,top))=logic::arena_column(arena,layout,x,z)else{continue};
             let ds = (x as f64 - spawn[0]).powi(2) + (z as f64 - spawn[1]).powi(2);
             if d > 0.84 {
                 for y in 128..=(top + 2) {
@@ -7320,8 +7358,9 @@ fn build_bowels_plan(arena:Arena) -> BowelsPlan {
     shell.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
     for (p, k, _) in shell { blocks.push((p, k)); }
     // 四根连接地面与穹顶的血肉支柱（避开中央基座与出生点）。
-    for (px, pz) in [(22i32, 30i32), (-6, 30), (22, 2), (-6, 2)] {
-        let top = bowels_dome_top(px, pz).max(136);
+    for (i,(px,pz)) in [(22i32,30i32),(-6,30),(22,2),(-6,2)].into_iter().enumerate(){
+        let [dx,dz]=logic::arena_feature_offset(arena,layout,i as u32);let (px,pz)=(px+dx,pz+dz);
+        let top=logic::arena_column(arena,layout,px,pz).map(|(_,t)|t).unwrap_or(136).max(136);
         for x in px..=(px + 1) {
             for z in pz..=(pz + 1) {
                 for y in 128..top {
@@ -7333,14 +7372,15 @@ fn build_bowels_plan(arena:Arena) -> BowelsPlan {
     }
     // 穹顶照明：中央与四角嵌入萤石，照亮整座洞窟。
     for (gx, gz) in [(8i32, 16i32), (0, 8), (16, 8), (0, 24), (16, 24), (8, 34), (8, 0)] {
-        let top = bowels_dome_top(gx, gz);
+        let top=logic::arena_column(arena,layout,gx,gz).map(|(_,t)|t).unwrap_or(0);
         if top > 0 {
             blocks.push(([gx, top, gz], 4));
         }
     }
     // 地面散落几处原版腐化骨堆作为洞窟地标。
-    for (bx, bz) in [(1i32, 20i32), (15, 35), (2, 33), (15, 21)] {
-        blocks.push(([bx, 128, bz], 5));
+    for (i,(bx,bz)) in [(1i32,20i32),(15,35),(2,33),(15,21)].into_iter().enumerate(){
+        let [dx,dz]=logic::arena_feature_offset(arena,layout,10+i as u32);let (bx,bz)=(bx+dx,bz+dz);
+        if logic::arena_column(arena,layout,bx,bz).is_some_and(|(d,_)|d<0.84){blocks.push(([bx,128,bz],5));}
     }
     BowelsPlan {blocks:logic::dedup_last(blocks).into_iter().map(|(p,k)|(arena_block(p,arena),k)).collect()}
 }
@@ -7384,11 +7424,11 @@ fn process_bowels_plan(host:&mut dyn ServerHost,level:LevelRef,budget:usize,aren
     if plan.blocks.is_empty()&&!bowels_marker(host,level,marker){set_bowels_marker(host,level,marker);}
     lock(&BOWELS_PLANS).insert(arena,plan);
 }
-fn prepare_arena(host:&mut dyn ServerHost,level:LevelRef,arena:Arena){
+fn prepare_arena(host:&mut dyn ServerHost,level:LevelRef,arena:Arena,layout:u8){
     place_bowels_podium(host,level,arena);
     let mut plans=lock(&BOWELS_PLANS);
     let first=!plans.contains_key(&arena);
-    if first{plans.insert(arena,build_bowels_plan(arena));}
+    if first{plans.insert(arena,build_bowels_plan(arena,layout));}
     drop(plans);
     process_bowels_plan(host,level,if first{768}else{256},arena);
 }
@@ -7411,7 +7451,7 @@ fn bowels_safety_floor(host: &mut dyn ServerHost, level: LevelRef, x: i32, z: i3
 /// 每 tick 检查：只要玩家在腹腔维度、或腹腔核心/洞口已出现，就铺基座并推进洞窟建造；
 /// 同时兜底防止玩家落在尚未建好的地面上方掉进虚空。
 fn bowels_ensure(host:&mut dyn ServerHost){
-    let mut active=std::collections::HashSet::new();
+    let mut active=HashMap::new();
     let mut level=None;
     for p in host.players().server_players().to_vec(){
         let e=p.entity();let (Some(l),Some(pos))=(e.level(host),e.position(host))else{continue};
@@ -7422,7 +7462,7 @@ fn bowels_ensure(host:&mut dyn ServerHost){
         let sp=arena_pos(BOWELS_SPAWN,a);
         let outside=saved.is_some()&&!logic::in_range([sp[0],pos[1],sp[2]],pos,55.0);
         if saved.is_none()&&a!=[0,0]{continue}
-        level=Some(l);active.insert(a);
+        level=Some(l);active.insert(a,saved.as_ref().map(|r|r.layout).unwrap_or(1));
         if pos[1]<126.5||outside{
             if !bowels_marker(host,l,arena_block(BOWELS_DONE_MARKER,a)){
                 bowels_safety_floor(host,l,sp[0].floor() as i32,sp[2].floor() as i32);
@@ -7433,10 +7473,10 @@ fn bowels_ensure(host:&mut dyn ServerHost){
             }
         }
     }
-    if let Some(l)=level{for &a in &active{prepare_arena(host,l,a);}}
+    if let Some(l)=level{for (&a,&layout) in &active{prepare_arena(host,l,a,layout);}}
     // No unbounded accumulation of geometry plans. Persisted completion marks survive eviction.
-    lock(&BOWELS_PLANS).retain(|a,_|active.contains(a));
-    lock(&PODIUM_READY).retain(|a|active.contains(a));
+    lock(&BOWELS_PLANS).retain(|a,_|active.contains_key(a));
+    lock(&PODIUM_READY).retain(|a|active.contains_key(a));
 }
 
 fn bowels_tick(host:&mut dyn ServerHost,level:LevelRef,_pos:[f64;3],_stage:u8,storm_id:u32){
@@ -7462,7 +7502,7 @@ fn bowels_tick(host:&mut dyn ServerHost,level:LevelRef,_pos:[f64;3],_stage:u8,st
             let Some(owner)=proj.owner(host)else{continue};
             let Some(player)=players.iter().copied().find(|p|p.entity().id()==owner.id())else{continue};
             let Some(origin)=owner.position(host)else{continue};
-            if bowels_enter(host,player,level,BowelsReturn{pos:origin,dim:dim.clone(),owner:Some(uuid),released:false,owner_chunk:None,arena:[0,0]}){
+            if bowels_enter(host,player,level,BowelsReturn{pos:origin,dim:dim.clone(),owner:Some(uuid),released:false,owner_chunk:None,arena:[0,0],layout:1}){
                 // Vanilla has already consumed the thrown item. Prevent a second ordinary impact.
                 if !pearl.discard(host){let _=proj.set_owner(host,None);}
                 lock(&BOWELS_PEARLS).remove(&owner.id());
@@ -7479,7 +7519,7 @@ fn bowels_tick(host:&mut dyn ServerHost,level:LevelRef,_pos:[f64;3],_stage:u8,st
         let eye=[pos[0],pos[1]+1.0,pos[2]];
         if pearl.is_none()&&!logic::bowels_entry_near(anchor,eye){continue}
         let origin=pearl.as_ref().map(|q|q.origin).unwrap_or(pos);
-        let r=BowelsReturn{pos:origin,dim:dim.clone(),owner:Some(uuid),released:false,owner_chunk:None,arena:[0,0]};
+        let r=BowelsReturn{pos:origin,dim:dim.clone(),owner:Some(uuid),released:false,owner_chunk:None,arena:[0,0],layout:1};
         if bowels_enter(host,p,level,r){lock(&BOWELS_PEARLS).remove(&e.id());}
     }
 }
