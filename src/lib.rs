@@ -2359,7 +2359,7 @@ fn spawn_cluster_display(
 ) -> bool {
     if lock(&CLUSTERS).len() >= MAX_CLUSTER_DISPLAYS { return false; }
     if let Some(shape)=cluster_shape_from_states(host,center,blocks){
-        if let Some(ent)=host.level_spawn_entity(level,FLIGHT_CLUSTER_TYPE,center,&EntitySpawn::new(SpawnBody::General)){
+        if let Some(ent)=level.spawn_entity(host,FLIGHT_CLUSTER_TYPE,center,&EntitySpawn::new(SpawnBody::General)){
             let cid=ent.id();
             if let Some(wire)=logic::cluster_shape::encode(cid,&shape){
                 let r=logic::cluster_shape::radius(&shape);
