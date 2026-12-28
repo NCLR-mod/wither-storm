@@ -27,6 +27,8 @@ use models::{Box as MBox, Model, Part, HEAD, DISMANTLED, STAGE1, STAGE1_1, STAGE
     STAGE6_5, STAGE7, TORN};
 
 const SYNC_CHANNEL: &str = "wither_storm:sync";
+const CLUSTER_SHAPE_CHANNEL: &str = "wither_storm:cluster_shape_v1";
+const FLIGHT_CLUSTER_TYPE: &str = "wither_storm:flight_cluster";
 const SICKNESS_CHANNEL: &str = "wither_storm:sickness";
 const SICKNESS_SPRITE: &str = "wither_storm:gui/wither_sickness";
 const BODY_SPRITE: &str = "wither_storm:block/wither_storm_body";
@@ -82,6 +84,11 @@ fn armor_for(stage: u8) -> f64 {
 }
 
 static SYNC_TOKEN: Mutex<Option<ToClient<String>>> = Mutex::new(None);
+static CLUSTER_SHAPE_TOKEN: Mutex<Option<ToClient<String>>> = Mutex::new(None);
+static CLUSTER_SHAPE_WIRES: LazyLock<Mutex<HashMap<u32,std::sync::Arc<String>>>> = LazyLock::new(||Mutex::new(HashMap::new()));
+struct ClientClusterShape {palette:Vec<(BlockKey,Vec<(String,String)>)>,voxels:Vec<([i16;3],u16)>,signature:u64}
+static CLIENT_CLUSTER_SHAPES: LazyLock<Mutex<HashMap<u32,(std::sync::Arc<ClientClusterShape>,u64)>>> = LazyLock::new(||Mutex::new(HashMap::new()));
+
 static SICKNESS_TOKEN: Mutex<Option<ToClient<String>>> = Mutex::new(None);
 static CLIENT_SICKNESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 const SICKNESS_SAVE_KEY: &str = "wither_storm_sickness_v1";
@@ -1718,6 +1725,82 @@ fn draw_tractor_beams(
     }
 }
 
+/// A single native nonliving visual entity carries the actual shape of each absorbed cluster.
+struct FlightClusterRenderer;
+impl EntityRenderer for FlightClusterRenderer {
+    fn submit(&self,entity:&EntityRenderState,draw:&mut dyn BlockEntityDrawContext)->Result<(),String>{
+        let Some(shape)=lock(&CLIENT_CLUSTER_SHAPES).get(&entity.id).map(|(shape,_)|shape.clone())else{return Ok(());};
+        // One rigid-body pose, with a shared state palette. Each block is drawn with its precise
+        // original state and vanilla baked model, rather than a made-up cube or a single sample.
+        let properties:Vec<Vec<(&str,&str)>>=shape.palette.iter().map(|(_,p)|p.iter().map(|(k,v)|(k.as_str(),v.as_str())).collect()).collect();
+        draw.push();
+        draw.rotate_about([0.,1.,0.],entity.yaw,[0.;3]);
+        draw.rotate_about([1.,0.,0.],entity.pitch,[0.;3]);
+        for (p,i) in &shape.voxels{
+            let j=*i as usize;
+            if let (Some((key,_)),Some(props))=(shape.palette.get(j),properties.get(j)){
+                draw.push();draw.translate(p.map(|v|v as f32-0.5));
+                let _=draw.block(*key,props);
+                draw.pop();
+            }
+        }
+        draw.pop();Ok(())
+    }
+}
+fn handle_cluster_shape(msg:String,context:&mut dyn IPayloadContext)->Result<(),String>{
+    use std::hash::{Hash,Hasher};
+    let now=CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
+    let Some(id)=msg.split('|').next().and_then(|v|v.parse::<u32>().ok())else{return Ok(());};
+    let mut h=std::collections::hash_map::DefaultHasher::new();msg.hash(&mut h);let signature=h.finish();
+    {
+        let mut models=lock(&CLIENT_CLUSTER_SHAPES);
+        if let Some((old,last))=models.get_mut(&id){
+            if old.signature==signature{*last=now;return Ok(());}
+        }
+        if models.len()>=128&&!models.contains_key(&id){
+            if let Some(oldest)=models.iter().min_by_key(|(_,(_,t))|*t).map(|(id,_)|*id){models.remove(&oldest);}
+        }
+    }
+    let Some((id,parsed))=logic::cluster_shape::decode(&msg)else{return Ok(());};
+    let Ok(host)=context.client_host() else{return Ok(());};
+    let mut palette=Vec::with_capacity(parsed.palette.len());
+    for entry in parsed.palette {
+        let mut it=entry.split(',');
+        let Some(key)=it.next().and_then(|name|host.block_key(name))else{return Ok(());};
+        let mut properties=Vec::new();
+        for kv in it{let Some((k,v))=kv.split_once('=')else{return Ok(());};properties.push((k.to_string(),v.to_string()));}
+        palette.push((key,properties));
+    }
+    lock(&CLIENT_CLUSTER_SHAPES).insert(id,(std::sync::Arc::new(ClientClusterShape{palette,voxels:parsed.voxels,signature}),now));
+    Ok(())
+}
+fn send_cluster_shape(host:&mut dyn ServerHost,level:LevelRef,wire:&String){
+    if let Some(token)=lock(&CLUSTER_SHAPE_TOKEN).clone(){
+        for p in level.online_players(host).unwrap_or_default(){let _=token.send(host,p,wire);}
+    }
+}
+fn sync_cluster_shapes(host:&mut dyn ServerHost,now:u64){
+    if now%60!=0{return;}
+    let ids:std::collections::HashSet<_>=lock(&CLUSTERS).keys().copied().collect();
+    let entries:Vec<_>={
+        let mut wires=lock(&CLUSTER_SHAPE_WIRES);wires.retain(|id,_|ids.contains(id));wires.iter().map(|(&id,w)|(id,w.clone())).collect()
+    };
+    for (id,wire) in entries{if let Some(level)=host.entity(id).and_then(|e|e.level(host)){send_cluster_shape(host,level,&wire);}}
+}
+fn cluster_shape_from_states(host:&dyn ServerHost,center:[f64;3],blocks:&[([i32;3],BlockState)])->Option<logic::cluster_shape::Shape>{
+    let base=center.map(|v|v.floor()as i32);
+    let mut shape=Vec::with_capacity(blocks.len());
+    let metadata=host.block_states();
+    for (p,state) in blocks{
+        let relative:[i32;3]=std::array::from_fn(|i|p[i]-base[i]);
+        if relative.iter().any(|x|!(-32..=32).contains(x)){return None;}
+        let mut key=metadata.name(state.block()).ok()?.to_string();
+        state.visit_properties(&metadata,|k,v|{key.push(',');key.push_str(k);key.push('=');key.push_str(v);}).ok()?;
+        shape.push((relative.map(|v|v as i16),key));
+    }
+    logic::cluster_shape::from_blocks(shape)
+}
+
 struct BowelsDefenderRenderer;
 impl EntityRenderer for BowelsDefenderRenderer {
     fn submit(&self,entity:&EntityRenderState,draw:&mut dyn BlockEntityDrawContext)->Result<(),String>{
@@ -2272,8 +2355,25 @@ fn spawn_cluster_display(
     count: u64,
     name: &str,
     head: i8,
+    blocks: &[([i32;3],BlockState)],
 ) -> bool {
     if lock(&CLUSTERS).len() >= MAX_CLUSTER_DISPLAYS { return false; }
+    if let Some(shape)=cluster_shape_from_states(host,center,blocks){
+        if let Some(ent)=host.level_spawn_entity(level,FLIGHT_CLUSTER_TYPE,center,&EntitySpawn::new(SpawnBody::General)){
+            let cid=ent.id();
+            if let Some(wire)=logic::cluster_shape::encode(cid,&shape){
+                let r=logic::cluster_shape::radius(&shape);
+                let _=ent.set_render_bounding_box(host,Some([[-r;3],[r;3]]));
+                let _=ent.add_tag(host,"ws_cluster");
+                lock(&CLUSTERS).insert(cid,(id,count,head));
+                // owner is the actual spawning storm, not the cluster's own network id.
+                lock(&CLUSTER_SHAPE_WIRES).insert(cid,std::sync::Arc::new(wire.clone()));
+                send_cluster_shape(host,level,&wire);
+                return true;
+            }
+            let _=ent.discard(host);
+        }
+    }
     let mut nbt = Compound::new();
     let mut bs = Compound::new();
     bs.insert("Name".into(), Tag::String(name.into()));
@@ -2312,6 +2412,7 @@ struct BlockJob {
     first_state: Option<BlockState>,
     first_pos: [i32; 3],
     samples: Vec<([i32; 3], BlockState)>,
+    voxels: Vec<([i32;3],BlockState)>,
     is_beam: bool,
 }
 
@@ -2380,7 +2481,7 @@ fn queue_large_cluster(
         let center = [bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5];
         lock(&BLOCK_JOBS).push(BlockJob {
             id, center, sample_name: name, head: -1, candidates, idx: 0, removed: 0,
-            first_name: None, first_state: None, first_pos: [0; 3], samples: Vec::new(), is_beam: false,
+            first_name: None, first_state: None, first_pos: [0; 3], samples: Vec::new(), voxels:Vec::new(), is_beam: false,
         });
         return 0;
     }
@@ -2409,7 +2510,7 @@ fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, id: u32, _age: u6
                 let Some(key) = level.block(host, bp) else { continue };
                 let name = key.id(host).to_string();
                 if cluster_blacklisted(&name, false) { continue; }
-                let st = if job.samples.len() < 3 { level.block_state(host, bp) } else { None };
+                let st = level.block_state(host,bp);
                 if level.remove_block(host, bp, true) {
                     job.removed += 1;
                     removed_now += 1;
@@ -2418,8 +2519,9 @@ fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, id: u32, _age: u6
                         job.first_state = st;
                         job.first_pos = bp;
                     }
-                    if job.samples.len() < 3 {
-                        if let Some(st) = st { job.samples.push((bp, st)); }
+                    if let Some(st)=st {
+                        job.voxels.push((bp,st));
+                        if job.samples.len()<3{job.samples.push((bp,st));}
                     }
                 }
             }
@@ -2432,7 +2534,7 @@ fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, id: u32, _age: u6
         if let Some(job) = finished {
             if job.removed > 0 {
                 let sample_name = job.first_name.clone().unwrap_or(job.sample_name);
-                let _ = spawn_cluster_display(host, level, job.center, job.id, 0, &sample_name, job.head);
+                let _ = spawn_cluster_display(host, level, job.center, job.id, 0, &sample_name, job.head,&job.voxels);
                 if job.is_beam {
                     if let Some(st) = lock(&STORMS).get_mut(&job.id) { st.eat_anim = 14; }
                 }
@@ -2464,8 +2566,8 @@ fn spawn_cluster(
         // 原版 BlockClusterEntity.populateWithRadius 在生成簇的当 tick 就真实删除地形方块；
         // block_display 只是视觉飞行（有数量上限），绝不能因为展示簇满了就停止吸收地面方块。
         if lock(&CLUSTERS).len() < MAX_CLUSTER_DISPLAYS {
-            if let Some((name, _)) = sample.as_ref() {
-                let _ = spawn_cluster_display(host, level, center, id, 0, name, -1);
+            if let Some((name, state)) = sample.as_ref() {
+                let _ = spawn_cluster_display(host, level, center, id, 0, name, -1,&[(center.map(|x|x.floor()as i32),*state)]);
             }
         }
         return count;
@@ -2661,7 +2763,7 @@ fn beam_pickup_original(
         lock(&BLOCK_JOBS).push(BlockJob {
             id, center: cpos, sample_name: center_name, head: hi as i8, candidates,
             idx: 0, removed: 0, first_name: None, first_state: None, first_pos: [0; 3],
-            samples: Vec::new(), is_beam: true,
+            samples: Vec::new(), voxels:Vec::new(), is_beam: true,
         });
         next_cds[hi] = pickup_cd_for(phase, true, rnd);
     }
@@ -4944,12 +5046,14 @@ impl Hooks for WitherStormMod {
         lock(&PENDING_BLASTS).clear();
         lock(&FRAGMENTS).clear();lock(&VICTORY_HISTORY).clear();
         lock(&STORMS).clear();lock(&GROUND_CACHE).clear();lock(&CLUSTERS).clear();
+        lock(&CLUSTER_SHAPE_WIRES).clear();
         lock(&BLOCK_JOBS).clear();lock(&FLUID_JOBS).clear();lock(&PENDING_CONSUMED).clear();lock(&HELD_ITEMS).clear();
         ADOPT_PLAYER_SEEN.store(false,std::sync::atomic::Ordering::Relaxed);
     }
 
     fn client_disconnecting(&self, _host: &dyn ClientHost, _event: &mut ClientDisconnectingEvent) {
         lock(&CLIENT_STORMS).clear();
+        lock(&CLIENT_CLUSTER_SHAPES).clear();
         lock(&STORM_ANIM).clear();
         *lock(&AMBIENCE) = (1.0, 1.0, 0);
         *lock(&SHAKE_CLIENT) = (0, 0, 0.0);
@@ -4969,6 +5073,7 @@ impl Hooks for WitherStormMod {
         }
         // Server-side removal does not mutate a remote client's WASM state.
         if ct % 20 == 0 {
+            lock(&CLIENT_CLUSTER_SHAPES).retain(|_,(_,last)|ct.saturating_sub(*last)<240);
             let expired: Vec<u32> = lock(&CLIENT_STORMS).iter()
                 .filter(|(_, s)| logic::stale_sync(ct, s.last_sync))
                 .map(|(id, _)| *id).collect();
@@ -4994,6 +5099,10 @@ impl Hooks for WitherStormMod {
             .optional()
             .play_to_client_typed::<String>(PayloadId(SYNC_CHANNEL.to_owned()), handle_sync);
         *lock(&SYNC_TOKEN) = Some(token);
+        let shape_token=r.payload_handlers().registrar("1").optional().play_to_client_typed::<String>(PayloadId(CLUSTER_SHAPE_CHANNEL.to_owned()),handle_cluster_shape);
+        *lock(&CLUSTER_SHAPE_TOKEN)=Some(shape_token);
+        r.declare_general_entity("flight_cluster",GeneralEntityCategory::Misc,1.0,1.0,GeneralSavePolicy::NoSave,false,16,1,1,&[]).expect("register flight cluster general entity");
+
         let sick = r
             .payload_handlers()
             .registrar("1")
@@ -5309,6 +5418,7 @@ impl Hooks for WitherStormMod {
         event
             .renderers
             .register("wither_storm:withered_symbiont".into(), std::sync::Arc::new(SymbiontRenderer));
+        event.renderers.register(FLIGHT_CLUSTER_TYPE.into(),std::sync::Arc::new(FlightClusterRenderer));
         event.renderers.register(CORE_DEFENDER_TYPE.into(),std::sync::Arc::new(BowelsDefenderRenderer));
         event.renderers.register(CORE_DEFENDER_PART_TYPE.into(),std::sync::Arc::new(BowelsDefenderPartRenderer));
     }
@@ -5894,6 +6004,7 @@ impl Hooks for WitherStormMod {
             tick_sickness(host, now);
         }
         process_blasts(host);
+        sync_cluster_shapes(host,now);
         if now % 2 == 0 { tick_fragments(host, now); }
         // 风暴已消散/被移除时，清掉它残留的方块簇展示实体与删块任务。
         if now % 20 == 0 {
@@ -9245,7 +9356,8 @@ fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef
                     let state = level.block_state(host,bp);
                     if level.remove_block(host,bp,true) {
                         let p = bp.map(|v| v as f64+0.5);
-                        let _ = spawn_cluster_display(host,level,p,fragment.id(),1,&name,0);
+                        let voxels:Vec<_>=state.into_iter().map(|st|(bp,st)).collect();
+                        let _ = spawn_cluster_display(host,level,p,fragment.id(),1,&name,0,&voxels);
                         if let Some(st) = state { send_block_particles(host,level,p,st,4); }
                     }
                 }

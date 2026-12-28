@@ -1,3 +1,5 @@
+#[path="cluster_shape.rs"]
+pub mod cluster_shape;
 // Pure gameplay helpers, also runnable with rustc --test src/logic.rs.
 /// Persistent checkpoint for the existing symbiont encounter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

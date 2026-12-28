@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.31-preview"
-description = "凋零风暴 1.64.31-preview：最终炸弹置地、蓄势、冲击波与风暴质量体崩落特效。"
+version = "1.64.32-preview"
+description = "凋零风暴 1.64.32-preview：真实多方块簇采集、整组旋转飞升与原方块状态渲染。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
