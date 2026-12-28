@@ -70,6 +70,38 @@ pub fn fragment_motion(pos: [f64; 3], parent: [f64; 3], yaw: f64, role: u8) -> [
     let scale = (1.2/dx.hypot(dz).max(1.2)).min(1.0);
     [dx*scale, (desired[1]-pos[1]).clamp(-0.65,0.65), dz*scale]
 }
+/// Server-side tapered beam geometry. The cutoff is the first solid collision.
+#[derive(Clone, Copy, Debug)]
+pub struct Beam { pub origin: [f64; 3], pub dir: [f64; 3], pub length: f64 }
+impl Beam {
+    pub fn toward(origin: [f64; 3], target: [f64; 3], max_len: f64) -> Option<Self> {
+        let v = std::array::from_fn::<_, 3, _>(|i| target[i]-origin[i]);
+        let d = distance_sq(origin,target).sqrt();
+        if !d.is_finite() || d < 0.001 || !max_len.is_finite() || max_len <= 0.0 { return None; }
+        Some(Self { origin, dir: v.map(|x| x/d), length: max_len })
+    }
+    pub fn endpoint(self) -> [f64; 3] { std::array::from_fn(|i| self.origin[i]+self.dir[i]*self.length) }
+    pub fn truncate(&mut self, hit: [f64; 3]) { self.length = self.length.min(distance_sq(self.origin,hit).sqrt()); }
+    pub fn contains(self, p: [f64; 3]) -> bool {
+        let v = std::array::from_fn::<_, 3, _>(|i| p[i]-self.origin[i]);
+        let along = v.iter().zip(self.dir).map(|(a,b)| a*b).sum::<f64>();
+        if !along.is_finite() || along < 0.0 || along > self.length { return false; }
+        let radial_sq = v.iter().zip(self.dir).map(|(a,b)| (a-b*along).powi(2)).sum::<f64>();
+        let radius = (1.68 + along*0.056).min(6.0);
+        radial_sq <= radius*radius
+    }
+}
+/// Periodic instability after each quarter of the parent's core is lost.
+pub fn fragment_unstable(core_hp: Option<f32>, now: u64, role: u8) -> bool {
+    let Some(hp) = core_hp.filter(|v| v.is_finite() && *v > 0.0 && *v <= 75.0) else { return false; };
+    let window = if hp <= 25.0 { 80 } else if hp <= 50.0 { 60 } else { 40 };
+    (now + u64::from(role)*100) % 200 < window
+}
+pub fn pull_velocity(p: [f64; 3], target: [f64; 3], speed: f64) -> [f64; 3] {
+    let d = distance_sq(p,target).sqrt();
+    if !d.is_finite() || d < 0.001 { return [0.0;3]; }
+    std::array::from_fn(|i| (target[i]-p[i])/d*speed.min(d))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +179,32 @@ mod tests {
         assert_eq!(b,[1.2,0.65,0.0]);
         assert_eq!(fragment_motion([24.0,106.0,0.0],[0.0,100.0,0.0],0.0,1),[0.0;3]);
         assert_eq!(fragment_motion([f64::NAN,0.0,0.0],[0.0;3],0.0,0),[0.0;3]);
+    }
+    #[test] fn beam_uses_entire_axis_and_respects_obstruction() {
+        let mut b = Beam::toward([0.;3],[0.,0.,30.],63.).unwrap();
+        assert!(b.contains([0.,0.,5.]));
+        assert!(b.contains([1.,0.,30.]));
+        assert!(!b.contains([0.,0.,-1.]));
+        assert!(!b.contains([9.,0.,30.]));
+        b.truncate([0.,0.,12.]);
+        assert_eq!(b.endpoint(), [0.,0.,12.]);
+        assert!(!b.contains([0.,0.,13.]));
+        assert!(Beam::toward([0.;3],[0.;3],63.).is_none());
+    }
+    #[test] fn damage_windows_increase_and_alternate() {
+        assert!(!fragment_unstable(None,0,0));
+        assert!(!fragment_unstable(Some(100.),0,0));
+        assert!(fragment_unstable(Some(75.),39,0));
+        assert!(!fragment_unstable(Some(75.),40,0));
+        assert!(fragment_unstable(Some(50.),59,0));
+        assert!(fragment_unstable(Some(25.),79,0));
+        assert!(fragment_unstable(Some(25.),100,1));
+        assert!(!fragment_unstable(Some(25.),0,1));
+    }
+    #[test] fn pull_velocity_does_not_overshoot() {
+        assert_eq!(pull_velocity([0.;3],[0.,0.,0.1],0.2),[0.,0.,0.1]);
+        assert_eq!(pull_velocity([0.;3],[0.,0.,5.],0.2),[0.,0.,0.2]);
+        assert_eq!(pull_velocity([0.;3],[0.;3],0.2),[0.;3]);
     }
     #[test] fn a_sync_packet_extends_lifetime() {
         assert!(!stale_sync(100,0));

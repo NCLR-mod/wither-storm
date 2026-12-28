@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.15-preview"
-description = "凋零风暴移植 v1.64.15-preview：独立分体实体及物品栏引信，保留已有资源、模组 ID 和阶段存档。"
+version = "1.64.16-preview"
+description = "凋零风暴 1.64.16-preview：分体牵引、方块吸取、核心伤害联动与光束遮挡修复。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "1499833fb10e8a08ce361053f1eeadfacf56dacd7a6e717209ee88948b47cef35d425b65258bc4785079b354af92702e8049e996fcbb0956461b505910c9418e"
+sha512 = "5d105487bde57108b10296c5c215d4420de1501a5700a41537f95cf97d82a15c360b4043695e8922896ac2b9f2356df9cec7dad4a1bb0ebd08c518ec6d1b90d5"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

@@ -1,0 +1,43 @@
+1.64.16-preview local validation (2026-12-28 CST)
+SDK: NCLR 3134fb7c5f18e4008fb592948c0c653c190ec571 / Horizon 2da1c007d805b4090fc10812762944a3d1a59667 (prepared local build checkout)
+Command: cargo horizon-mod build --wasm (local SDK path in build workspace only)
+warning: `wither_storm` (lib) generated 30 warnings (run `cargo fix --lib -p wither_storm` to apply 10 suggestions)
+    Finished `horizon-wasm` profile [optimized] target(s) in 4m 10s
+Built ./target/horizon-mod/wither_storm.hmod
+Command: rustc --edition 2024 --test src/logic.rs
+
+running 15 tests
+test tests::a_sync_packet_extends_lifetime ... ok
+test tests::beam_uses_entire_axis_and_respects_obstruction ... ok
+test tests::bomb_does_not_damage_far_away_storm ... ok
+test tests::bomb_is_required_to_cross_phase_five_point_five ... ok
+test tests::damage_windows_increase_and_alternate ... ok
+test tests::dismantled_form_can_resume_after_grace_or_timeout ... ok
+test tests::dismantled_form_descends_without_overshooting_or_rising ... ok
+test tests::fragment_identity_distinguishes_groups_and_roles ... ok
+test tests::fragment_motion_is_bounded_and_seeks_own_side ... ok
+test tests::fragment_spawn_offsets_are_opposed ... ok
+test tests::fuse_checkpoint_round_trip_and_pulses_accelerate ... ok
+test tests::fuse_runs_for_exact_ticks_and_never_underflows ... ok
+test tests::inventory_timer_initializes_and_reaches_ejection_boundary ... ok
+test tests::pull_velocity_does_not_overshoot ... ok
+test tests::startup_resumes_from_saved_health ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Source checksums match build group:
+6585b6ee63a16fd6a42f9ddf4a3db2d4826f4613c839e8bbadbd285cf95410c5  repo-wither/src/lib.rs
+4481a8be0970042b753bbebdc9962cd1d8cee845dd7b741a1b7dd054b458a936  repo-wither/src/logic.rs
+6585b6ee63a16fd6a42f9ddf4a3db2d4826f4613c839e8bbadbd285cf95410c5  nclr-sdk/mods/wither_storm/target/horizon-mod/group/wither_storm/src/lib.rs
+4481a8be0970042b753bbebdc9962cd1d8cee845dd7b741a1b7dd054b458a936  nclr-sdk/mods/wither_storm/target/horizon-mod/group/wither_storm/src/logic.rs
+ZIP CRC: PASS; entries: 925 ; resources: 915 identical
+Manifest ID/API/side/capabilities/memory: PASS; version: 1.64.16-preview
+WASM SHA-512: PASS 5d105487bde57108b10296c5c215d4420de1501a5700a41537f95cf97d82a15c360b4043695e8922896ac2b9f2356df9cec7dad4a1bb0ebd08c518ec6d1b90d5
+WASM bytes: 19405798
+WASM toolchain: 1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67
+HMOD SHA-256: 7185e577388595f0b47d22b286faf417d8c6ee7d9c5a31dd39e53bab5dd4f113
+WebAssembly.validate: PASS; required exports: PASS; shared env memory: PASS; imports 2317 exports 13646
+Official cargo horizon-mod check --json:
+{"ok":true,"report":{"api":"0.2","capabilities":["registries"],"game":null,"id":"wither_storm","kind":"mod","requires":[],"sha256":"7185e577388595f0b47d22b286faf417d8c6ee7d9c5a31dd39e53bab5dd4f113","side":"both","signed":false,"size":16184232,"version":"1.64.16-preview","wasm":true}}
+verify_hmod.py: previous correct package PASS; incorrect version rejected; altered manifest SHA-512 rejected.
+Real NCLR game / iOS runtime: NOT RUN

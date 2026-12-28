@@ -47,6 +47,8 @@ const FRAGMENT_GROUP_PREFIX: &str = "ws_fragment_group_";
 const FRAGMENT_ROLE_PREFIX: &str = "ws_fragment_role_";
 const FRAGMENT_STAGE: u8 = 8;
 const FRAGMENT_HEALTH: f32 = 1024.0;
+const FRAGMENT_BEAM_LEN: f64 = 63.0;
+const FRAGMENT_SYNC: u8 = 128;
 static FRAGMENTS: LazyLock<Mutex<HashMap<u32, logic::FragmentIdentity>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 // 原版 phase 阈值 [0:100,1:400,2:1200,3:18800,4:195000,5:351400,6:580800,7:2125000]，
 // 原版 17 个视觉模型（phase0..phase7 及各自子阶段，没有额外的 1,000,000 自造阶段）：
@@ -1559,7 +1561,7 @@ fn submit_world_tractor_beams(host: &dyn ClientHost, view: &WorldRenderView, dra
             // 实机反馈原版几何在三头阶段（scale=3）末端半径 15 格、长 270 格过大；
             // 视觉按比例收窄为细光柱（末端半径约 1.4 格、长 144 格），吸块射线逻辑不变。
             let vis_scale = scale.min(1.6);
-            let max_len = 90.0 * vis_scale;
+            let max_len = if flags & FRAGMENT_SYNC != 0 { vl.min(FRAGMENT_BEAM_LEN) } else { 90.0 * vis_scale };
             let start = [anchor[0]+dir[0]*0.5, anchor[1]+dir[1]*0.5, anchor[2]+dir[2]*0.5];
             let up_ref = if dir[1].abs() > 0.95 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
             let mut side = [
@@ -4894,7 +4896,8 @@ impl Hooks for WitherStormMod {
         if now % 2 == 0 { tick_fragments(host, now); }
         // 风暴已消散/被移除时，清掉它残留的方块簇展示实体与删块任务。
         if now % 20 == 0 {
-            let alive_ids: Vec<u32> = lock(&STORMS).keys().copied().collect();
+            let mut alive_ids: Vec<u32> = lock(&STORMS).keys().copied().collect();
+            alive_ids.extend(lock(&FRAGMENTS).keys().copied());
             let orphan: Vec<u32> = lock(&CLUSTERS).iter().filter(|(_, (sid, _, _))| !alive_ids.contains(sid)).map(|(cid, _)| *cid).collect();
             for cid in orphan {
                 if let Some(e) = host.entity(cid) { let _ = e.discard(host); }
@@ -6020,6 +6023,7 @@ fn pull_entities_original(
     let players = level.online_players(host).unwrap_or_default();
     let player_ids: Vec<u32> = players.iter().map(|p| p.entity().id()).collect();
     let player_pts: Vec<(u32, [f64; 3])> = players.iter()
+        .filter(|p| !p.is_creative(host).unwrap_or(true) && !p.is_spectator(host).unwrap_or(true))
         .filter_map(|p| p.entity().position(host).map(|pp| (p.entity().id(), pp))).collect();
     // 性能：先做一次 AABB 实体查询，后面的掉落物、生物、投射物与头部命中检查全部复用这份列表。
     // 旧实现每 tick 调两次 level.item_entities（每次内部都全维度 all_entities）再调一次 all_entities。
@@ -6041,14 +6045,12 @@ fn pull_entities_original(
 
     // 主目标（最近玩家）作为三个头的瞄准点；原版头部目标也是最近玩家。
     let mut target_pos: Option<[f64; 3]> = None;
-    let mut target_pid: Option<u32> = None;
     let mut best = f64::MAX;
-    for (pid, pp) in &player_pts {
+    for (_, pp) in &player_pts {
         let d2 = (pp[0]-pos[0]).powi(2) + (pp[2]-pos[2]).powi(2);
         if d2 < best && d2 <= search_r * search_r {
             best = d2;
             target_pos = Some([pp[0], pp[1] + 1.0, pp[2]]);
-            target_pid = Some(*pid);
         }
     }
 
@@ -6077,34 +6079,17 @@ fn pull_entities_original(
     }).collect();
     // 原版 TractorBeamHelper：从头部沿视线投射，命中实心方块的交点即 cutoff（未命中则不截断）。
     // 每 tick 每个头只做一次 clip；逐实体检测复用该结果，避免 O(实体数×头数) 次 200 格射线检测。
-    let mut beam_geoms: Vec<([f64; 3], [f64; 3], f64, f64)> = Vec::new();
+    let mut beam_geoms = Vec::new();
     for (ai, a) in anchors.iter().enumerate() {
         let Some(tp) = anchor_targets.get(ai).copied().flatten() else { continue };
-        let v = [tp[0]-a[0], tp[1]-a[1], tp[2]-a[2]];
-        let vl = (v[0]*v[0]+v[1]*v[1]+v[2]*v[2]).sqrt();
-        if vl < 1e-5 { continue; }
-        let dir = [v[0]/vl, v[1]/vl, v[2]/vl];
-        let far = [a[0] + dir[0] * 200.0, a[1] + dir[1] * 200.0, a[2] + dir[2] * 200.0];
-        let cutoff = match level.clip(host, *a, far, ClipBlock::Collider, ClipFluid::None) {
-            Some(hit) if !hit.miss => {
-                ((hit.location[0]-a[0]).powi(2) + (hit.location[1]-a[1]).powi(2)
-                    + (hit.location[2]-a[2]).powi(2)).sqrt()
-            }
-            _ => 200.0,
-        };
-        let head_dist = ((tp[0]-a[0]).powi(2)+(tp[1]-a[1]).powi(2)+(tp[2]-a[2]).powi(2)).sqrt();
-        beam_geoms.push((*a, dir, cutoff, head_dist));
+        let Some(mut beam) = logic::Beam::toward(*a,tp,200.0) else { continue };
+        let Some(hit) = level.clip(host,*a,beam.endpoint(),ClipBlock::Collider,ClipFluid::None) else { continue };
+        if hit.world_border || !hit.miss { beam.truncate(hit.location); }
+        beam_geoms.push(beam);
     }
     let inside_beam = |ep: [f64; 3]| -> Option<([f64; 3], f64)> {
-        for (a, dir, cutoff, head_dist) in &beam_geoms {
-            let dh = ((ep[0]-a[0]).powi(2)+(ep[1]-a[1]).powi(2)+(ep[2]-a[2]).powi(2)).sqrt();
-            let t = head_dist.min(*cutoff);
-            let closest = [a[0] + dir[0] * t, a[1] + dir[1] * t, a[2] + dir[2] * t];
-            let perp = ((ep[0]-closest[0]).powi(2)+(ep[1]-closest[1]).powi(2)+(ep[2]-closest[2]).powi(2)).sqrt();
-            let tol = 4.0 * ((dh + 30.0) * 0.014);
-            if perp <= tol && dh > 0.01 { return Some((*a, dh)); }
-        }
-        None
+        beam_geoms.iter().find(|b| b.contains(ep))
+            .map(|b| (b.origin,logic::distance_sq(b.origin,ep).sqrt()))
     };
     let in_absorb = |ep: [f64; 3]| -> bool {
         let dx = ep[0] - absorption[0];
@@ -6116,23 +6101,13 @@ fn pull_entities_original(
     // 会被咬合造成原版 AttackDamage=3.5 伤害，而不是被吸收盒吞噬。
     if target_pos.is_some() {
         for p in &players {
+            if p.is_creative(host).unwrap_or(true) || p.is_spectator(host).unwrap_or(true) { continue; }
             let pe = p.entity();
             let Some(pp) = pe.position(host) else { continue };
             let pid = pe.id();
-            if Some(pid) == target_pid {
-                if let Some(a) = anchors.first().copied() {
-                    if phase < 4 || inside_beam(pp).is_some() {
-                        let d = [a[0]-pp[0], a[1]-pp[1], a[2]-pp[2]];
-                        let dl = (d[0]*d[0]+d[1]*d[1]+d[2]*d[2]).sqrt().max(0.001);
-                        let sp = 0.2 * dl.clamp(0.1, 1.0);
-                        let _ = pe.set_velocity(host, [d[0]/dl*sp, d[1]/dl*sp, d[2]/dl*sp]);
-                    }
-                }
-            } else if let Some((a, _)) = inside_beam(pp) {
-                let d = [a[0]-pp[0], a[1]-pp[1], a[2]-pp[2]];
-                let dl = (d[0]*d[0]+d[1]*d[1]+d[2]*d[2]).sqrt().max(0.001);
-                let sp = 0.2 * dl.clamp(0.1, 1.0);
-                let _ = pe.set_velocity(host, [d[0]/dl*sp, d[1]/dl*sp, d[2]/dl*sp]);
+            if let Some((a, _)) = inside_beam([pp[0],pp[1]+0.9,pp[2]]) {
+                let v = logic::pull_velocity([pp[0],pp[1]+0.9,pp[2]],a,0.2);
+                let _ = pe.set_velocity(host,v);
             }
             let mut chomped = false;
             for a in &anchors {
@@ -7917,58 +7892,160 @@ fn retire_loaded_fragments(host: &mut dyn ServerHost, group: u128) {
     }
 }
 
+fn clear_fragment_clusters(host: &mut dyn ServerHost, id: u32) {
+    let ids: Vec<_> = lock(&CLUSTERS).iter().filter(|(_, (owner,_,_))| *owner == id).map(|(&cid,_)| cid).collect();
+    for cid in ids {
+        if let Some(e) = host.entity(cid) { let _ = e.discard(host); }
+        lock(&CLUSTERS).remove(&cid);
+    }
+}
+
+fn sync_fragment(host: &mut dyn ServerHost, level: LevelRef, id: u32, pitch: f32, target: Option<[f64;3]>, bite: bool) {
+    let flags = FRAGMENT_SYNC | if bite { 8 } else { 0 };
+    let msg = if let Some(t) = target {
+        format!("{id},{FRAGMENT_STAGE},0,{pitch:.3},0,{flags},0,0,{:.2},{:.2},{:.2},1",t[0],t[1],t[2])
+    } else { format!("{id},{FRAGMENT_STAGE},0,0,0,{flags},0,0,0,0,0,0") };
+    if let Some(token) = lock(&SYNC_TOKEN).clone() {
+        for p in level.online_players(host).unwrap_or_default() { let _ = token.send(host,p,&msg); }
+    }
+}
+
+fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef, anchor: [f64;3], target: [f64;3], now: u64) -> (Option<[f64;3]>, bool) {
+    let Some(mut beam) = logic::Beam::toward(anchor,target,FRAGMENT_BEAM_LEN) else { return (None,false) };
+    let Some(hit) = level.clip(host,anchor,beam.endpoint(),ClipBlock::Collider,ClipFluid::None) else { return (None,false) };
+    if !hit.miss || hit.world_border { beam.truncate(hit.location); }
+    let end = beam.endpoint();
+    let mut bite = false;
+    let players = level.online_players(host).unwrap_or_default();
+    let player_ids: Vec<_> = players.iter().map(|p| p.entity().id()).collect();
+    for p in players {
+        if p.is_creative(host).unwrap_or(true) || p.is_spectator(host).unwrap_or(true) { continue; }
+        let e = p.entity();
+        let Some(pos) = e.position(host) else { continue };
+        let pp = [pos[0],pos[1]+0.9,pos[2]];
+        if !beam.contains(pp) { continue; }
+        let _ = e.set_velocity(host,logic::pull_velocity(pp,anchor,0.2));
+        if logic::in_range(pp,anchor,2.5) && now % 10 == 0 {
+            let _ = e.hurt(host,"minecraft:mob_attack",3.5,Some(fragment),Some(fragment));
+            bite = true;
+        }
+    }
+    // A bounded beam volume rather than scanning the entire dimension.
+    let lower = std::array::from_fn(|i| anchor[i].min(end[i])-6.0);
+    let upper = std::array::from_fn(|i| anchor[i].max(end[i])+6.0);
+    for e in level.entities_in(host,lower,upper).unwrap_or_default().into_iter().take(48) {
+        if e.id()==fragment.id() || player_ids.contains(&e.id()) { continue; }
+        if e.tags(host).map(|t| t.iter().any(|x| matches!(x.as_str(),"wither_storm" | "ws_core" | "ws_minion" | "ws_symbiont" | "ws_cluster" | BOMB_TAG | "ws_infected"))).unwrap_or(true) { continue; }
+        let Some(pos) = e.position(host) else { continue };
+        let pp = [pos[0],pos[1]+0.5,pos[2]];
+        if !beam.contains(pp) { continue; }
+        if let Some(item) = host.item_entity(e).and_then(|i| i.stack(host)) {
+            let name = item.item().id(host);
+            // Progression items and explosives are never consumed by fragments.
+            if name.starts_with("wither_storm:") || name.contains("tnt") { continue; }
+            if logic::in_range(pp,anchor,2.5) { if e.discard(host) { bite = true; } }
+            else { let _ = e.set_velocity(host,logic::pull_velocity(pp,anchor,0.5)); }
+        } else if let Some(living) = host.living(e) {
+            if !e.is_alive(host).unwrap_or(false) { continue; }
+            if logic::in_range(pp,anchor,2.5) && now % 10 == 0 {
+                if e.hurt(host,"minecraft:out_of_world",100000.0,Some(fragment),Some(fragment)) == Some(true) {
+                    heal_storm_from_chomp(host,fragment,Some(living));
+                    bite = true;
+                }
+            } else { let _ = e.set_velocity(host,logic::pull_velocity(pp,anchor,0.2)); }
+        }
+    }
+    // Small bounded block cluster at the ray impact, independent of the main storm's progression.
+    if now % 20 == 0 && !hit.miss && !hit.world_border && lock(&CLUSTERS).len() < MAX_CLUSTER_DISPLAYS {
+        let bp = hit.block;
+        if bp[1] > -63 && bp[1] < 319 && level.is_loaded(host,bp) {
+            if let Some(key) = level.block(host,bp) {
+                let name = key.id(host).to_string();
+                if !cluster_blacklisted(&name,false) && !name.starts_with("wither_storm:") && !matches!(name.as_str(),"minecraft:tnt" | "minecraft:nether_portal" | "minecraft:end_gateway") {
+                    let state = level.block_state(host,bp);
+                    if level.remove_block(host,bp,true) {
+                        let p = bp.map(|v| v as f64+0.5);
+                        let _ = spawn_cluster_display(host,level,p,fragment.id(),1,&name,0);
+                        if let Some(st) = state { send_block_particles(host,level,p,st,4); }
+                    }
+                }
+            }
+        }
+    }
+    (Some(end),bite)
+}
+
 fn tick_fragments(host: &mut dyn ServerHost, now: u64) {
     let fragments: Vec<_> = lock(&FRAGMENTS).iter().map(|(&id, &f)| (id,f)).collect();
     if fragments.is_empty() { return; }
-    let parent_ids: Vec<_> = lock(&STORMS).iter().filter(|(_, st)| st.stage >= 13 && st.recovery_ticks == 0 && !st.dying && !st.lethal_pending).map(|(&id, _)| id).collect();
+    let parent_ids: Vec<_> = lock(&STORMS).iter().filter(|(_, st)| st.stage >= 13 && st.recovery_ticks == 0 && !st.dying && !st.lethal_pending)
+        .map(|(&id, st)| (id,st.core_id.map(|_| st.core_hp))).collect();
     let mut parents = HashMap::new();
-    for id in parent_ids {
+    for (id,core_hp) in parent_ids {
         if let Some(parent) = host.entity(id) {
             if let (Some(group),Some(level),Some(pos)) = (parent.uuid(host),parent.level(host),parent.position(host)) {
-                parents.insert(group,(level.dimension_id().to_string(),pos,parent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0)));
+                parents.insert(group,(level.dimension_id().to_string(),pos,parent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0),core_hp));
             }
         }
     }
     for (id, identity) in fragments {
-        let Some(ent) = host.entity(id) else { lock(&FRAGMENTS).remove(&id); continue };
-        if ent.tags(host).and_then(|tags| parse_fragment(&tags)) != Some(identity) { lock(&FRAGMENTS).remove(&id); continue; }
-        let (Some(level), Some(pos)) = (ent.level(host), ent.position(host)) else { continue };
-        let Some((dimension, parent_pos, parent_yaw)) = parents.get(&identity.group) else { continue };
-        if dimension != level.dimension_id() { continue; }
+        let Some(ent) = host.entity(id) else { lock(&FRAGMENTS).remove(&id); clear_fragment_clusters(host,id); continue };
+        if ent.tags(host).and_then(|tags| parse_fragment(&tags)) != Some(identity) { lock(&FRAGMENTS).remove(&id); clear_fragment_clusters(host,id); continue; }
+        let (Some(level), Some(mut pos)) = (ent.level(host), ent.position(host)) else { continue };
+        let Some((dimension, parent_pos, parent_yaw, core_hp)) = parents.get(&identity.group) else {
+            clear_fragment_clusters(host,id);
+            if now % 10 == 0 { sync_fragment(host,level,id,0.0,None,false); }
+            continue;
+        };
+        if dimension != level.dimension_id() {
+            clear_fragment_clusters(host,id);
+            if now % 10 == 0 { sync_fragment(host,level,id,0.0,None,false); }
+            continue;
+        }
+        if logic::fragment_unstable(*core_hp,now,identity.role) {
+            let cell = pos.map(|v| v.floor() as i32);
+            if level.is_loaded(host,cell) {
+                if let Some(hit) = level.clip(host,pos,[pos[0],-64.0,pos[2]],ClipBlock::Collider,ClipFluid::None) {
+                    if !hit.miss && !hit.world_border {
+                        let y = logic::dismantled_descent(pos[1],hit.block[1]);
+                        if y < pos[1] { let _ = ent.teleport_to(host,[pos[0],y,pos[2]],None); }
+                    }
+                }
+            }
+            if now % 10 == 0 { sync_fragment(host,level,id,0.0,None,false); }
+            continue;
+        }
         let d = logic::fragment_motion(pos,*parent_pos,*parent_yaw,identity.role);
-        let next = [pos[0]+d[0],pos[1]+d[1],pos[2]+d[2]];
-        let cell = [next[0].floor() as i32,next[1].floor() as i32,next[2].floor() as i32];
-        if level.is_loaded(host,cell) { let _ = ent.teleport_to(host,next,None); }
+        let next = std::array::from_fn(|i| pos[i]+d[i]);
+        let cell = next.map(|v| v.floor() as i32);
+        if level.is_loaded(host,cell) && ent.teleport_to(host,next,None) { pos = next; }
         let players = level.online_players(host).unwrap_or_default();
         let target = players.iter().filter(|p| !p.is_creative(host).unwrap_or(true) && !p.is_spectator(host).unwrap_or(true))
             .filter_map(|p| p.entity().position(host)).filter(|p| logic::in_range(pos,*p,128.0))
             .min_by(|a,b| logic::distance_sq(pos,*a).total_cmp(&logic::distance_sq(pos,*b)));
         let mut yaw = ent.rotation(host).map(|r| r[0]).unwrap_or(0.0);
         let mut pitch = 0.0f32;
-        let mut target_pos = None;
+        let mut endpoint = None;
+        let mut bite = false;
         if let Some(p) = target {
             yaw = (-(p[0]-pos[0])).atan2(p[2]-pos[2]).to_degrees() as f32;
             let horizontal = ((p[0]-pos[0]).powi(2)+(p[2]-pos[2]).powi(2)).sqrt().max(0.01);
             pitch = (-(p[1]+1.0-pos[1])).atan2(horizontal).to_degrees() as f32;
             let _ = ent.set_rotation(host,yaw,0.0);
-            target_pos = Some([p[0],p[1]+1.0,p[2]]);
+            let target = [p[0],p[1]+1.0,p[2]];
+            let anchor = head_anchors(pos,yaw as f64,FRAGMENT_STAGE)[0];
+            (endpoint,bite) = fragment_beam(host,level,ent,anchor,target,now);
             if (now/2 + identity.role as u64*20) % 50 == 0 && logic::in_range(pos,p,72.0) {
-                let apex = [pos[0], pos[1]+3.0,pos[2]];
-                let target = target_pos.unwrap();
                 let owner = ent.uuid(host);
-                let nbt = storm_skull_nbt(owner, apex, target, 0.9, false, false);
-                let _ = host.summon(level.dimension_id(), "minecraft:wither_skull", apex, nbt);
-                play_sound(host, level, "wither_storm:wither_storm_shoot", apex, 2.0, 1.1);
+                let nbt = storm_skull_nbt(owner, anchor, target, 0.9, false, false);
+                let _ = host.summon(level.dimension_id(), "minecraft:wither_skull", anchor, nbt);
+                play_sound(host, level, "wither_storm:wither_storm_shoot", anchor, 2.0, 1.1);
             }
         }
-        if now % 10 == 0 {
-            if let Some(token) = lock(&SYNC_TOKEN).clone() {
-                // Full per-entity sync, no entry in STORMS: fragments cannot spawn another core or evolve into parents.
-                let msg = if let Some(t) = target_pos { format!("{id},{FRAGMENT_STAGE},0,{pitch:.3},0,0,0,0,{:.2},{:.2},{:.2},1",t[0],t[1],t[2]) } else { format!("{id},{FRAGMENT_STAGE},0,0,0,0,0,0,0,0,0,0") };
-                for p in players { let _ = token.send(host,p,&msg); }
-            }
-        }
-        let _ = yaw;
+        // Per-fragment display ownership ensures absorbed blocks never evolve the main entity.
+        bite |= tick_clusters(host,level,pos,id,FRAGMENT_STAGE,yaw as f64,now)>0;
+        if bite { play_sound(host,level,"wither_storm:wither_storm_bite",pos,1.6,0.95); }
+        if now % 10 == 0 || bite { sync_fragment(host,level,id,pitch,endpoint,bite); }
     }
 }
 
