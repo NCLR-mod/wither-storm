@@ -559,6 +559,104 @@ pub fn pull_velocity(p: [f64; 3], target: [f64; 3], speed: f64) -> [f64; 3] {
     if !d.is_finite() || d < 0.001 { return [0.0;3]; }
     std::array::from_fn(|i| (target[i]-p[i])/d*speed.min(d))
 }
+/// Each flying cluster has its own loaded lifetime, not the storm's age.
+/// The port's existing speed cap is preserved. Ground clusters curve around
+/// the absorption point; head clusters remain in their individual beam.
+pub fn cluster_pull_delta(p:[f64;3],target:[f64;3],elapsed:u16,dt:u8,head:bool)->[f64;3]{
+    let d=std::array::from_fn::<_,3,_>(|i|target[i]-p[i]);
+    let dist=d.iter().map(|x|x*x).sum::<f64>().sqrt();
+    if !dist.is_finite()||dist<0.001{return [0.;3]}
+    let speed=(0.3125+f64::from(elapsed)*0.005).min(0.55);
+    let step=(speed*f64::from(dt.clamp(1,2))).min(dist);
+    if head||dist<3.0{return pull_velocity(p,target,step)}
+    let horizontal=(d[0]*d[0]+d[2]*d[2]).sqrt();
+    let spiral=(horizontal/12.0).clamp(0.0,1.0)*0.60;
+    // Tangent is perpendicular to the attraction vector. Normalizing the
+    // result keeps the total per-tick travel bounded, with inward progress.
+    let v=[d[0]+d[2]*spiral,d[1],d[2]-d[0]*spiral];
+    let norm=v.iter().map(|x|x*x).sum::<f64>().sqrt();
+    v.map(|x|x/norm*step)
+}
+/// Level.is_loaded rejects Y outside build bounds even when that X/Z
+/// chunk is held. Floating cosmetics can be higher than the build limit.
+pub fn cluster_probe_cell(pos:[f64;3],bounds:Option<(i32,i32)>)->Option<[i32;3]>{
+    if !pos.iter().all(|x|x.is_finite()){return None}
+    let mut cell=pos.map(|x|x.floor() as i32);
+    if let Some((min,height))=bounds{
+        let max=min.checked_add(height)?.checked_sub(1)?;
+        if max<min{return None}
+        cell[1]=cell[1].clamp(min,max);
+    }
+    Some(cell)
+}
+pub const CLUSTER_FALL_LIMIT:u16=140;
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub enum ClusterMotion{
+    Pulling{elapsed:u16,last:[f64;3]},
+    Falling{elapsed:u16,velocity:[f64;3]},
+}
+impl ClusterMotion{
+    pub fn new()->Self{Self::Pulling{elapsed:0,last:[0.;3]}}
+    pub fn pulling(self)->bool{matches!(self,Self::Pulling{..})}
+    pub fn pull(self,p:[f64;3],target:[f64;3],head:bool,dt:u8)->Option<([f64;3],Self)>{
+        let Self::Pulling{elapsed,..}=self else{return None};
+        let dt=dt.clamp(1,2);
+        let delta=cluster_pull_delta(p,target,elapsed,dt,head);
+        Some((delta,Self::Pulling{elapsed:elapsed.saturating_add(u16::from(dt)),last:delta.map(|x|x/f64::from(dt))}))
+    }
+    /// One-way release. Do not resurrect / restart a detached group just
+    /// because a death animation or an explosion is processed again.
+    pub fn release(self)->Self{
+        match self{
+            Self::Pulling{last,..}=>Self::Falling{elapsed:0,velocity:[last[0]*0.55,last[1].min(0.08),last[2]*0.55]},
+            falling=>falling,
+        }
+    }
+    pub fn fall(self)->Option<([f64;3],Self)>{
+        let Self::Falling{elapsed,velocity}=self else{return None};
+        if elapsed>=CLUSTER_FALL_LIMIT{return None}
+        let v=mass_debris_step(velocity);
+        Some((v,Self::Falling{elapsed:elapsed.saturating_add(1),velocity:v}))
+    }
+}
+#[cfg(test)] mod cluster_motion_tests{
+    use super::*;
+    #[test]fn newly_spawned_clusters_accelerate_independently(){
+        let p=[0.;3];let t=[0.,0.,200.];
+        let (a,m)=ClusterMotion::new().pull(p,t,true,1).unwrap();
+        let (b,_)=m.pull(p,t,true,1).unwrap();
+        assert_eq!(a,[0.,0.,0.3125]);assert!(b[2]>a[2]);
+        assert_eq!(cluster_pull_delta(p,t,200,1,true),[0.,0.,0.55]);
+        assert_eq!(cluster_pull_delta(p,t,200,2,true),[0.,0.,1.1]);
+    }
+    #[test]fn ground_clusters_spiral_inward_head_clusters_travel_straight(){
+        let target=[0.;3];let mut p=[80.,15.,0.];let d=cluster_pull_delta(p,target,0,1,false);
+        assert!(d[2]>0.0&&d[0]<0.0);
+        assert_eq!(cluster_pull_delta(p,target,0,1,true)[2],0.0);
+        for tick in 0..400{
+            let next=cluster_pull_delta(p,target,tick,1,false);
+            let q=std::array::from_fn(|i|p[i]+next[i]);
+            assert!(distance_sq(q,target)<=distance_sq(p,target)+1e-9);
+            p=q;
+        }
+        assert!(distance_sq(p,target)<0.001);
+        assert_eq!(cluster_pull_delta([f64::NAN,0.,0.],target,0,1,false),[0.;3]);
+    }
+    #[test]fn chunk_probe_keeps_flying_cosmetics_above_build_height(){
+        assert_eq!(cluster_probe_cell([2.5,361.0,-4.1],Some((-64,384))),Some([2,319,-5]));
+        assert_eq!(cluster_probe_cell([0.,-70.,0.],Some((-64,384))),Some([0,-64,0]));
+        assert_eq!(cluster_probe_cell([0.,0.,0.],Some((0,0))),None);
+        assert!(cluster_probe_cell([0.,f64::NAN,0.],None).is_none());
+    }
+    #[test]fn release_is_one_way_and_falling_expires_without_another_pull(){
+        let (_,m)=ClusterMotion::new().pull([0.;3],[30.,40.,0.],false,1).unwrap();
+        let mut m=m.release();assert_eq!(m,m.release());assert!(!m.pulling());
+        assert!(m.pull([0.;3],[0.,40.,0.],true,1).is_none());
+        let mut last=[0.;3];
+        for _ in 0..CLUSTER_FALL_LIMIT{let(v,n)=m.fall().unwrap();last=v;m=n;assert_eq!(m,m.release());}
+        assert_eq!(last[1],-1.5);assert!(m.fall().is_none());
+    }
+}
 /// Elapsed loaded seconds, not per-storm calls. Saved on player or entity.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sickness {

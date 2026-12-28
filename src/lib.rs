@@ -2223,9 +2223,87 @@ fn sync_state(host: &mut dyn ServerHost, id: u32, stage: u8, yaw: f32, pitch: f3
 /// 原版簇生成后会作为实体被拉向风暴、真正到达时才计入 consumed；这里用 PENDING_CONSUMED
 /// 按生成距离估算拉入 tick，到达后 1:1 计入吞噬量（不再使用任何自定义倍率）。
 static PENDING_CONSUMED: LazyLock<Mutex<HashMap<u32, Vec<(u64, u64)>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-/// 原版 BlockClusterEntity 的实体化近似：每簇一个 block_display（显示簇代表的方块），
-/// 被牵引光束/质量吸力拉向风暴，真正到达吸收盒才按原版方块数计入 consumed。
-static CLUSTERS: LazyLock<Mutex<HashMap<u32, (u32, u64, i8)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// One visual carrier per cluster. Main-storm terrain is already accounted
+/// for at successful deletion (count=0). Fragments use count only for bite
+/// animation. Never recreate world blocks or items from the cosmetic carrier.
+#[derive(Clone,Copy)]
+struct FlightCluster { owner:u32, owner_uuid:u128, carrier_uuid:u128, count:u64, head:i8,
+    radius:f64, sample:Option<BlockState>, motion:logic::ClusterMotion }
+static CLUSTERS: LazyLock<Mutex<HashMap<u32,FlightCluster>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+fn register_cluster(host:&mut dyn ServerHost,cid:u32,owner:u32,count:u64,head:i8,radius:f64,sample:Option<BlockState>)->bool{
+    let Some(owner_uuid)=host.entity(owner).and_then(|e|e.uuid(host))else{return false};
+    let Some(carrier)=host.entity(cid)else{return false};
+    if !carrier.kind(host).is_some_and(|k|matches!(k.id(host).as_str(),FLIGHT_CLUSTER_TYPE|"minecraft:block_display"))
+        ||!carrier.tags(host).is_some_and(|tags|tags.iter().any(|t|t=="ws_cluster")){return false}
+    let Some(carrier_uuid)=carrier.uuid(host)else{return false};
+    lock(&CLUSTERS).insert(cid,FlightCluster{owner,owner_uuid,carrier_uuid,count,head,radius,sample,motion:logic::ClusterMotion::new()});
+    true
+}
+/// Never move/discard a different entity that reuses a vanished carrier ID.
+fn cluster_entity(host:&mut dyn ServerHost,cid:u32,cluster:FlightCluster)->Option<EntityRef>{
+    let e=host.entity(cid)?;
+    if e.uuid(host)!=Some(cluster.carrier_uuid){return None}
+    // Type and unique tag were verified at registration. Per-tick UUID
+    // identity is sufficient without querying both again for every block group.
+    Some(e)
+}
+fn forget_cluster(cid:u32){
+    lock(&CLUSTERS).remove(&cid);
+    lock(&CLUSTER_SHAPE_WIRES).remove(&cid);
+}
+fn retire_cluster(host:&mut dyn ServerHost,cid:u32,cluster:FlightCluster)->bool{
+    // Absent/stale carriers need no world operation. A refused discard is
+    // retried without a second count, and without touching another entity.
+    if let Some(e)=cluster_entity(host,cid,cluster){if !e.discard(host){return false}}
+    forget_cluster(cid);true
+}
+fn release_clusters(host:&mut dyn ServerHost,owner:u32){
+    let Some(uuid)=host.entity(owner).and_then(|e|e.uuid(host))else{return};
+    for cluster in lock(&CLUSTERS).values_mut(){
+        if cluster.owner==owner&&cluster.owner_uuid==uuid{cluster.motion=cluster.motion.release();cluster.count=0;}
+    }
+}
+/// Detached groups keep their exact rotating, multi-block render payload.
+/// They are deliberately cosmetic because their deletion was already counted.
+fn tick_released_clusters(host:&mut dyn ServerHost){
+    let entries:Vec<_>=lock(&CLUSTERS).iter().filter(|(_,c)|!c.motion.pulling()).map(|(&id,&c)|(id,c)).collect();
+    for (cid,mut cluster) in entries{
+        let Some(ent)=cluster_entity(host,cid,cluster)else{forget_cluster(cid);continue};
+        let (Some(level),Some(p))=(ent.level(host),ent.position(host))else{let _=retire_cluster(host,cid,cluster);continue};
+        let Some((delta,motion))=cluster.motion.fall()else{let _=retire_cluster(host,cid,cluster);continue};
+        let next=std::array::from_fn(|i|p[i]+delta[i]);
+        let bounds=level.height(host);
+        let bottom=bounds.map(|(y,_)|y).unwrap_or(-64);
+        let top=bounds.and_then(|(y,h)|y.checked_add(h)).unwrap_or(320) as f64;
+        // Conservative lower extent of the rigid cluster. Use the host's
+        // collision ray, and never request a chunk to animate old debris.
+        let r=cluster.radius.clamp(0.5,6.0);
+        let from=[p[0],p[1]-r,p[2]];let to=[next[0],next[1]-r,next[2]];
+        if to[1]<(bottom as f64)
+            ||!logic::cluster_probe_cell(next,bounds).is_some_and(|p|level.is_loaded(host,p))
+            ||!logic::cluster_probe_cell(to,bounds).is_some_and(|p|level.is_loaded(host,p)){
+            let _=retire_cluster(host,cid,cluster);continue;
+        }
+        // Above the build ceiling cannot encounter a block; keep falling
+        // visibly in a held X/Z chunk until the lower extent enters the world.
+        if from[1]<top||to[1]<top{
+            let Some(hit)=level.clip(host,from,to,ClipBlock::Collider,ClipFluid::None)else{
+                let _=retire_cluster(host,cid,cluster);continue
+            };
+            if !hit.miss||hit.world_border{
+                if retire_cluster(host,cid,cluster)&&!hit.world_border{
+                    if let Some(st)=cluster.sample{send_block_particles(host,level,hit.location,st,8);}
+                    else{send_particles(host,level,0,hit.location,[0.8;3],0.12,8);}
+                }
+                continue;
+            }
+        }
+        let rot=ent.rotation(host).unwrap_or([0.;2]);
+        if ent.teleport_to(host,next,Some([rot[0]+9.0,rot[1]+7.0])){
+            cluster.motion=motion;lock(&CLUSTERS).insert(cid,cluster);
+        }else{let _=retire_cluster(host,cid,cluster);}
+    }
+}
 /// 展示用方块簇实体上限（进度已即时结算，仅保留少量视觉飞行簇，后期不再刷实体/发包）。
 const MAX_CLUSTER_DISPLAYS: usize = 24;
 /// 同时在跑的删块任务上限（每个任务候选很多，上限过大只会白占内存与扫描）。
@@ -2408,7 +2486,9 @@ fn spawn_cluster_display(
             if let Some(wire)=logic::cluster_shape::encode(cid,&shape){
                 let r=logic::cluster_shape::radius(&shape);
                 let _=ent.set_render_bounding_box(host,Some([[-r;3],[r;3]]));
-                lock(&CLUSTERS).insert(cid,(id,count,head));
+                if !register_cluster(host,cid,id,count,head,r,blocks.first().map(|(_,s)|*s)){
+                    let _=ent.discard(host);return false;
+                }
                 // owner is the actual spawning storm, not the cluster's own network id.
                 lock(&CLUSTER_SHAPE_WIRES).insert(cid,std::sync::Arc::new(wire.clone()));
                 send_cluster_shape(host,level,&wire);
@@ -2437,8 +2517,8 @@ fn spawn_cluster_display(
     }));
     let dim = level.dimension_id().to_string();
     if let Some(cid) = host.summon(&dim, "minecraft:block_display", center, nbt) {
-        lock(&CLUSTERS).insert(cid, (id, count, head));
-        true
+        if register_cluster(host,cid,id,count,head,1.0,blocks.first().map(|(_,s)|*s)){true}
+        else{if let Some(e)=host.entity(cid){let _=e.discard(host);}false}
     } else { false }
 }
 
@@ -2618,61 +2698,50 @@ fn spawn_cluster(
     0
 }
 
-/// 推进本风暴所有方块簇实体：原版 BlockClusterPullBehavior 以 0.0625+time*0.005 格/tick
-/// 向风暴吸收盒收拢并持续自转，进入吸收盒才销毁并返回被吞噬方块数。
-/// 头部光束产生的簇（head>=0）会先沿光束飞回对应头部锚点，再进入风暴吸收盒。
-fn tick_clusters(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], id: u32, stage: u8, body_yaw: f64, age: u64) -> u64 {
-    let mut gained = 0u64;
-    let absorption = [pos[0], pos[1] + if stage >= 9 { 34.0 } else { 6.0 }, pos[2]];
-    let anchors: Vec<[f64; 3]> = if stage >= 4 { head_anchors(pos, body_yaw, stage) } else { Vec::new() };
-    let ids: Vec<(u32, u64, i8)> = lock(&CLUSTERS).iter()
-        .filter(|(_, (sid, _, _))| *sid == id)
-        .map(|(cid, (_, cnt, h))| (*cid, *cnt, *h)).collect();
-    for (cid, count, head) in ids {
-        let Some(ent) = host.entity(cid) else { lock(&CLUSTERS).remove(&cid); continue; };
-        let Some(ep) = ent.position(host) else {
-            // 位置读不到（实体已失效/卸载）时立即清掉，避免卡在风暴头部永不消失。
-            let _ = ent.discard(host);
-            lock(&CLUSTERS).remove(&cid);
-            continue;
-        };
-        let dl_abs = ((absorption[0]-ep[0]).powi(2)+(absorption[1]-ep[1]).powi(2)+(absorption[2]-ep[2]).powi(2)).sqrt();
-        let dl_head = if head >= 0 {
-            anchors.get(head as usize).map(|a| {
-                ((a[0]-ep[0]).powi(2)+(a[1]-ep[1]).powi(2)+(a[2]-ep[2]).powi(2)).sqrt()
-            }).unwrap_or(f64::MAX)
-        } else { f64::MAX };
-        // 飞到头部锚点 5 格内或吸收盒 3 格内即消失（实际视觉就是被头部吞掉），不再穿模卡住。
-        if dl_abs <= 3.0 || dl_head <= 5.0 {
-            let _ = ent.discard(host);
-            lock(&CLUSTERS).remove(&cid);
-            gained = gained.saturating_add(count);
-            if let Some(st) = lock(&STORMS).get_mut(&id) {
-                if head>=0 && dl_head<=5.0 && (head as usize)<active_head_slots(stage){st.head_bite[head as usize]=8;}
-                else if stage<9 {st.head_bite[0]=8;}
+/// Move each active cluster by its own loaded flight time. Ground clusters
+/// rotate and spiral inwards, head clusters gravitate to their respective
+/// anchors. Main-storm progression remains accounted at actual deletion.
+fn tick_clusters(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], id: u32, stage: u8, body_yaw: f64, age: u64,dt:u8) -> u64 {
+    let mut gained=0u64;
+    let absorption=[pos[0],pos[1]+if stage>=9{34.0}else{6.0},pos[2]];
+    let anchors=if stage>=4{head_anchors(pos,body_yaw,stage)}else{Vec::new()};
+    let owner_uuid=host.entity(id).and_then(|e|e.uuid(host));
+    let bounds=level.height(host);
+    let entries:Vec<_>=lock(&CLUSTERS).iter().filter(|(_,c)|c.owner==id&&c.motion.pulling()).map(|(&cid,&c)|(cid,c)).collect();
+    for (cid,mut cluster) in entries{
+        if owner_uuid!=Some(cluster.owner_uuid){let _=retire_cluster(host,cid,cluster);continue}
+        let Some(ent)=cluster_entity(host,cid,cluster)else{forget_cluster(cid);continue};
+        let (Some(ep),Some(lv))=(ent.position(host),ent.level(host))else{let _=retire_cluster(host,cid,cluster);continue};
+        if lv.dimension_id()!=level.dimension_id()||!ep.iter().all(|x|x.is_finite()){
+            let _=retire_cluster(host,cid,cluster);continue
+        }
+        let head=cluster.head;
+        let dl_abs=logic::distance_sq(absorption,ep).sqrt();
+        let target=if head>=0{anchors.get(head as usize).copied()}else{None};
+        let dl_head=target.map(|p|logic::distance_sq(p,ep).sqrt()).unwrap_or(f64::MAX);
+        // Only a successful one-shot retirement signals a bite. Main
+        // world terrain was counted during removal, not here a second time.
+        if dl_abs<=3.0||dl_head<=5.0{
+            if !retire_cluster(host,cid,cluster){continue}
+            gained=gained.saturating_add(cluster.count);
+            if let Some(st)=lock(&STORMS).get_mut(&id){
+                if head>=0&&dl_head<=5.0&&(head as usize)<active_head_slots(stage){st.head_bite[head as usize]=8}
+                else if stage<9{st.head_bite[0]=8}
                 st.eat_anim=10;
             }
-            if ((age as u32).wrapping_add(cid)) % 3 == 0 {
-                play_sound(host, level, "wither_storm:wither_storm_bite", ep, 1.6, 0.95);
-                send_particles(host, level, 0, ep, [0.4, 0.4, 0.4], 0.2, 6);
+            if ((age as u32).wrapping_add(cid))%3==0{
+                play_sound(host,level,"wither_storm:wither_storm_bite",ep,1.6,0.95);
+                send_particles(host,level,0,ep,[0.4;3],0.2,6);
             }
             continue;
         }
-        let target = if head >= 0 {
-            anchors.get(head as usize).copied().unwrap_or(absorption)
-        } else { absorption };
-        let d = [target[0]-ep[0], target[1]-ep[1], target[2]-ep[2]];
-        let dl = (d[0]*d[0]+d[1]*d[1]+d[2]*d[2]).sqrt().max(1e-4);
-        // 原版 cluster 飞行加速：初始 time=50，speed=0.0625+time*0.005 且会持续加速；上限 0.55。
-        let boost = (0.0625 + 50.0 * 0.005) + (age as f64 * 0.0004).min(0.2);
-        let step = dl.min(boost.clamp(0.12, 0.55));
-        {
-            // 后期也每 tick 推进（展示簇上限 24，开销可忽略），避免视觉上卡在头部。
-            let s2 = step.min(dl);
-            let next = [ep[0] + d[0]/dl*s2, ep[1] + d[1]/dl*s2, ep[2] + d[2]/dl*s2];
-            let (yaw, pitch) = ent.rotation(host).map(|r| (r[0], r[1])).unwrap_or((0.0, 0.0));
-            let _ = ent.teleport_to(host, next, Some([yaw + 7.0, pitch + 5.0]));
-        }
+        let Some((delta,motion))=cluster.motion.pull(ep,target.unwrap_or(absorption),head>=0,dt)else{continue};
+        let next=std::array::from_fn(|i|ep[i]+delta[i]);
+        if !logic::cluster_probe_cell(next,bounds).is_some_and(|p|level.is_loaded(host,p)){let _=retire_cluster(host,cid,cluster);continue}
+        let rot=ent.rotation(host).unwrap_or([0.;2]);
+        if ent.teleport_to(host,next,Some([rot[0]+7.0*f32::from(dt),rot[1]+5.0*f32::from(dt)])){
+            cluster.motion=motion;lock(&CLUSTERS).insert(cid,cluster);
+        }else{let _=retire_cluster(host,cid,cluster);}
     }
     gained
 }
@@ -5102,8 +5171,8 @@ impl Hooks for WitherStormMod {
         lock(&SUM_NEXT_CHECK).clear();
         lock(&PENDING_BLASTS).clear();
         lock(&FRAGMENTS).clear();lock(&VICTORY_HISTORY).clear();
-        let cluster_ids:Vec<_>=lock(&CLUSTERS).drain().map(|(id,_)|id).collect();
-        for id in cluster_ids{if let Some(e)=host.entity(id){let _=e.discard(host);}}
+        let clusters:Vec<_>=lock(&CLUSTERS).drain().collect();
+        for (cid,cluster) in clusters{if let Some(e)=cluster_entity(host,cid,cluster){let _=e.discard(host);}}
         lock(&STORMS).clear();lock(&GROUND_CACHE).clear();
         lock(&CLUSTER_SHAPE_WIRES).clear();
         lock(&BLOCK_JOBS).clear();lock(&FLUID_JOBS).clear();lock(&PENDING_CONSUMED).clear();lock(&HELD_ITEMS).clear();
@@ -5964,6 +6033,9 @@ impl Hooks for WitherStormMod {
         let id = event.entity;
         let removed = { lock(&STORMS).remove(&id) };
         let Some(st) = removed else { return Flow::Continue };
+        // Administrative removal should clean active visuals immediately.
+        // Released death-sequence groups already have their own short lifetime.
+        clear_fragment_clusters(host,id);
         flight_release(host,id);
         if lock(&STORMS).is_empty() { cure_loaded_sickness(host); }
         if let Some(ent) = host.entity(id) {
@@ -6064,17 +6136,15 @@ impl Hooks for WitherStormMod {
             tick_sickness(host, now);
         }
         process_blasts(host);
+        tick_released_clusters(host);
         sync_cluster_shapes(host,now);
         if now % 2 == 0 { tick_fragments(host, now); }
         // 风暴已消散/被移除时，清掉它残留的方块簇展示实体与删块任务。
         if now % 20 == 0 {
             let mut alive_ids: Vec<u32> = lock(&STORMS).keys().copied().collect();
             alive_ids.extend(lock(&FRAGMENTS).keys().copied());
-            let orphan: Vec<u32> = lock(&CLUSTERS).iter().filter(|(_, (sid, _, _))| !alive_ids.contains(sid)).map(|(cid, _)| *cid).collect();
-            for cid in orphan {
-                if let Some(e) = host.entity(cid) { let _ = e.discard(host); }
-                lock(&CLUSTERS).remove(&cid);
-            }
+            let orphan:Vec<_>=lock(&CLUSTERS).iter().filter(|(_,c)|c.motion.pulling()&&!alive_ids.contains(&c.owner)).map(|(&cid,&c)|(cid,c)).collect();
+            for (cid, c) in orphan{let _=retire_cluster(host,cid,c);}
             lock(&BLOCK_JOBS).retain(|j| alive_ids.contains(&j.id));
             lock(&FLUID_JOBS).retain(|id,_| alive_ids.contains(id));
         }
@@ -6257,7 +6327,7 @@ impl Hooks for WitherStormMod {
                 if begin || ticks==0 || ticks%20==0 {
                     lock(&BLOCK_JOBS).retain(|j|j.id!=id);
                     lock(&PENDING_CONSUMED).remove(&id);
-                    clear_fragment_clusters(host,id);
+                    release_clusters(host,id);
                 }
                 let _=ent.set_velocity(host,[0.0;3]);
                 let ground=collapse_ground(host,level,pos);
@@ -6824,7 +6894,7 @@ impl Hooks for WitherStormMod {
                         let (ready, removed_now) = tick_cluster_sources(host, level, pos, id, phase_now, cur_consumed, age);
                         let job_removed = tick_block_jobs(host, level, id, age, phase_now);
                         // 删块即计入进度（block_display 仅视觉），避免飞行/上限导致永远卡在某一阶段。
-                        gained += ready + removed_now + job_removed + tick_clusters(host, level, pos, id, stage, body_yaw_now, age);
+                        gained += ready + removed_now + job_removed + tick_clusters(host, level, pos, id, stage, body_yaw_now, age,1);
                         if removed_now + job_removed > 0 {
                             if let Some(st) = lock(&STORMS).get_mut(&id) { st.eat_anim = 26; }
                         }
@@ -9207,6 +9277,14 @@ fn detonate_bomb(host: &mut dyn ServerHost, level: LevelRef, c: [f64; 3], formid
                 };
                 if let Some(consumed) = transition {
                     changed = true;
+                    // Release the currently flying real shapes. While dismantled,
+                    // clear incomplete terrain jobs so they cannot resume stale
+                    // beam targets after recovery. Successful deletions were
+                    // already accounted; no blocks are restored or dropped.
+                    release_clusters(host,id);
+                    lock(&BLOCK_JOBS).retain(|j|j.id!=id);
+                    lock(&PENDING_CONSUMED).remove(&id);
+                    lock(&FLUID_JOBS).remove(&id);
                     set_stage_tag(host, ent, 12, 13);
                     save_consumed_tag(host, ent, consumed);
                     save_recovery_tag(host, ent, logic::RECOVERY_TICKS);
@@ -9328,11 +9406,8 @@ fn retire_loaded_fragments(host: &mut dyn ServerHost, group: u128) {
 }
 
 fn clear_fragment_clusters(host: &mut dyn ServerHost, id: u32) {
-    let ids: Vec<_> = lock(&CLUSTERS).iter().filter(|(_, (owner,_,_))| *owner == id).map(|(&cid,_)| cid).collect();
-    for cid in ids {
-        if let Some(e) = host.entity(cid) { let _ = e.discard(host); }
-        lock(&CLUSTERS).remove(&cid);
-    }
+    let entries:Vec<_>=lock(&CLUSTERS).iter().filter(|(_,c)|c.owner==id&&c.motion.pulling()).map(|(&cid,&c)|(cid,c)).collect();
+    for (cid,c) in entries{let _=retire_cluster(host,cid,c);}
 }
 
 fn sync_fragment(host: &mut dyn ServerHost, level: LevelRef, id: u32, pitch: f32, target: Option<[f64;3]>, bite: bool) {
@@ -9441,7 +9516,7 @@ fn tick_fragments(host: &mut dyn ServerHost, now: u64) {
                 clear_fragment_clusters(host,id);let _=ent.discard(host);lock(&FRAGMENTS).remove(&id);continue
             }
             Some(logic::VictoryStatus::CoreDestroyed)=>{
-                clear_fragment_clusters(host,id);let _=ent.set_velocity(host,[0.0;3]);
+                release_clusters(host,id);let _=ent.set_velocity(host,[0.0;3]);
                 let y=logic::collapse_descent(pos[1],collapse_ground(host,level,pos),180);
                 if y<pos[1]{let _=ent.teleport_to(host,[pos[0],y,pos[2]],None);}
                 if now%10==0{
@@ -9504,7 +9579,7 @@ fn tick_fragments(host: &mut dyn ServerHost, now: u64) {
             }
         }
         // Per-fragment display ownership ensures absorbed blocks never evolve the main entity.
-        bite |= tick_clusters(host,level,pos,id,FRAGMENT_STAGE,yaw as f64,now)>0;
+        bite |= tick_clusters(host,level,pos,id,FRAGMENT_STAGE,yaw as f64,now,2)>0;
         if bite { play_sound(host,level,"wither_storm:wither_storm_bite",pos,1.6,0.95); }
         if now % 10 == 0 || bite { sync_fragment(host,level,id,pitch,endpoint,bite); }
     }
