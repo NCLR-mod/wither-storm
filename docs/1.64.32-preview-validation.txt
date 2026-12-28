@@ -1,0 +1,108 @@
+wither_storm 1.64.32-preview (mod, API 0.2, both)
+  16326545 bytes, SHA-256 534bbdb0ef431708bdbce2717ff6f09778064488835821d752dbc2c1ace6314c, unsigned
+  may add blocks, items, mob effects and entity types to your worlds
+  WebAssembly code: runs sandboxed in the game, with time and memory limits; the registry check doesn't run it
+Pulley guest stack: 64 MiB, thread: 72 MiB
+search /workspace/scratch/80586b0c90d9/recovery/tools/std and /workspace/scratch/80586b0c90d9/recovery/tools/horizon-wasm-std.wasm
+candidate /workspace/scratch/80586b0c90d9/recovery/tools/std/horizon-wasm-std-1.99.1.wasm sha256=c1d04e08fb402134fb849ae6cb5d5af518c1e5612d715a75b3757c2a5bd3ec5f
+candidate /workspace/scratch/80586b0c90d9/recovery/tools/std/horizon-wasm-std-1.99.1_legacy-darwin.wasm sha256=3e961c6b0eaac00c85b7c8d203b41165b6f6337cbf6592bbd5e0410d875ee1c1
+candidate /workspace/scratch/80586b0c90d9/recovery/tools/std/horizon-wasm-std-69ab572-legacy.wasm sha256=123d39c44516ea2fed47f9a8099b5a96e35a675cf802a7e9aa4d149cb781296b
+read /workspace/scratch/80586b0c90d9/recovery/tools/horizon-wasm-std.wasm: No such file or directory (os error 2)
+shared-library link passed /workspace/scratch/80586b0c90d9/recovery/tools/std/horizon-wasm-std-1.99.1.wasm
+shared-library link passed /workspace/scratch/80586b0c90d9/recovery/tools/std/horizon-wasm-std-69ab572-legacy.wasm
+shared-library link passed /workspace/scratch/80586b0c90d9/recovery/tools/std/horizon-wasm-std-1.99.1_legacy-darwin.wasm
+search /workspace/scratch/80586b0c90d9/recovery/tools/std and /workspace/scratch/80586b0c90d9/recovery/tools/horizon-wasm-std.wasm
+candidate /workspace/scratch/80586b0c90d9/recovery/tools/std/horizon-wasm-std-1.99.1.wasm sha256=c1d04e08fb402134fb849ae6cb5d5af518c1e5612d715a75b3757c2a5bd3ec5f
+candidate /workspace/scratch/80586b0c90d9/recovery/tools/std/horizon-wasm-std-1.99.1_legacy-darwin.wasm sha256=3e961c6b0eaac00c85b7c8d203b41165b6f6337cbf6592bbd5e0410d875ee1c1
+candidate /workspace/scratch/80586b0c90d9/recovery/tools/std/horizon-wasm-std-69ab572-legacy.wasm sha256=123d39c44516ea2fed47f9a8099b5a96e35a675cf802a7e9aa4d149cb781296b
+read /workspace/scratch/80586b0c90d9/recovery/tools/horizon-wasm-std.wasm: No such file or directory (os error 2)
+group libwither_storm.so linked with /workspace/scratch/80586b0c90d9/recovery/tools/std/horizon-wasm-std-1.99.1.wasm sha256=c1d04e08fb402134fb849ae6cb5d5af518c1e5612d715a75b3757c2a5bd3ec5f
+package linking, API and initialization passed for 1 packages
+package registration passed for 1 packages
+5 entity rows checked with NCLR mod_entity_row: 0 errors
+方块 60 · 物品定义 96 · 音效事件 65 · 配方文件 62 · 进度 4
+WARN  lib.rs 引用了未登记的 id（可能是方块/物品拼写或标签）: wither_storm:cluster_shape_v1
+WARN  lib.rs 引用了未登记的 id（可能是方块/物品拼写或标签）: wither_storm:entity/withered_symbiont
+WARN  lib.rs 引用了未登记的 id（可能是方块/物品拼写或标签）: wither_storm:entity/withered_symbiont_emissive
+WARN  lib.rs 引用了未登记的 id（可能是方块/物品拼写或标签）: wither_storm:flight_cluster
+WARN  lib.rs 引用了未登记的 id（可能是方块/物品拼写或标签）: wither_storm:gui/wither_sickness
+WARN  lib.rs 引用了未登记的 id（可能是方块/物品拼写或标签）: wither_storm:sickness
+WARN  lib.rs 引用了未登记的 id（可能是方块/物品拼写或标签）: wither_storm:storm/base
+WARN  lib.rs 引用了未登记的 id（可能是方块/物品拼写或标签）: wither_storm:storm/head
+WARN  lib.rs 引用了未登记的 id（可能是方块/物品拼写或标签）: wither_storm:sym_
+WARN  lib.rs 引用了未登记的 id（可能是方块/物品拼写或标签）: wither_storm:symbiont/main
+WARN  lib.rs 引用了未登记的 id（可能是方块/物品拼写或标签）: wither_storm:wither_storm
+WARN  lib.rs 引用了未登记的 id（可能是方块/物品拼写或标签）: wither_storm:withered_symbiont
+audit ok
+
+running 64 tests
+test bomb_visual_tests::fuse_vfx_escalate_without_changing_fuse ... ok
+test bomb_visual_tests::mass_debris_spreads_and_falls_without_runaway_acceleration ... ok
+test bomb_visual_tests::orbit_points_are_radial_and_finite ... ok
+test cluster_shape::tests::encodes_real_positions_and_states_without_discarding_members ... ok
+test cluster_shape::tests::rejects_outside_bounds_duplicates_and_unknown_palette_indices ... ok
+test mobile_perf_tests::full_tractor_fades_only_when_camera_is_inside_or_near_column ... ok
+test mobile_perf_tests::full_tractor_profile_retains_original_dimensions_and_fragment_endpoint ... ok
+test mobile_perf_tests::pursuit_reverses_and_never_crosses_standoff ... ok
+test mobile_perf_tests::ring_samples_are_averaged_not_composited_as_four_layers ... ok
+test tests::a_sync_packet_extends_lifetime ... ok
+test tests::arena_layout_is_stable_and_legacy_safe ... ok
+test tests::arena_markers_can_replace_only_native_subfloor_or_air ... ok
+test tests::arena_queue_rotates_unloaded_entries_and_retains_done_state ... ok
+test mobile_perf_tests::pursuit_moves_at_playable_distances_and_stops_near_target ... ok
+test mobile_perf_tests::giant_cull_bypass ... ok
+test fluid_queue_covers_volume_without_duplicates ... ok
+test cluster_shape::tests::full_maximum_sphere_round_trips ... ok
+test mobile_perf_tests::flight_tickets_are_bounded_and_adjacent ... ok
+test mobile_perf_tests::flight_yaw_turns_shortest_way_and_holds_near_zero ... ok
+test tests::beam_uses_entire_axis_and_respects_obstruction ... ok
+test mobile_perf_tests::cache_model_mapping_matches_all_render_stages ... ok
+test tests::bomb_is_required_to_cross_phase_five_point_five ... ok
+test tests::bomb_does_not_damage_far_away_storm ... ok
+test tests::core_guard_checkpoint_and_legacy_migration ... ok
+test tests::collapse_checkpoint_resumes_at_saved_phase ... ok
+test tests::core_fight_starts_only_on_health_thresholds ... ok
+test tests::core_symbiont_recovery_needs_confirmed_absence_and_death_wins ... ok
+test tests::core_lift_and_guard_ring ... ok
+test tests::damage_windows_increase_and_alternate ... ok
+test tests::collapse_descent_only_approaches_confirmed_surface ... ok
+test tests::bowels_entry_and_return_owner_grace ... ok
+test tests::defender_part_tags_identify_exact_parent_and_index ... ok
+test tests::defender_curve_tracks_warning_strike_and_recovery ... ok
+test tests::collapse_visual_eases_and_fades_without_negative_scale ... ok
+test tests::defense_mask_persists_without_replaying_old_waves ... ok
+test tests::defender_damage_routes_once_per_source ... ok
+test tests::defensive_pulses_and_knockback ... ok
+test tests::defense_strike_is_fixed_and_dodgeable ... ok
+test tests::defender_sweep_uses_segment_boxes_not_empty_space ... ok
+test tests::dismantled_form_can_resume_after_grace_or_timeout ... ok
+test tests::dismantled_form_descends_without_overshooting_or_rising ... ok
+test tests::fragment_identity_distinguishes_groups_and_roles ... ok
+test tests::fuse_checkpoint_round_trip_and_pulses_accelerate ... ok
+test tests::pearl_charge_duration_respects_quick_charge ... ok
+test tests::fuse_runs_for_exact_ticks_and_never_underflows ... ok
+test tests::inventory_timer_initializes_and_reaches_ejection_boundary ... ok
+test tests::fragment_spawn_offsets_are_opposed ... ok
+test tests::planar_distance_is_stable_without_platform_hypot ... ok
+test tests::pearl_vector_and_swept_entry ... ok
+test tests::safe_repair_dedup_and_air_only ... ok
+test tests::sickness_exposure_incubation_and_health_loss ... ok
+test tests::sickness_range_ignores_height_and_excludes_immune_mobs ... ok
+test tests::sickness_round_trip_cure_and_immunity ... ok
+test tests::startup_resumes_from_saved_health ... ok
+test tests::fragment_motion_is_bounded_and_seeks_own_side ... ok
+test tests::pull_velocity_does_not_overshoot ... ok
+test tests::sym_checkpoint_round_trip_and_reject_invalid ... ok
+test tests::ticket_chunks_bounds ... ok
+test tests::victory_receipts_are_bounded_and_isolated ... ok
+test tests::victory_receipts_use_exact_uuid_and_terminal_status ... ok
+test tests::sym_transition_and_owner_isolation ... ok
+test tests::wave_spawn_fallback_is_bounded_and_distinct ... ok
+test tests::layout_two_varies_but_keeps_entry_and_core_clear ... ok
+test tests::layout_three_is_new_only_and_keeps_protected_routes_clear ... ok
+
+test result: ok. 64 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+CRC/manifest ID/version/WASM SHA512 validated; identical resources 917 WASM SHA512 f4f6e79f12001b02c54a5f5d3f99f1e18490ff25837ca3456edea84fe55c6fc88e47b56737bd757fd48db01aef3ce9147f4fe07f113cc0a9575a083da1f8d3ce
+HMOD SHA256 534bbdb0ef431708bdbce2717ff6f09778064488835821d752dbc2c1ace6314c bytes 16326545
+VERIFIED_OK
