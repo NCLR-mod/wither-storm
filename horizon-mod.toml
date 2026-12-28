@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.32-preview"
-description = "凋零风暴 1.64.32-preview：真实多方块簇采集、整组旋转飞升与原方块状态渲染。"
+version = "1.64.33-preview"
+description = "凋零风暴 1.64.33-preview：统一三头受伤、原版模型与牵引光束实际坐标。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"

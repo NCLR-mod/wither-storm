@@ -109,7 +109,7 @@ struct ClientStorm {
     /// 位 0：成形无敌（出生前 100 tick）；位 1：拆解/撕裂死亡过场；
     /// 位 2：咆哮张嘴；位 3：咬合；位 4：下颚断裂；位 5：正在吞噬方块；位 6：进化过场。
     flags: u8,
-    /// 头部受伤位掩码：bit0 主头、bit1 右头、bit2 左头（受伤期间该头光束熄灭）。
+    /// 头部受伤位掩码：bit0 主头、bit1 左头、bit2 右头（受伤期间该头光束熄灭）。
     injured: u8,
     /// 屏幕震动剩余 tick（原版 ShakeScreenMessage）。
     shake: u8,
@@ -1023,7 +1023,7 @@ fn step_head_anim(id: u32, state: &ClientStorm, tick: f32) -> [HeadAnim; 3] {
     let roaring = state.flags & 4 != 0;
     let biting = state.flags & 8 != 0;
     let broken_flag = state.flags & 16 != 0;
-    let shaking = state.hurt > 0 || broken_flag || state.injured != 0;
+    let body_shaking = broken_flag || (state.hurt > 0 && state.injured == 0);
 
     for i in 0..3 {
         let h = &mut entry.heads[i];
@@ -1052,12 +1052,11 @@ fn step_head_anim(id: u32, state: &ClientStorm, tick: f32) -> [HeadAnim; 3] {
             h.mouth = h.mouth.max(0.0);
         }
         // 原版 jawBrokenAnimation：死亡/拆解时下颚垂落。
-        if state.injured & (1 << i) != 0 {
-            // 原版头部受伤：headShakeAnim 打到 2.0 并进入剧烈晃动。
-            h.shake = 2.0;
+        let injured = state.injured & (1 << i) != 0;
+        if injured {
+            // Only the struck head recoils. Keep the source roll phase running
+            // rather than resetting it to 2 each frame (which wrapped to zero).
             h.yaw += ((tick * 0.9 + i as f32).sin() * 0.18 - h.yaw * 0.2) * dt;
-        } else {
-            h.shake = 0.0;
         }
         if broken_flag {
             h.broken += ((1.5 - h.broken) * 0.2 + 0.05) * dt;
@@ -1067,9 +1066,8 @@ fn step_head_anim(id: u32, state: &ClientStorm, tick: f32) -> [HeadAnim; 3] {
             h.broken = h.broken.max(0.0);
         }
         // 原版 headShakeAnim：受击/濒死时头部快速甩动（getRollAngle）。
-        if shaking {
-            h.shake += 0.04 * dt * (1.0 + i as f32 * 0.08);
-            if h.shake >= 2.0 { h.shake -= 2.0; }
+        if injured || body_shaking {
+            h.shake = (h.shake + if injured { 0.10 } else { 0.04 } * dt * (1.0 + i as f32 * 0.08)).rem_euclid(2.0);
         } else {
             h.shake = (h.shake - 0.08 * dt).max(0.0);
         }
@@ -1364,6 +1362,14 @@ fn draw_stage_mass_kept(draw: &mut dyn BlockEntityDrawContext, idx: usize) -> bo
     true
 }
 
+// Canonical head slots: main (0), left (1), right (2). Keep model, injury,
+// tractor beams, projectile origins, swallowing and head animation in one order.
+const LATE_HEAD_POS: [[f32; 3]; 3] = [[0., -32., -23.], [32., -60., -24.], [-22., -65., -40.]];
+fn head_model_pos(stage: u8, slot: usize) -> [f32; 3] {
+    if stage <= 8 { [0.; 3] } else { LATE_HEAD_POS[slot] }
+}
+fn head_model_scale(stage: u8) -> f32 { if stage <= 3 { 1. } else if stage <= 8 { 0.7 } else { 3. } }
+
 fn draw_stage(draw: &mut dyn BlockEntityDrawContext, stage: u8, tick: f32, heads: &[HeadAnim; 3], anim_offset: [f32; 3], mirror: [f32; 3]) {
     let stage = stage.min(STAGE_COUNT - 1);
 
@@ -1403,18 +1409,10 @@ fn draw_stage(draw: &mut dyn BlockEntityDrawContext, stage: u8, tick: f32, heads
     } else {
         // 9+：原版 ThreeHeadedWitherStormModel：先画三巨头，再触手，最后 scaleMass(10) 画质量体。
         // 原版阶段 13（phase 6 前半段，consumed < 466100）只启用主头（areOtherHeadsDisabled）。
-        let only_main_head = stage == 13;
-        let head_pos = [
-            [-22.0f32, -65.0, -40.0],
-            [0.0, -32.0, -23.0],
-            [32.0, -60.0, -24.0],
-        ];
-        let keys = [2usize, 0usize, 1usize];
-        for (i, p) in head_pos.iter().enumerate() {
-            let k = keys[i];
-            if only_main_head && k != 0 { continue; }
-            // 主头（key 0）位置在 head_pos[1]；三头缩放均为 Destroyer/Devourer 的 3.0。
-            draw_giant_head(draw, tick, *p, 3.0, &heads[k], anim_offset[k], mirror[k]);
+        // Preserve source draw order: right, main, left. Slot IDs match server masks.
+        for k in [2usize, 0, 1] {
+            if k >= active_head_slots(stage) { continue; }
+            draw_giant_head(draw, tick, head_model_pos(stage, k), head_model_scale(stage), &heads[k], anim_offset[k], mirror[k]);
         }
         if let Some(tc) = tentacles_for(stage) {
             draw_tentacles(draw, tick * 1.5, tc);
@@ -1661,11 +1659,7 @@ fn draw_tractor_beams(
     let piv_x = if single { -19.0f32 } else { -4.0f32 };
     let piv_y = if single { 1.85f32 } else { 0.325f32 };
     // (head key, HeadModel.head PartPose 位置)
-    let defs: [(usize, [f32; 3]); 3] = if single {
-        [(0, [0.0, 0.0, 0.0]), (0, [0.0, 0.0, 0.0]), (0, [0.0, 0.0, 0.0])]
-    } else {
-        [(0, [0.0, -32.0, -23.0]), (2, [-22.0, -65.0, -40.0]), (1, [32.0, -60.0, -24.0])]
-    };
+
     let count = if only_main { 1 } else { 3 };
     // 原版 HeadModel.renderTractorBeam：顶点 x=-tractorBeamDistance(-90)，半宽从 startSize(0.1)
     // 线性扩展到 endSize(5.0)，这些值位于 headScale 缩放后的局部空间（3 倍 → 世界长 270 格、末端半宽 15 格）。
@@ -1676,7 +1670,7 @@ fn draw_tractor_beams(
     let tint = 0x804DCC; // 原版 ColorSet.DEFAULT.tractorBeamColor = (128,77,204)
     for i in 0..count {
         if injured & (1 << i) != 0 { continue; }
-        let (key, pos) = defs[i];
+        let (key, pos) = (i, head_model_pos(stage,i));
         if !single && phase < 4 && key != 0 { continue; }
         let h = &heads[key];
         let roll_deg = h.roll().to_degrees();
@@ -6902,22 +6896,18 @@ fn rot_y(v: [f64; 3], yaw_deg: f64) -> [f64; 3] {
 
 /// 与 draw_tractor_beams 相同的原版头部锚点（世界坐标），主头在前。
 fn head_anchors(pos: [f64; 3], body_yaw: f64, stage: u8) -> Vec<[f64; 3]> {
-    let single = stage <= 8;
-    let only_main = single || stage == 13;
-    let count = if only_main { 1 } else { 3 };
-    let defs: [(f64, f64, f64); 3] = if single {
-        [(0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]
-    } else {
-        [(0.0, -32.0, -23.0), (-22.0, -65.0, -40.0), (32.0, -60.0, -24.0)]
-    };
-    let scale: f64 = if single { if stage <= 3 { 1.0 } else { 0.7 } } else { 3.0 };
-    let mut out = Vec::new();
-    for d in defs.iter().take(count) {
-        let local = [d.0 / 8.0 * scale, -(d.1 - 8.0) / 8.0 * scale, -d.2 / 8.0 * scale];
-        let r = rot_y(local, body_yaw);
-        out.push([pos[0] + r[0], pos[1] + r[1], pos[2] + r[2]]);
-    }
-    out
+    let scale = head_model_scale(stage) as f64;
+    // Renderer: Ry(180-yaw) * S(-2,-2,2) * T(0,-1.501,0)
+    // * S(headScale) * T(PartPose / 16). Head root offset is in model pixels.
+    let root = HEAD.parts[0].offset;
+    (0..active_head_slots(stage)).map(|slot| {
+        let d = head_model_pos(stage, slot);
+        let local = [(d[0]+root[0]) as f64 /8.0*scale,
+                     3.002-(d[1]+root[1]) as f64 /8.0*scale,
+                     -(d[2]+root[2]) as f64 /8.0*scale];
+        let r=rot_y(local,body_yaw);
+        [pos[0]+r[0],pos[1]+r[1],pos[2]+r[2]]
+    }).collect()
 }
 
 fn injuries_now_for(storm_id: u32, idx: usize) -> u16 {
@@ -9613,4 +9603,41 @@ fn adopt_storms(host: &mut dyn ServerHost) {
         sync_state(host, id, stage, 0.0, 0.0, level);
     }
 }
+}
+
+#[cfg(test)]
+mod head_slot_tests {
+    use super::*;
+    #[test]
+    fn injured_head_animates_without_shaking_other_heads() {
+        let id=u32::MAX-21;
+        let state=ClientStorm { stage:9, injured: 1<<1, ..Default::default() };
+        let _=step_head_anim(id,&state,0.);
+        let h=step_head_anim(id,&state,1.);
+        assert!(h[1].shake>0. && h[1].roll().abs()>0.0001);
+        assert_eq!(h[0].shake,0.); assert_eq!(h[2].shake,0.);
+        lock(&STORM_ANIM).remove(&id);
+    }
+    #[test]
+    fn late_model_and_beam_slots_match_at_multiple_yaws() {
+        let p=[20.,70.,-30.];
+        for yaw in [0.,90.,180.,270.] {
+            let anchors=head_anchors(p,yaw,9);
+            assert_eq!(anchors.len(),3);
+            for slot in 0..3 {
+                let d=head_model_pos(9,slot);
+                let root=HEAD.parts[0].offset;
+                // Independent renderer matrix expansion, including body offset.
+                let q=[-2.*3.*(d[0]+root[0]) as f64/16., 3.002-2.*3.*(d[1]+root[1]) as f64/16., 2.*3.*(d[2]+root[2]) as f64/16.];
+                let a=(180.0_f64-yaw).to_radians();
+                let expected=[p[0]+q[0]*a.cos()+q[2]*a.sin(),p[1]+q[1],p[2]-q[0]*a.sin()+q[2]*a.cos()];
+                for j in 0..3 { assert!((anchors[slot][j]-expected[j]).abs()<1e-8); }
+            }
+            assert!(!head_beam_active(9,1,100,false));
+            assert!(head_beam_active(9,2,0,false));
+        }
+        let a=head_anchors(p,0.,9); assert!(a[1][0]>p[0] && a[2][0]<p[0]);
+        assert_eq!(head_anchors(p,0.,13).len(),1);
+        assert_eq!(head_anchors(p,0.,4).len(),1);
+    }
 }
