@@ -1,8 +1,8 @@
 {
   "template": "minecraft:husk",
   "width": 1.15,
-  "height": 3.5,
-  "eye_height": 2.8,
+  "height": 1.25,
+  "eye_height": 0.9,
   "shadow_radius": 0.5,
   "fire_immune": true,
   "allowed_in_peaceful": false,

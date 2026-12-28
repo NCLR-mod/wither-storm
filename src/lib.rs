@@ -1745,20 +1745,35 @@ fn draw_tractor_beams(
 struct BowelsDefenderRenderer;
 impl EntityRenderer for BowelsDefenderRenderer {
     fn submit(&self,entity:&EntityRenderState,draw:&mut dyn BlockEntityDrawContext)->Result<(),String>{
-        let t=entity.age+entity.partial;
         let tint=if entity.living.is_some_and(|l|l.has_red_overlay){0xFF7777}else{0xFFFFFF};
         let old_tint=DRAW_TINT.swap(tint,std::sync::atomic::Ordering::Relaxed);
         let old_sprite=DRAW_SPRITE.swap(0,std::sync::atomic::Ordering::Relaxed);
+        let curve=logic::defender_curve(entity.pitch);
+        let lengths=[12.,11.,10.,9.,8.,6.];
         draw.push();
-        draw.translate([0.,0.15,0.]);
         draw.rotate_about([0.,1.,0.],-entity.yaw,[0.;3]);
-        draw.rotate_about([1.,0.,0.],90.+entity.pitch.clamp(-25.,65.),[0.;3]);
-        draw_tentacle_seg(draw,0,[12.,11.,10.,9.,8.,6.],(t*0.13).sin()*1.5,0.02,0.04);
+        // Use a constant UV span, scaling the boxes to the shared joint distances.
+        for i in 0..logic::DEFENDER_SEGMENTS{
+            let a=curve[i];let b=curve[i+1];let (dz,dy)=(b[0]-a[0],b[1]-a[1]);
+            let len=dy.hypot(dz) as f32;
+            if len<0.001{continue}
+            draw.push();
+            draw.translate([0.,a[1] as f32,a[0] as f32]);
+            draw.rotate_about([1.,0.,0.],dy.atan2(-dz).to_degrees() as f32,[0.;3]);
+            draw.scale([1.,1.,len*16./lengths[i]]);
+            draw_tentacle_box(draw,i,lengths[i]);
+            draw.pop();
+        }
         draw.pop();
         DRAW_TINT.store(old_tint,std::sync::atomic::Ordering::Relaxed);
         DRAW_SPRITE.store(old_sprite,std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+}
+// The collision helpers are normal server entities but are drawn by the root's renderer.
+struct BowelsDefenderPartRenderer;
+impl EntityRenderer for BowelsDefenderPartRenderer{
+    fn submit(&self,_:&EntityRenderState,_:&mut dyn BlockEntityDrawContext)->Result<(),String>{Ok(())}
 }
 
 struct StormRenderer;
@@ -3718,6 +3733,138 @@ fn core_guard_death(host:&mut dyn ServerHost,dead:EntityRef,tags:&[String],slot:
 }
 const CORE_DEFENDER_TYPE:&str="wither_storm:bowels_defender";
 static CORE_DEFENSE_WARN:LazyLock<Mutex<HashMap<u32,(u8,u64,logic::DefenseAim)>>>=LazyLock::new(||Mutex::new(HashMap::new()));
+const CORE_DEFENDER_PART_TYPE:&str="wither_storm:bowels_defender_segment";
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct DefenderLink{root:u32,root_uuid:u128,owner:u128}
+static CORE_DEFENSE_ROOTS:LazyLock<Mutex<HashMap<u32,DefenderLink>>>=LazyLock::new(||Mutex::new(HashMap::new()));
+static CORE_DEFENSE_PARTS:LazyLock<Mutex<HashMap<u32,DefenderLink>>>=LazyLock::new(||Mutex::new(HashMap::new()));
+type DefenderHitKey=(u32,u128,u128,i32,String);
+static CORE_DEFENSE_HITS:LazyLock<Mutex<HashMap<DefenderHitKey,logic::DefenderHit>>>=LazyLock::new(||Mutex::new(HashMap::new()));
+static CORE_DEFENSE_FORWARDING:LazyLock<Mutex<Option<u32>>>=LazyLock::new(||Mutex::new(None));
+fn defense_part(tags:&[String])->Option<(u128,usize)>{tags.iter().find_map(|s|logic::parse_defender_part_tag(s))}
+fn defender_link(host:&mut dyn ServerHost,e:EntityRef,owner:u128)->Option<DefenderLink>{
+    let root_uuid=e.uuid(host)?;
+    if root_uuid==0||e.is_alive(host)!=Some(true)||!e.kind(host).is_some_and(|k|k.id(host)==CORE_DEFENDER_TYPE){return None}
+    Some(DefenderLink{root:e.id(),root_uuid,owner})
+}
+fn defender_forget_root(host:&mut dyn ServerHost,e:EntityRef){
+    lock(&CORE_DEFENSE_WARN).remove(&e.id());
+    lock(&CORE_DEFENSE_ROOTS).remove(&e.id());
+    let Some(uuid)=e.uuid(host)else{return};
+    let parts:Vec<_>={
+        let mut map=lock(&CORE_DEFENSE_PARTS);
+        let ids=map.iter().filter(|(_,l)|l.root_uuid==uuid).map(|(&id,_)|id).collect::<Vec<_>>();
+        for id in &ids{map.remove(id);}ids
+    };
+    for id in parts{
+        if let Some(part)=host.entity(id){
+            if part.tags(host).as_ref().and_then(|t|defense_part(t)).is_some_and(|(root,_)|root==uuid){let _=part.discard(host);}
+        }
+    }
+    lock(&CORE_DEFENSE_HITS).retain(|(_,root,_,_,_),_|*root!=uuid);
+}
+fn defender_anchor(host:&mut dyn ServerHost,e:EntityRef,arena:Arena)->Option<[f64;3]>{
+    let tags=e.tags(host)?;
+    let current=e.position(host)?;
+    let prior=tags.iter().find_map(|t|{
+        let mut v=t.strip_prefix("ws_def_anchor_")?.split('_');
+        let x=v.next()?.parse::<i32>().ok()?;let y=v.next()?.parse::<i32>().ok()?;let z=v.next()?.parse::<i32>().ok()?;
+        if v.next().is_some()||!(128..=136).contains(&y){return None}
+        let p=[x as f64+0.5,y as f64,z as f64+0.5];(arena_at(p)==arena).then_some(p)
+    });
+    let p=prior.unwrap_or(current);
+    if !p.iter().all(|v|v.is_finite())||arena_at(p)!=arena{return None}
+    if prior.is_none(){
+        // Old roots have no anchor; preserve their current position rather than moving them to another slot.
+        let x=p[0].floor() as i32;let y=p[1].round() as i32;let z=p[2].floor() as i32;
+        if (128..=136).contains(&y){
+            let tag=format!("ws_def_anchor_{x}_{y}_{z}");
+            if e.add_tag(host,&tag){return Some([x as f64+0.5,y as f64,z as f64+0.5])}
+        }
+    }
+    Some(p)
+}
+fn create_defender_part(host:&mut dyn ServerHost,level:LevelRef,link:DefenderLink,index:usize,pos:[f64;3])->Option<EntityRef>{
+    let mut nbt=Compound::new();
+    nbt.insert("Tags".into(),Tag::List(vec![Tag::String(logic::core_owner_tag(link.owner).as_str().into()),Tag::String(logic::defender_part_tag(link.root_uuid,index).as_str().into())]));
+    nbt.insert("NoAI".into(),Tag::Byte(1));nbt.insert("NoGravity".into(),Tag::Byte(1));
+    nbt.insert("Silent".into(),Tag::Byte(1));nbt.insert("PersistenceRequired".into(),Tag::Byte(1));
+    nbt.insert("DeathLootTable".into(),Tag::String("minecraft:empty".into()));
+    let id=host.summon(level.dimension_id(),CORE_DEFENDER_PART_TYPE,pos,nbt)?;
+    let e=host.entity(id)?;
+    // Do not set Invulnerable: the native incoming damage hook must see real hits.
+    let _=e.set_invisible(host,true);let _=e.set_no_physics(host,true);let _=e.set_no_gravity(host,true);
+    Some(e)
+}
+fn sync_defender_parts(host:&mut dyn ServerHost,level:LevelRef,link:DefenderLink,root:EntityRef,center:[f64;3],yaw:f32,pitch:f32,parts:&mut HashMap<(u128,usize),EntityRef>){
+    let positions=logic::defender_part_centers(center,yaw,pitch);
+    for (i,pos) in positions.into_iter().enumerate(){
+        let existing=parts.remove(&(link.root_uuid,i));
+        let block=pos.map(|v|v.floor() as i32);
+        let eye=[center[0],center[1]+0.6,center[2]];
+        let mid=[pos[0],pos[1]+logic::DEFENDER_PART_HEIGHT*0.5,pos[2]];
+        let visible=level.is_loaded(host,block)&&level.clip(host,eye,mid,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border);
+        if !visible{
+            if let Some(e)=existing{lock(&CORE_DEFENSE_PARTS).remove(&e.id());let _=e.discard(host);}
+            continue
+        }
+        let Some(e)=existing.filter(|p|p.is_alive(host)==Some(true)).or_else(||create_defender_part(host,level,link,i,pos))else{continue};
+        let _=e.set_no_physics(host,true);let _=e.set_invisible(host,true);
+        let _=e.set_velocity(host,[0.;3]);
+        if !e.position(host).is_some_and(|old|logic::in_range(old,pos,0.04))&&!e.teleport_to(host,pos,None){
+            lock(&CORE_DEFENSE_PARTS).remove(&e.id());let _=e.discard(host);continue
+        }
+        if e.id()!=root.id(){lock(&CORE_DEFENSE_PARTS).insert(e.id(),link);}
+    }
+}
+fn defender_record_damage(link:DefenderLink,source:&HurtSource<'_>,amount:f32,root_hit:bool){
+    // Environmental damage on an invisible collision helper must never damage its parent.
+    if source.direct==0&&source.causing==0{return}
+    if !amount.is_finite()||amount<=0.{return}
+    let source_id=if source.direct!=0{source.direct}else{source.causing};
+    let key=(link.root,link.root_uuid,link.owner,source_id,source.damage_type.to_string());
+    let mut hits=lock(&CORE_DEFENSE_HITS);
+    if hits.len()>=256&&!hits.contains_key(&key){return}
+    hits.entry(key).or_default().record(amount,source.direct,source.causing,root_hit);
+}
+fn flush_defender_damage(host:&mut dyn ServerHost){
+    let mut hits:Vec<_>=std::mem::take(&mut *lock(&CORE_DEFENSE_HITS)).into_iter().collect();
+    hits.sort_by(|(a,x),(b,y)|a.0.cmp(&b.0).then_with(||y.amount.total_cmp(&x.amount)).then_with(||a.cmp(b)));
+    for ((root,uuid,owner,_,kind),hit) in hits{
+        let Some(amount)=hit.forwarded()else{continue};
+        let Some(e)=host.entity(root)else{continue};
+        if defender_link(host,e,owner)!=Some(DefenderLink{root,root_uuid:uuid,owner})
+            ||!e.tags(host).is_some_and(|t|core_owner_uuid(&t)==Some(owner)&&defense_slot(&t).is_some())
+            ||!e.level(host).is_some_and(|l|l.dimension_id()==BOWELS_DIM){continue}
+        let direct=(hit.direct!=0).then(||host.entity(hit.direct as u32)).flatten();
+        let causing=(hit.causing!=0).then(||host.entity(hit.causing as u32)).flatten();
+        *lock(&CORE_DEFENSE_FORWARDING)=Some(root);
+        let _=e.hurt(host,&kind,amount,direct,causing);
+        *lock(&CORE_DEFENSE_FORWARDING)=None;
+    }
+}
+fn prune_defender_parts(host:&mut dyn ServerHost){
+    // Once per second only: recycle stale runtime IDs and loaded helpers left by an unload/death.
+    let Some(level)=host.level(BOWELS_DIM)else{return};
+    let Some(ents)=level.all_entities(host)else{return};
+    let mut roots=HashMap::new();let mut root_ids=std::collections::HashSet::new();
+    for e in &ents{
+        if e.kind(host).is_some_and(|k|k.id(host)==CORE_DEFENDER_TYPE)&&e.is_alive(host)==Some(true){
+            if let (Some(uuid),Some(tags))=(e.uuid(host),e.tags(host)){
+                if let Some(owner)=core_owner_uuid(&tags){if defense_slot(&tags).is_some(){roots.insert(uuid,owner);root_ids.insert(e.id());}}
+            }
+        }
+    }
+    let mut part_ids=std::collections::HashSet::new();
+    for e in ents{
+        if !e.kind(host).is_some_and(|k|k.id(host)==CORE_DEFENDER_PART_TYPE){continue}
+        let valid=e.tags(host).is_some_and(|t|defense_part(&t).is_some_and(|(root,_)|roots.get(&root).copied()==core_owner_uuid(&t)&&roots.contains_key(&root)));
+        if !valid{lock(&CORE_DEFENSE_PARTS).remove(&e.id());let _=e.discard(host);}else{part_ids.insert(e.id());}
+    }
+    lock(&CORE_DEFENSE_ROOTS).retain(|id,l|root_ids.contains(id)&&roots.get(&l.root_uuid)==Some(&l.owner));
+    lock(&CORE_DEFENSE_PARTS).retain(|id,l|part_ids.contains(id)&&roots.get(&l.root_uuid)==Some(&l.owner));
+    lock(&CORE_DEFENSE_WARN).retain(|id,_|root_ids.contains(id));
+}
 fn defense_slot(tags:&[String])->Option<(u8,u8)>{
     tags.iter().find_map(|t|{
         let (w,s)=t.strip_prefix("ws_defense_")?.split_once('_')?;
@@ -3737,12 +3884,13 @@ fn spawn_core_defender(host:&mut dyn ServerHost,level:LevelRef,owner:&str,base:[
     let id=host.summon(level.dimension_id(),CORE_DEFENDER_TYPE,pos,nbt)?;
     let e=host.entity(id)?;
     lock(&CORE_DEFENSE_WARN).remove(&id);
+    let _=e.add_tag(host,&format!("ws_def_anchor_{}_{}_{}",pos[0].floor() as i32,pos[1].round() as i32,pos[2].floor() as i32));
     let hp=if wave==1{16.0}else{24.0};
     if let Some(l)=host.living(e){let _=l.set_attribute_base(host,"minecraft:max_health",hp as f64);let _=l.set_health(host,hp);}
     Some(e)
 }
 fn core_defense_death(host:&mut dyn ServerHost,dead:EntityRef,tags:&[String],wave:u8,slot:u8){
-    lock(&CORE_DEFENSE_WARN).remove(&dead.id());
+    defender_forget_root(host,dead);
     let Some(uuid)=core_owner_uuid(tags)else{return};
     let owner=logic::core_owner_tag(uuid);
     let Some(level)=dead.level(host)else{return};
@@ -3758,65 +3906,88 @@ fn core_defense_death(host:&mut dyn ServerHost,dead:EntityRef,tags:&[String],wav
     }
 }
 fn tick_core_defense(host:&mut dyn ServerHost,level:LevelRef,core:EntityRef,f:CoreFight,now:u64,owner:&str){
-    // Reconcile the two independent attack entities on a bounded interval. Attack timing is
-    // offset by slot so the warnings do not overlap. Removal never counts as a defeat.
+    // Reconcile actual saved entities every five ticks. Only an actual root death sets a defeat bit.
     if now%5!=0{return}
-    let Some(cp)=core.position(host)else{return};
-    let base=arena_pos(CORE_BASE,arena_at(cp));
+    let Some(owner_uuid)=owner.strip_prefix("ws_core_owner_").and_then(|s|u128::from_str_radix(s,16).ok())else{return};
+    let Some(cp)=core.position(host)else{return};let arena=arena_at(cp);
+    let base=arena_pos(CORE_BASE,arena);
     let Some(ents)=level.all_entities(host)else{return};
-    let mut slots=[None;2];
+    lock(&CORE_DEFENSE_ROOTS).retain(|_,l|l.owner!=owner_uuid);
+    lock(&CORE_DEFENSE_PARTS).retain(|_,l|l.owner!=owner_uuid);
+    let mut slots=[None;2];let mut parts=HashMap::new();
     for e in ents{
         let Some(t)=e.tags(host)else{continue};
         if !t.iter().any(|v|v==owner){continue}
+        let kind=e.kind(host).map(|k|k.id(host)).unwrap_or_default();
+        if kind==CORE_DEFENDER_PART_TYPE{
+            if let Some(key)=defense_part(&t){if !parts.contains_key(&key)&&e.is_alive(host)==Some(true){parts.insert(key,e);continue}}
+            let _=e.discard(host);continue
+        }
+        if kind!=CORE_DEFENDER_TYPE{continue}
         let Some((wave,slot))=defense_slot(&t)else{continue};
-        if f.ready||wave!=f.wave||f.defense_defeated(slot)||slots[slot as usize].is_some(){
-            lock(&CORE_DEFENSE_WARN).remove(&e.id());let _=e.discard(host);continue
+        if f.ready||wave!=f.wave||f.defense_defeated(slot)||slots[slot as usize].is_some()||e.is_alive(host)!=Some(true){
+            defender_forget_root(host,e);let _=e.discard(host);continue
         }
         slots[slot as usize]=Some(e);
     }
-    if f.ready||!(1..=2).contains(&f.wave){return}
-    for slot in 0..2u8{
-        if f.defense_defeated(slot){continue}
-        let Some(e)=slots[slot as usize].or_else(||spawn_core_defender(host,level,owner,base,f.wave,slot))else{continue};
-        let Some(center)=e.position(host)else{continue};
-        let phase=logic::core_defense_pulse(f.wave,false,now+slot as u64*40);
-        if phase==1{
-            lock(&CORE_DEFENSE_WARN).remove(&e.id());
-            let Some((_,target))=sym_nearest_player(host,level,center,10.)else{continue};
-            let Some(aim)=logic::defense_aim(center,target,f.wave)else{continue};
-            let yaw=(-aim.dir[0]).atan2(aim.dir[1]).to_degrees() as f32;
-            let _=e.set_rotation(host,yaw,-25.);
-            lock(&CORE_DEFENSE_WARN).insert(e.id(),(f.wave,now,aim));
-            if f.wave==1{
-                for i in 1..=7{let mut pos=aim.point(i as f64);pos[1]+=0.2;send_particles(host,level,0,pos,[0.3,0.1,0.3],0.02,4);}
-            }else{
-                for i in 0..12{let a=i as f64*std::f64::consts::TAU/12.;let mut pos=aim.point(aim.distance);pos[0]+=a.cos()*2.8;pos[1]+=0.2;pos[2]+=a.sin()*2.8;send_particles(host,level,0,pos,[0.12,0.1,0.12],0.02,3);}
-            }
-            play_sound(host,level,"wither_storm:tentacle_spike_stab",center,1.2,0.65);
-        }else if phase==2{
-            let Some((wave,at,aim))=lock(&CORE_DEFENSE_WARN).remove(&e.id())else{continue};
-            if wave!=f.wave||at!=now.saturating_sub(15)||!logic::in_range(center,aim.center,0.2){continue}
-            let yaw=(-aim.dir[0]).atan2(aim.dir[1]).to_degrees() as f32;
-            let _=e.set_rotation(host,yaw,65.);
-            for p in level.online_players(host).unwrap_or_default(){
-                if !sym_player_eligible(host,p,level){continue}
-                let en=p.entity();let Some(pos)=en.position(host)else{continue};
-                if let Some(v)=aim.push(pos){
-                    let from=[center[0],center[1]+1.,center[2]];let to=[pos[0],pos[1]+0.8,pos[2]];
-                    if !level.clip(host,from,to,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border){continue}
-                    let _=en.set_velocity(host,v);
-                    let _=en.hurt(host,"minecraft:magic",if f.wave==1{2.0}else{4.0},Some(e),Some(e));
-                    send_particles(host,level,1,pos,[0.4,0.7,0.4],0.15,12);
+    if !f.ready&&(1..=2).contains(&f.wave){
+        for slot in 0..2u8{
+            if f.defense_defeated(slot){continue}
+            let Some(e)=slots[slot as usize].or_else(||spawn_core_defender(host,level,owner,base,f.wave,slot))else{continue};
+            let Some(link)=defender_link(host,e,owner_uuid)else{continue};
+            let Some(center)=defender_anchor(host,e,arena)else{continue};
+            let _=e.set_velocity(host,[0.;3]);
+            if !e.position(host).is_some_and(|p|logic::in_range(p,center,0.05))&&!e.teleport_to(host,center,None){continue}
+            lock(&CORE_DEFENSE_ROOTS).insert(e.id(),link);
+            let phase=logic::core_defense_pulse(f.wave,false,now+slot as u64*40);
+            if phase==1{
+                lock(&CORE_DEFENSE_WARN).remove(&e.id());
+                if let Some(aim)=sym_nearest_player(host,level,center,10.).and_then(|(_,target)|logic::defense_aim(center,target,f.wave)){
+                    lock(&CORE_DEFENSE_WARN).insert(e.id(),(f.wave,now,aim));
+                    play_sound(host,level,"wither_storm:tentacle_spike_stab",center,1.2,0.65);
                 }
             }
-        }else{
-            let pending=lock(&CORE_DEFENSE_WARN).get(&e.id()).is_some_and(|(w,t,_)|*w==f.wave&&now.saturating_sub(*t)<=15);
-            if !pending{
-                lock(&CORE_DEFENSE_WARN).remove(&e.id());
-                if let Some([yaw,pitch])=e.rotation(host){if pitch.abs()>0.1{let _=e.set_rotation(host,yaw,0.);}}
+            let mut yaw=e.rotation(host).map(|r|r[0]).unwrap_or(0.);
+            let mut pitch=0.;
+            let motion=lock(&CORE_DEFENSE_WARN).get(&e.id()).copied();
+            if let Some((wave,at,aim))=motion{
+                let elapsed=now.saturating_sub(at);
+                if wave!=f.wave||elapsed>=25||!logic::in_range(center,aim.center,0.2){
+                    lock(&CORE_DEFENSE_WARN).remove(&e.id());
+                }else{
+                    yaw=(-aim.dir[0]).atan2(aim.dir[1]).to_degrees() as f32;
+                    pitch=logic::defender_pose_pitch(elapsed,aim.distance);
+                    if elapsed<15{
+                        if f.wave==1{
+                            for i in 1..=7{let mut pos=aim.point(i as f64);pos[1]+=0.2;send_particles(host,level,0,pos,[0.3,0.1,0.3],0.02,3);}
+                        }else{
+                            for i in 0..12{let a=i as f64*std::f64::consts::TAU/12.;let mut pos=aim.point(aim.distance);pos[0]+=a.cos()*2.8;pos[1]+=0.2;pos[2]+=a.sin()*2.8;send_particles(host,level,0,pos,[0.12,0.1,0.12],0.02,2);}
+                        }
+                    }else if phase==2&&elapsed==15{
+                        let mut impact=aim.point(aim.distance);impact[1]+=0.7;
+                        play_sound(host,level,"wither_storm:tentacle_spike_stab",impact,1.5,0.9);
+                        send_particles(host,level,1,impact,[0.65,0.5,0.65],0.18,14);
+                        for p in level.online_players(host).unwrap_or_default(){
+                            if !sym_player_eligible(host,p,level){continue}
+                            let en=p.entity();let Some(pos)=en.position(host)else{continue};
+                            if let Some(v)=aim.push(pos){
+                                if f.wave==1&&!en.bounding_box(host).is_some_and(|bb|logic::defender_parts_intersect(logic::defender_part_centers(center,yaw,pitch),bb)){continue}
+                                let from=[center[0],center[1]+1.,center[2]];let to=[pos[0],pos[1]+0.8,pos[2]];
+                                if !level.clip(host,from,to,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border){continue}
+                                let _=en.set_velocity(host,v);
+                                let _=en.hurt(host,"minecraft:magic",if f.wave==1{2.0}else{4.0},Some(e),Some(e));
+                                send_particles(host,level,1,pos,[0.4,0.7,0.4],0.15,12);
+                            }
+                        }
+                    }
+                }
             }
+            if !e.rotation(host).is_some_and(|r|(r[0]-yaw).abs()<0.1&&(r[1]-pitch).abs()<0.1){let _=e.set_rotation(host,yaw,pitch);}
+            sync_defender_parts(host,level,link,e,center,yaw,pitch,&mut parts);
         }
     }
+    // Remaining helpers belong to dead, outdated, or unloaded roots; they never advance a wave.
+    for (_,part) in parts{lock(&CORE_DEFENSE_PARTS).remove(&part.id());let _=part.discard(host);}
 }
 fn tick_core_fight(host: &mut dyn ServerHost, storm_id: u32, core_id: u32) {
     let Some(core)=host.entity(core_id) else{return}; // unloaded is not dead
@@ -4570,6 +4741,7 @@ impl Hooks for WitherStormMod {
             if let Some(e)=id.and_then(|id|host.entity(id)){save_core_fight(host,e,f);}
         }
         lock(&CORE_DEFENSE_WARN).clear();
+        lock(&CORE_DEFENSE_PARTS).clear();lock(&CORE_DEFENSE_ROOTS).clear();lock(&CORE_DEFENSE_HITS).clear();*lock(&CORE_DEFENSE_FORWARDING)=None;
         bowels_release_holds(host);lock(&BOWELS_PEARL_PATHS).clear();lock(&BOWELS_PEARLS).clear();lock(&BOWELS_RETURN).clear();lock(&BOWELS_RELEASED).clear();
         lock(&BOWELS_PLANS).clear();lock(&PODIUM_READY).clear();
         lock(&SUM_NEXT_CHECK).clear();
@@ -4935,6 +5107,7 @@ impl Hooks for WitherStormMod {
             .renderers
             .register("wither_storm:withered_symbiont".into(), std::sync::Arc::new(SymbiontRenderer));
         event.renderers.register(CORE_DEFENDER_TYPE.into(),std::sync::Arc::new(BowelsDefenderRenderer));
+        event.renderers.register(CORE_DEFENDER_PART_TYPE.into(),std::sync::Arc::new(BowelsDefenderPartRenderer));
     }
 
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
@@ -5191,6 +5364,29 @@ impl Hooks for WitherStormMod {
         Flow::Continue
     }
 
+    fn living_incoming_damage(&self,_level:&mut dyn LevelRandomHost,event:&mut LivingIncomingDamageEvent<'_>)->Flow{
+        let id=event.entity as u32;
+        if event.kind==CORE_DEFENDER_PART_TYPE{
+            if let Some(link)=lock(&CORE_DEFENSE_PARTS).get(&id).copied(){
+                defender_record_damage(link,event.source,event.container.new_damage(),false);
+            }
+            // Unbound helpers never have their own combat health or die in place of a root.
+            return Flow::Cancel
+        }
+        if event.kind==CORE_DEFENDER_TYPE&&*lock(&CORE_DEFENSE_FORWARDING)!=Some(id){
+            if let Some(link)=lock(&CORE_DEFENSE_ROOTS).get(&id).copied(){
+                defender_record_damage(link,event.source,event.container.new_damage(),true);
+            }
+        }
+        Flow::Continue
+    }
+    fn living_knockback(&self,_level:&mut dyn LevelRandomHost,event:&mut LivingKnockbackEvent<'_>)->Flow{
+        if matches!(event.kind,CORE_DEFENDER_TYPE|CORE_DEFENDER_PART_TYPE){Flow::Cancel}else{Flow::Continue}
+    }
+    fn living_experience_drop(&self,_host:&mut dyn ServerHost,event:&mut LivingExperienceDropEvent<'_>)->Flow{
+        if event.kind==CORE_DEFENDER_PART_TYPE{Flow::Cancel}else{Flow::Continue}
+    }
+
     fn living_damage_pre(&self, _level: &mut dyn LevelRandomHost, event: &mut LivingDamagePreEvent<'_>) {
         let id = event.entity as u32;
         let dmg_type = event.source.damage_type;
@@ -5285,6 +5481,7 @@ impl Hooks for WitherStormMod {
         // 腹腔命令方块核心被摧毁：解除本体无敌并触发拆解/崩解/撕裂死亡过场。
         if let Some(dead_ent) = host.entity(event.entity) {
             if let Some(tags) = dead_ent.tags(host) {
+                if defense_part(&tags).is_some(){lock(&CORE_DEFENSE_PARTS).remove(&dead_ent.id());return Flow::Continue;}
                 if let Some((wave,slot))=defense_slot(&tags){core_defense_death(host,dead_ent,&tags,wave,slot);return Flow::Continue;}
                 if let Some(slot)=core_guard_slot(&tags){
                     core_guard_death(host,dead_ent,&tags,slot);
@@ -5365,7 +5562,8 @@ impl Hooks for WitherStormMod {
                                 if e.id()==dead_ent.id(){continue}
                                 let Some(t)=e.tags(host) else{continue};
                                 if !t.iter().any(|v|v==&owner){continue}
-                                if t.iter().any(|v|v=="ws_core_visual")||core_guard_slot(&t).is_some()||defense_slot(&t).is_some(){lock(&CORE_DEFENSE_WARN).remove(&e.id());let _=e.discard(host);}
+                                if defense_slot(&t).is_some(){defender_forget_root(host,e);let _=e.discard(host);}
+                                else if t.iter().any(|v|v=="ws_core_visual")||core_guard_slot(&t).is_some()||defense_part(&t).is_some(){lock(&CORE_DEFENSE_PARTS).remove(&e.id());let _=e.discard(host);}
                                 else if t.iter().any(|v|v=="ws_core_mob"||v=="ws_symbiont"){let _=e.hurt(host,"minecraft:out_of_world",100000.0,None,None);}
                             }
                         }
@@ -5447,6 +5645,8 @@ impl Hooks for WitherStormMod {
         };
         { let mut d = lock(&DIAG); if d.first_server_tick.is_none() { d.first_server_tick = Some(now); } }
         if now % 4 == 0 && !lock(&STORMS).is_empty() { refresh_held_items(host); }
+        flush_defender_damage(host);
+        if now%20==0{prune_defender_parts(host);}
         process_altar_cleanup(host);
         if now%5==0 {bowels_update_holds(host);}
         bowels_ensure(host);
@@ -6990,7 +7190,7 @@ fn tick_sickness(host:&mut dyn ServerHost,now:u64){
                 }
                 continue
             }
-            if logic::sickness_immune(&kind.id(host))||core_guard_slot(&tags).is_some()||defense_slot(&tags).is_some()||tags.iter().any(|t|matches!(t.as_str(),"ws_core"|"ws_minion"|"ws_symbiont"|"wither_storm")){continue}
+            if logic::sickness_immune(&kind.id(host))||core_guard_slot(&tags).is_some()||defense_slot(&tags).is_some()||defense_part(&tags).is_some()||tags.iter().any(|t|matches!(t.as_str(),"ws_core"|"ws_minion"|"ws_symbiont"|"wither_storm")){continue}
             let previous=mob_sickness(&tags);
             let inside=near(level.dimension_id(),pos);
             let legacy=tags.iter().any(|t|t=="ws_infected");

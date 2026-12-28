@@ -1,0 +1,77 @@
+1.64.24-preview local validation (2026-12-28 CST)
+warning: `wither_storm` (lib) generated 31 warnings (run `cargo fix --lib -p wither_storm` to apply 10 suggestions)
+    Finished `horizon-wasm` profile [optimized] target(s) in 3m 42s
+Built ./target/horizon-mod/wither_storm.hmod
+error[E0308]: mismatched types
+    --> wither_storm/src/lib.rs:3746:26
+     |
+3746 |     let root_uuid=e.uuid(host)?;
+     |                     ---- ^^^^ types differ in mutability
+     |                     |
+     |                     arguments to this method are incorrect
+     |
+     = note: expected mutable reference `&mut dyn mod_api::ServerHost`
+                        found reference `&dyn mod_api::ServerHost`
+note: method defined here
+Corrected SDK EntityRef::uuid to accept mutable ServerHost.
+warning: `wither_storm` (lib) generated 31 warnings (run `cargo fix --lib -p wither_storm` to apply 10 suggestions)
+    Finished `horizon-wasm` profile [optimized] target(s) in 13.93s
+Built ./target/horizon-mod/wither_storm.hmod
+
+running 38 tests
+test tests::arena_queue_rotates_unloaded_entries_and_retains_done_state ... ok
+test tests::a_sync_packet_extends_lifetime ... ok
+test tests::bomb_is_required_to_cross_phase_five_point_five ... ok
+test tests::bomb_does_not_damage_far_away_storm ... ok
+test tests::beam_uses_entire_axis_and_respects_obstruction ... ok
+test tests::bowels_entry_and_return_owner_grace ... ok
+test tests::arena_layout_is_stable_and_legacy_safe ... ok
+test tests::core_fight_starts_only_on_health_thresholds ... ok
+test tests::core_guard_checkpoint_and_legacy_migration ... ok
+test tests::core_lift_and_guard_ring ... ok
+test tests::damage_windows_increase_and_alternate ... ok
+test tests::defender_curve_tracks_warning_strike_and_recovery ... ok
+test tests::defender_damage_routes_once_per_source ... ok
+test tests::defender_part_tags_identify_exact_parent_and_index ... ok
+test tests::defender_sweep_uses_segment_boxes_not_empty_space ... ok
+test tests::defense_mask_persists_without_replaying_old_waves ... ok
+test tests::defense_strike_is_fixed_and_dodgeable ... ok
+test tests::defensive_pulses_and_knockback ... ok
+test tests::dismantled_form_descends_without_overshooting_or_rising ... ok
+test tests::fragment_identity_distinguishes_groups_and_roles ... ok
+test tests::fragment_motion_is_bounded_and_seeks_own_side ... ok
+test tests::fragment_spawn_offsets_are_opposed ... ok
+test tests::fuse_checkpoint_round_trip_and_pulses_accelerate ... ok
+test tests::fuse_runs_for_exact_ticks_and_never_underflows ... ok
+test tests::inventory_timer_initializes_and_reaches_ejection_boundary ... ok
+test tests::dismantled_form_can_resume_after_grace_or_timeout ... ok
+test tests::pearl_charge_duration_respects_quick_charge ... ok
+test tests::pearl_vector_and_swept_entry ... ok
+test tests::pull_velocity_does_not_overshoot ... ok
+test tests::safe_repair_dedup_and_air_only ... ok
+test tests::sickness_exposure_incubation_and_health_loss ... ok
+test tests::sickness_round_trip_cure_and_immunity ... ok
+test tests::sickness_range_ignores_height_and_excludes_immune_mobs ... ok
+test tests::startup_resumes_from_saved_health ... ok
+test tests::sym_checkpoint_round_trip_and_reject_invalid ... ok
+test tests::sym_transition_and_owner_isolation ... ok
+test tests::ticket_chunks_bounds ... ok
+test tests::layout_two_varies_but_keeps_entry_and_core_clear ... ok
+
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+010df0acad5ddaa9e4cb27e6261e1a10c2e7d14c7fb518c0bef30cf818aa2a07  repo-wither/src/lib.rs
+ae4cc826a7087ddfc33b2f469570f9cfb843ccaee0c287e9cffe6ac9fc9ad895  repo-wither/src/logic.rs
+010df0acad5ddaa9e4cb27e6261e1a10c2e7d14c7fb518c0bef30cf818aa2a07  nclr-sdk/mods/wither_storm/target/horizon-mod/group/wither_storm/src/lib.rs
+ae4cc826a7087ddfc33b2f469570f9cfb843ccaee0c287e9cffe6ac9fc9ad895  nclr-sdk/mods/wither_storm/target/horizon-mod/group/wither_storm/src/logic.rs
+ZIP CRC: PASS; entries: 927 ; resources: 915 identical; modified: 1 ; added: 1
+Manifest ID/API/side/capabilities/memory: PASS; version: 1.64.24-preview
+WASM SHA-512: PASS 7023d86ab1b173eeac3a98bbe6e8eb5daa7d4dd7179ecff6d9425ae5c6785aeaf0c9653d3ff42a23d7300c6ae3e60aa922b2aafca1a816628fa96db60ffd4c77
+WASM bytes: 19599149
+WASM toolchain: 1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67
+HMOD SHA-256: 2d7da6a6a92e4f72ba853ea7673f49f060d3236db1a987e5d04d7068b1bd7da9
+Node WebAssembly.validate: PASS; previous horizon exports retained: 4 ; env.memory: PASS
+{"ok":true,"report":{"api":"0.2","capabilities":["registries"],"game":null,"id":"wither_storm","kind":"mod","requires":[],"sha256":"2d7da6a6a92e4f72ba853ea7673f49f060d3236db1a987e5d04d7068b1bd7da9","side":"both","signed":false,"size":16269751,"version":"1.64.24-preview","wasm":true}}
+Verified entity definition: bowels_defender 1.15 1.25
+Verified entity definition: bowels_defender_segment 1.5 1.35
+Real NCLR game / iOS runtime: NOT RUN

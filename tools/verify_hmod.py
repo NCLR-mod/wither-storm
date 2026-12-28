@@ -18,6 +18,7 @@ def main():
     parser.add_argument("--version", required=True)
     parser.add_argument("--wasm-out", type=Path)
     parser.add_argument("--allow-added-resource", action="append", default=[])
+    parser.add_argument("--allow-modified-resource", action="append", default=[])
     args = parser.parse_args()
     with zipfile.ZipFile(args.previous) as old, zipfile.ZipFile(args.candidate) as new:
         assert new.testzip() is None, "corrupt ZIP entry"
@@ -28,7 +29,9 @@ def main():
             assert a[key] == b[key], f"manifest changed: {key}"
         assert b["version"] == args.version, "unexpected version"
         prior, current = resources(old), resources(new)
-        assert all(current.get(k) == v for k,v in prior.items()), "resource regression"
+        assert set(prior) <= set(current), "missing existing resource"
+        changed={k for k,v in prior.items() if current[k]!=v}
+        assert changed==set(args.allow_modified_resource), f"unexpected resource changes: {changed}"
         added=set(current)-set(prior)
         assert added==set(args.allow_added_resource), f"unexpected resource additions: {added}"
         wasm = new.read("mod.wasm")
@@ -36,7 +39,7 @@ def main():
         assert wasm != old.read("mod.wasm"), "WASM did not change"
         sha512 = hashlib.sha512(wasm).hexdigest()
         assert b["wasm"]["sha512"] == sha512, "manifest WASM hash mismatch"
-        print("ZIP CRC: PASS; entries:", len(new.namelist()), "; resources:", len(prior), "identical; added:", len(added))
+        print("ZIP CRC: PASS; entries:", len(new.namelist()), "; resources:", len(prior)-len(changed), "identical; modified:", len(changed), "; added:", len(added))
         print("Manifest ID/API/side/capabilities/memory: PASS; version:", b["version"])
         print("WASM SHA-512: PASS", sha512)
         print("WASM bytes:", len(wasm))

@@ -169,6 +169,72 @@ impl DefenseAim{
     }
 }
 
+/// The same six-joint curve supplies the drawing endpoints and the centres of the
+/// server-side touchable segments. Forward coordinates are relative to entity yaw.
+pub const DEFENDER_SEGMENTS:usize=6;
+pub const DEFENDER_PART_HEIGHT:f64=1.35;
+pub fn defender_strike_pitch(distance:f64)->f32{
+    (20.+distance.clamp(0.,7.)/7.*45.) as f32
+}
+pub fn defender_pose_pitch(elapsed:u64,distance:f64)->f32{
+    match elapsed{
+        0..=14=>-25.*((elapsed+4) as f32/12.).min(1.),
+        15..=24=>defender_strike_pitch(distance)*(25-elapsed) as f32/10.,
+        _=>0.,
+    }
+}
+pub fn defender_curve(pitch:f32)->[[f64;2];DEFENDER_SEGMENTS+1]{
+    let p=if pitch.is_finite(){pitch.clamp(-25.,65.) as f64}else{0.};
+    let (control,end)=if p<0.{
+        let q=-p/25.;([-0.65*q,1.8],[-1.25*q,3.5+0.5*q])
+    }else{
+        let f=((p-20.)/45.).clamp(0.,1.);let bend=(p/20.).clamp(0.,1.);
+        let reach=7.*f;
+        ([0.55*reach,1.8*(1.-bend)+0.5*bend+2.*f],[reach,3.5-2.7*bend])
+    };
+    let times=[0.,1./6.,1./3.,0.5,2./3.,5./6.,1.];
+    times.map(|t|{
+        let u=1.-t;
+        [2.*u*t*control[0]+t*t*end[0],0.15+2.*u*t*control[1]+t*t*end[1]]
+    })
+}
+pub fn defender_part_centers(origin:[f64;3],yaw:f32,pitch:f32)->[[f64;3];DEFENDER_SEGMENTS]{
+    let curve=defender_curve(pitch);let angle=(yaw as f64).to_radians();
+    std::array::from_fn(|i|{
+        let forward=(curve[i][0]+curve[i+1][0])*0.5;
+        let height=(curve[i][1]+curve[i+1][1])*0.5;
+        [origin[0]-angle.sin()*forward,origin[1]+(height-DEFENDER_PART_HEIGHT*0.5).max(0.),origin[2]+angle.cos()*forward]
+    })
+}
+/// The outgoing sweep intersects the same approximated boxes the server uses for
+/// incoming hits; a player outside/above all of them cannot be hit by the sweep.
+pub fn defender_parts_intersect(centers:[[f64;3];DEFENDER_SEGMENTS],bounds:[[f64;3];2])->bool{
+    if !bounds.iter().flatten().all(|v|v.is_finite())||(0..3).any(|i|bounds[0][i]>bounds[1][i]){return false}
+    centers.iter().any(|c|{
+        let min=[c[0]-0.75,c[1],c[2]-0.75];let max=[c[0]+0.75,c[1]+DEFENDER_PART_HEIGHT,c[2]+0.75];
+        (0..3).all(|i|bounds[1][i]>=min[i]&&bounds[0][i]<=max[i])
+    })
+}
+/// A helper and the root can both be touched by the same sweep or explosion. Record
+/// the greatest segment damage, never the sum, and defer to a normal hit on the root.
+#[derive(Clone,Copy,Debug,Default,PartialEq)]
+pub struct DefenderHit{pub amount:f32,pub direct:i32,pub causing:i32,pub root_hit:bool}
+impl DefenderHit{
+    pub fn record(&mut self,amount:f32,direct:i32,causing:i32,root_hit:bool){
+        if !amount.is_finite()||amount<=0.{return}
+        self.root_hit|=root_hit;
+        if amount>self.amount{self.amount=amount;self.direct=direct;self.causing=causing;}
+    }
+    pub fn forwarded(self)->Option<f32>{(!self.root_hit&&self.amount>0.&&self.amount.is_finite()).then_some(self.amount)}
+}
+pub fn defender_part_tag(root:u128,index:usize)->String{format!("ws_defense_part_{root:032x}_{index}")}
+pub fn parse_defender_part_tag(tag:&str)->Option<(u128,usize)>{
+    let (uuid,index)=tag.strip_prefix("ws_defense_part_")?.split_once('_')?;
+    if uuid.len()!=32{return None}
+    let root=u128::from_str_radix(uuid,16).ok()?;let index=index.parse::<usize>().ok()?;
+    (root!=0&&index<DEFENDER_SEGMENTS).then_some((root,index))
+}
+
 /// Layout 1 is the old fixed arena; layout 2 is deterministic from the persisted grid slot.
 pub fn arena_column(arena:[i32;2],layout:u8,x:i32,z:i32)->Option<(f64,i32)>{
     let (rx,rz,phase)=if layout==2{
@@ -537,6 +603,43 @@ mod tests {
         assert_eq!(chunk_neighborhood([0,0]).len(),9);
         assert!(chunk_for_position([f64::NAN,0.,0.]).is_none());
         assert!(chunk_neighborhood([1_874_998,0]).iter().all(|p|valid_chunk(*p)));
+    }
+    #[test] fn defender_curve_tracks_warning_strike_and_recovery(){
+        let idle=defender_curve(0.);assert_eq!(idle[0],[0.,0.15]);assert!((idle[6][1]-3.65).abs()<1e-9);
+        let warning=defender_curve(defender_pose_pitch(10,7.));assert!(warning[6][0]< -1.);assert!(warning[6][1]>idle[6][1]);
+        for distance in [1.,3.5,7.]{
+            let hit=defender_curve(defender_pose_pitch(15,distance));assert!((hit[6][0]-distance).abs()<1e-5);assert!(hit[6][1]<1.);
+            assert!(defender_pose_pitch(20,distance)<defender_pose_pitch(15,distance));
+        }
+        assert_eq!(defender_pose_pitch(25,7.),0.);
+        let p=defender_part_centers([100.,128.,200.],90.,65.);
+        assert!(p[5][0]<94.&&p[5][2]-200.<1e-8);assert!(p.iter().all(|v|v[1]>=128.));
+        for pitch in [-25.,0.,20.,65.,f32::NAN]{
+            let c=defender_curve(pitch);
+            assert!(c.iter().flatten().all(|v|v.is_finite()));
+            assert!(c.windows(2).all(|p|(p[1][0]-p[0][0]).hypot(p[1][1]-p[0][1])<=1.5));
+        }
+    }
+    #[test] fn defender_sweep_uses_segment_boxes_not_empty_space(){
+        let p=defender_part_centers([0.;3],0.,65.);
+        assert!(defender_parts_intersect(p,[[-0.3,0.,4.7],[0.3,1.8,5.3]]));
+        assert!(!defender_parts_intersect(p,[[1.7,0.,4.7],[2.3,1.8,5.3]]));
+        assert!(!defender_parts_intersect(p,[[-0.3,4.,4.7],[0.3,5.8,5.3]]));
+        assert!(!defender_parts_intersect(p,[[0.,0.,0.],[f64::NAN,1.,1.]]));
+    }
+    #[test] fn defender_damage_routes_once_per_source(){
+        let mut hit=DefenderHit::default();hit.record(4.,5,6,false);hit.record(7.,5,6,false);
+        hit.record(3.,5,6,false);hit.record(f32::NAN,0,0,false);assert_eq!(hit.forwarded(),Some(7.));
+        hit.record(2.,5,6,true);assert_eq!(hit.forwarded(),None);
+        let mut second=DefenderHit::default();second.record(-1.,5,6,false);assert_eq!(second.forwarded(),None);
+        second.record(9.,5,6,true);second.record(10.,5,6,false);assert_eq!(second.forwarded(),None);
+    }
+    #[test] fn defender_part_tags_identify_exact_parent_and_index(){
+        let uuid=0x7fabc123456789def;
+        for i in 0..DEFENDER_SEGMENTS{assert_eq!(parse_defender_part_tag(&defender_part_tag(uuid,i)),Some((uuid,i)))}
+        assert_eq!(parse_defender_part_tag(&defender_part_tag(uuid,DEFENDER_SEGMENTS)),None);
+        assert_eq!(parse_defender_part_tag("ws_defense_1_0"),None);
+        assert_eq!(parse_defender_part_tag("ws_defense_part_1_0"),None);
     }
     #[test] fn pearl_charge_duration_respects_quick_charge(){
         assert_eq!([0,1,2,3,99].map(pearl_charge_ticks),[25,20,15,10,10]);

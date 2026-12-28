@@ -1,0 +1,16 @@
+{
+  "template": "minecraft:husk",
+  "width": 1.5,
+  "height": 1.35,
+  "eye_height": 0.65,
+  "shadow_radius": 0.0,
+  "fire_immune": true,
+  "allowed_in_peaceful": false,
+  "attributes": {
+    "minecraft:max_health": 24.0,
+    "minecraft:movement_speed": 0.0,
+    "minecraft:attack_damage": 0.0,
+    "minecraft:follow_range": 0.0,
+    "minecraft:knockback_resistance": 1.0
+  }
+}
