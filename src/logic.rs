@@ -37,29 +37,30 @@ pub fn core_wave_for_health(hp: f32) -> u8 {
 pub struct CoreCheckpoint {
     pub wave: u8, pub ticks: u16, pub spawned: u8,
     pub symbiote_spawned: bool, pub symbiote_defeated: bool, pub ready: bool,
-    pub defeated_guards: u8,
+    pub defeated_guards: u8, pub defeated_defenses:u8,
 }
 impl CoreCheckpoint {
     pub fn initial() -> Self { Self { ready:true, ..Self::default() } }
     pub fn begin(&mut self, target: u8) {
         if self.ready && target > self.wave && target <= 3 {
-            self.wave=target;self.ticks=0;self.spawned=0;self.ready=false;self.defeated_guards=0;
+            self.wave=target;self.ticks=0;self.spawned=0;self.ready=false;self.defeated_guards=0;self.defeated_defenses=0;
         }
     }
     pub fn encode(self)->String{
-        format!("{}_{}_{}_{}_{}_{}_{}",self.wave,self.ticks,self.spawned,self.symbiote_spawned as u8,self.symbiote_defeated as u8,self.ready as u8,self.defeated_guards)
+        format!("{}_{}_{}_{}_{}_{}_{}_{}",self.wave,self.ticks,self.spawned,self.symbiote_spawned as u8,self.symbiote_defeated as u8,self.ready as u8,self.defeated_guards,self.defeated_defenses)
     }
     pub fn decode(s:&str)->Option<Self>{
         let v:Vec<_>=s.split('_').collect();
-        if v.len()!=6&&v.len()!=7{return None}
+        if !(6..=8).contains(&v.len()){return None}
         let b=|s:&str|match s {"0"=>Some(false),"1"=>Some(true),_=>None};
         let c=Self{wave:v[0].parse().ok()?,ticks:v[1].parse().ok()?,spawned:v[2].parse().ok()?,
             symbiote_spawned:b(v[3])?,symbiote_defeated:b(v[4])?,ready:b(v[5])?,
             // Preserve a completed final wave from older saves without forcing a replay.
-            defeated_guards:if v.len()==7{v[6].parse().ok()?}else if v[0]=="3"&&v[5]=="1"{7}else{0}};
+            defeated_guards:if v.len()>=7{v[6].parse().ok()?}else if v[0]=="3"&&v[5]=="1"{7}else{0},
+            defeated_defenses:if v.len()==8{v[7].parse().ok()?}else{0}};
         if c.wave>3||c.ticks>120||c.spawned>16||c.symbiote_defeated&&!c.symbiote_spawned||
             c.wave==0&&!c.ready||c.wave==2&&c.ready&&!c.symbiote_defeated||c.defeated_guards>7||
-            c.wave!=3&&c.defeated_guards!=0||c.wave==3&&c.ready&&c.defeated_guards!=7{return None}
+            c.wave!=3&&c.defeated_guards!=0||c.wave==3&&c.ready&&c.defeated_guards!=7||c.defeated_defenses>3||(!(1..=2).contains(&c.wave)&&c.defeated_defenses!=0){return None}
         Some(c)
     }
 }
@@ -69,6 +70,8 @@ impl CoreCheckpoint {
     pub fn defeat_guard(&mut self,slot:u8) {
         if self.wave==3&&slot<CORE_GUARD_COUNT{self.defeated_guards|=1<<slot;}
     }
+    pub fn defense_defeated(&self,slot:u8)->bool{slot<2&&self.defeated_defenses&(1<<slot)!=0}
+    pub fn defeat_defense(&mut self,slot:u8){if (1..=2).contains(&self.wave)&&slot<2{self.defeated_defenses|=1<<slot;}}
     pub fn wave_can_finish(&self)->bool{
         match self.wave{1=>true,2=>self.symbiote_defeated,3=>self.defeated_guards==7,_=>false}
     }
@@ -95,6 +98,63 @@ pub fn pearl_entry_confirmed(impact:[f64;3],position:[f64;3],now:u64,expires:u64
 /// Return only after the owning encounter is defeated or has been absent for a grace period.
 pub fn bowels_should_return(released:bool,owner_loaded:bool,missing_ticks:u64)->bool{
     released||(!owner_loaded&&missing_ticks>=200)
+}
+/// Convert finite world coordinates using Euclidean division, including negative chunks.
+pub fn valid_chunk(c:[i32;2])->bool {c.iter().all(|&v|(-1_874_998..=1_874_998).contains(&v))}
+pub fn chunk_for_position(p:[f64;3])->Option<[i32;2]>{
+    if !p.iter().all(|v|v.is_finite())||p[0].abs()>29_999_968.||p[2].abs()>29_999_968.{return None}
+    let c=[(p[0].floor() as i32).div_euclid(16),(p[2].floor() as i32).div_euclid(16)];
+    valid_chunk(c).then_some(c)
+}
+pub fn chunk_neighborhood(c:[i32;2])->Vec<[i32;2]>{
+    (-1..=1).flat_map(|x|(-1..=1).map(move|z|[c[0].saturating_add(x),c[1].saturating_add(z)]))
+        .filter(|p|valid_chunk(*p)).collect()
+}
+/// Stable, sparsely spaced arena grid. Origin is reserved for legacy saves.
+pub fn valid_arena(a:[i32;2])->bool{
+    a.iter().all(|v|*v>=0&&*v<=262144&&*v%256==0)
+}
+pub fn arena_for_uuid(uuid:u128)->[i32;2]{
+    let mut v=(uuid as u64)^((uuid>>64) as u64).rotate_left(31);
+    v=v.wrapping_add(0x9e3779b97f4a7c15);
+    v=(v^(v>>30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    v=(v^(v>>27)).wrapping_mul(0x94d049bb133111eb);
+    v^=v>>31;
+    [((v&1023) as i32+1)*256,(((v>>10)&1023) as i32+1)*256]
+}
+pub fn next_arena(a:[i32;2])->[i32;2]{
+    if a[0]<262144{[a[0]+256,a[1].max(256)]}else{[256,if a[1]<262144{a[1]+256}else{256}]}
+}
+pub fn arena_at(p:[f64;3])->[i32;2]{
+    if !p.iter().all(|v|v.is_finite()){return [0,0]}
+    let a=[(p[0]/256.).round() as i32,(p[2]/256.).round() as i32].map(|v|v.saturating_mul(256));
+    if valid_arena(a){a}else{[0,0]}
+}
+/// Non-air blocks are never replaced by the automatic migration.
+pub fn repair_can_fill(id:&str)->bool{matches!(id,"minecraft:air"|"minecraft:cave_air"|"minecraft:void_air")}
+/// Keep the last planned state for every coordinate, but retain priority order of its first occurrence.
+pub fn dedup_last<T:Copy>(blocks:Vec<([i32;3],T)>)->Vec<([i32;3],T)>{
+    let mut indices=std::collections::HashMap::new();
+    let mut out:Vec<([i32;3],T)>=Vec::new();
+    for (pos,k) in blocks{
+        if let Some(&i)=indices.get(&pos){out[i]=(pos,k)}else{indices.insert(pos,out.len());out.push((pos,k));}
+    }
+    out
+}
+pub fn pearl_launch_velocity(yaw:f64,pitch:f64)->Option<[f64;3]>{
+    if !yaw.is_finite()||!pitch.is_finite(){return None}
+    let (y,p)=(yaw.to_radians(),pitch.clamp(-90.,90.).to_radians());
+    Some([-y.sin()*p.cos()*3.1,-p.sin()*3.1,y.cos()*p.cos()*3.1])
+}
+/// The closest point on a segment joining two actual projectile observations.
+pub fn pearl_crosses_opening(anchor:[f64;3],from:[f64;3],to:[f64;3])->bool{
+    if !anchor.iter().chain(from.iter()).chain(to.iter()).all(|v|v.is_finite()){return false}
+    let d: [f64;3]=std::array::from_fn(|i|to[i]-from[i]);
+    let len=d.iter().map(|v|v*v).sum::<f64>();
+    if len>64.0{return bowels_entry_near(anchor,to)} // teleport/discontinuity, not a physical segment
+    let t=if len<1e-9{0.}else{(0..3).map(|i|(anchor[i]-from[i])*d[i]).sum::<f64>()/len};
+    let p=std::array::from_fn(|i|from[i]+d[i]*t.clamp(0.,1.));
+    bowels_entry_near(anchor,p)
 }
 /// Telegraph and sweep pulses for the existing defensive arena.
 pub fn core_defense_pulse(wave:u8,ready:bool,now:u64)->u8{
@@ -417,6 +477,37 @@ mod tests {
         c.begin(3);assert_eq!(c.wave,3);
         assert_eq!(core_wave_for_health(25.),3);assert_eq!(core_wave_for_health(0.),0);
     }
+    #[test] fn safe_repair_dedup_and_air_only(){
+        assert!(repair_can_fill("minecraft:air")&&repair_can_fill("minecraft:cave_air"));
+        assert!(!repair_can_fill("minecraft:chest")&&!repair_can_fill("minecraft:water")&&!repair_can_fill("wither_storm:hardened_flesh_block"));
+        assert_eq!(dedup_last(vec![([0,0,0],1),([1,0,0],2),([0,0,0],3)]),vec![([0,0,0],3),([1,0,0],2)]);
+    }
+    #[test] fn ticket_chunks_bounds(){
+        assert_eq!(chunk_for_position([-0.1,70.,-16.1]),Some([-1,-2]));
+        assert_eq!(chunk_for_position([16.,0.,31.]),Some([1,1]));
+        assert_eq!(chunk_neighborhood([0,0]).len(),9);
+        assert!(chunk_for_position([f64::NAN,0.,0.]).is_none());
+        assert!(chunk_neighborhood([1_874_998,0]).iter().all(|p|valid_chunk(*p)));
+    }
+    #[test] fn arena_layout_is_stable_and_legacy_safe(){
+        let a=arena_for_uuid(0x123456789abcdef);let b=arena_for_uuid(0x987654abcdef);
+        assert_ne!(a,b);assert_ne!(a,[0,0]);assert_eq!(a,arena_for_uuid(0x123456789abcdef));
+        assert!(valid_arena(a)&&valid_arena(b));
+        assert_eq!(arena_at([8.5,141.,26.5]),[0,0]);
+        assert_eq!(arena_at([a[0] as f64-20.,130.,a[1] as f64+44.]),a);
+        assert!(!valid_arena([17,0]));
+        assert_eq!(next_arena([262144,262144]),[256,256]);
+        assert_ne!(next_arena(a),a);
+    }
+    #[test] fn pearl_vector_and_swept_entry(){
+        let v=pearl_launch_velocity(0.,0.).unwrap();assert!((v[2]-3.1).abs()<1e-9);
+        let v=pearl_launch_velocity(90.,0.).unwrap();assert!((v[0]+3.1).abs()<1e-9);
+        assert!(pearl_launch_velocity(0.,-90.).unwrap()[1]>3.);
+        assert!(pearl_launch_velocity(f64::NAN,0.).is_none());
+        assert!(pearl_crosses_opening([0.;3],[-3.9,3.,0.],[3.9,3.,0.]));
+        assert!(!pearl_crosses_opening([0.;3],[-3.9,5.,0.],[3.9,5.,0.]));
+        assert!(!pearl_crosses_opening([0.;3],[-100.,0.,0.],[100.,0.,0.]));
+    }
     #[test] fn core_guard_checkpoint_and_legacy_migration(){
         let mut f=CoreCheckpoint::initial();f.begin(3);
         assert!(!f.wave_can_finish());
@@ -428,6 +519,15 @@ mod tests {
         assert_eq!(CoreCheckpoint::decode("3_120_16_1_1_1").unwrap().defeated_guards,7);
         assert!(CoreCheckpoint::decode("3_120_16_1_1_1_3").is_none());
         assert!(CoreCheckpoint::decode("2_100_10_1_1_1_7").is_none());
+    }
+    #[test] fn defense_mask_persists_without_replaying_old_waves(){
+        let mut f=CoreCheckpoint::initial();f.begin(1);
+        f.defeat_defense(1);f.defeat_defense(1);f.defeat_defense(3);
+        assert!(!f.defense_defeated(0)&&f.defense_defeated(1));
+        assert_eq!(CoreCheckpoint::decode(&f.encode()),Some(f));
+        assert_eq!(CoreCheckpoint::decode("1_100_12_0_0_1_0").unwrap().defeated_defenses,0);
+        f.ready=true;f.begin(2);assert_eq!(f.defeated_defenses,0);
+        assert!(CoreCheckpoint::decode("3_120_16_1_1_1_7_2").is_none());
     }
     #[test] fn core_lift_and_guard_ring(){
         assert!((core_next_height(141.,141.,false)-141.22).abs()<1e-9);

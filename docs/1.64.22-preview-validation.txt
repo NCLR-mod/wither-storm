@@ -1,0 +1,62 @@
+1.64.22-preview local validation (2026-12-28 CST)
+Initial build attempted external signed SDK and failed TLS; corrected local checkout Cargo dependency to ../../crates/horizon-mod-api.
+error: game build c666da0ce8ba97d5542e9d321d40f9df10455e29 has no signed SDK (release sdk-c666da0ce8ba97d5542e9d321d40f9df10455e29): https://dl.playhorizon.dev/sdk-c666da0ce8ba97d5542e9d321d40f9df10455e29/SHA256SUMS: https://dl.playhorizon.dev/sdk-c666da0ce8ba97d5542e9d321d40f9df10455e29/SHA256SUMS: Connection Failed: tls connection init failed: invalid peer certificate: UnknownIssuer
+warning: `wither_storm` (lib) generated 30 warnings (run `cargo fix --lib -p wither_storm` to apply 10 suggestions)
+    Finished `horizon-wasm` profile [optimized] target(s) in 1m 28s
+Built ./target/horizon-mod/wither_storm.hmod
+warning: `wither_storm` (lib) generated 30 warnings (run `cargo fix --lib -p wither_storm` to apply 10 suggestions)
+    Finished `horizon-wasm` profile [optimized] target(s) in 15.68s
+Built ./target/horizon-mod/wither_storm.hmod
+warning: `wither_storm` (lib) generated 30 warnings (run `cargo fix --lib -p wither_storm` to apply 10 suggestions)
+    Finished `horizon-wasm` profile [optimized] target(s) in 14.75s
+Built ./target/horizon-mod/wither_storm.hmod
+
+running 31 tests
+test tests::a_sync_packet_extends_lifetime ... ok
+test tests::arena_layout_is_stable_and_legacy_safe ... ok
+test tests::bomb_is_required_to_cross_phase_five_point_five ... ok
+test tests::beam_uses_entire_axis_and_respects_obstruction ... ok
+test tests::bomb_does_not_damage_far_away_storm ... ok
+test tests::arena_queue_rotates_unloaded_entries_and_retains_done_state ... ok
+test tests::bowels_entry_and_return_owner_grace ... ok
+test tests::core_fight_starts_only_on_health_thresholds ... ok
+test tests::core_guard_checkpoint_and_legacy_migration ... ok
+test tests::core_lift_and_guard_ring ... ok
+test tests::damage_windows_increase_and_alternate ... ok
+test tests::defense_mask_persists_without_replaying_old_waves ... ok
+test tests::defensive_pulses_and_knockback ... ok
+test tests::dismantled_form_can_resume_after_grace_or_timeout ... ok
+test tests::dismantled_form_descends_without_overshooting_or_rising ... ok
+test tests::fragment_identity_distinguishes_groups_and_roles ... ok
+test tests::fragment_motion_is_bounded_and_seeks_own_side ... ok
+test tests::fragment_spawn_offsets_are_opposed ... ok
+test tests::fuse_checkpoint_round_trip_and_pulses_accelerate ... ok
+test tests::fuse_runs_for_exact_ticks_and_never_underflows ... ok
+test tests::inventory_timer_initializes_and_reaches_ejection_boundary ... ok
+test tests::pearl_vector_and_swept_entry ... ok
+test tests::pull_velocity_does_not_overshoot ... ok
+test tests::safe_repair_dedup_and_air_only ... ok
+test tests::sickness_exposure_incubation_and_health_loss ... ok
+test tests::sickness_range_ignores_height_and_excludes_immune_mobs ... ok
+test tests::sickness_round_trip_cure_and_immunity ... ok
+test tests::startup_resumes_from_saved_health ... ok
+test tests::sym_checkpoint_round_trip_and_reject_invalid ... ok
+test tests::sym_transition_and_owner_isolation ... ok
+test tests::ticket_chunks_bounds ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+0a31f98eb2aa9dc7ffbe4585fb024f07ee00e3178360be96f50b7cdee09995ae  repo-wither/src/lib.rs
+748d59e43f14883b1cd2a6ece51dc3f0295926ea51907dfe1ccf654ae0f3054c  repo-wither/src/logic.rs
+0a31f98eb2aa9dc7ffbe4585fb024f07ee00e3178360be96f50b7cdee09995ae  nclr-sdk/mods/wither_storm/target/horizon-mod/group/wither_storm/src/lib.rs
+748d59e43f14883b1cd2a6ece51dc3f0295926ea51907dfe1ccf654ae0f3054c  nclr-sdk/mods/wither_storm/target/horizon-mod/group/wither_storm/src/logic.rs
+ZIP CRC: PASS; entries: 926 ; resources: 915 identical; added: 1
+Manifest ID/API/side/capabilities/memory: PASS; version: 1.64.22-preview
+WASM SHA-512: PASS e5314a71205003fe54cbcbb9e38792bce32c1d64b064c4917c4031b16f926ec18fcbbb8d300bb71881f3fa4062416f1bbf82f0ad8634d10133aa1cdfd0261762
+WASM bytes: 19533380
+WASM toolchain: 1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67
+HMOD SHA-256: c02cd8bdcb3e13bae503303549d1966ac46b08744541b698631e57777fc1c051
+WebAssembly.validate: PASS; previous horizon-prefixed exports: PASS; env memory import: PASS; imports 2316 exports 13658
+{"ok":true,"report":{"api":"0.2","capabilities":["registries"],"game":null,"id":"wither_storm","kind":"mod","requires":[],"sha256":"c02cd8bdcb3e13bae503303549d1966ac46b08744541b698631e57777fc1c051","side":"both","signed":false,"size":16245494,"version":"1.64.22-preview","wasm":true}}
+New entity definition packaged byte-identically: PASS
+Real NCLR game / iOS runtime: NOT RUN

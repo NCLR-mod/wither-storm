@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.21-preview"
-description = "凋零风暴 1.64.21-preview：腹腔入口与返程绑定、核心防御及洞窟生成修复。"
+version = "1.64.22-preview"
+description = "凋零风暴 1.64.22-preview：腹腔入口与返程绑定、核心防御及洞窟生成修复。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "b46a85148d6ff7f053965a978c6168ca5a46de3f4200de4f4c2a63624ab521a10dc7c1f49968ce1822abc66f10615b9419fd615f928af60fef7bdffefe8d6fb7"
+sha512 = "e5314a71205003fe54cbcbb9e38792bce32c1d64b064c4917c4031b16f926ec18fcbbb8d300bb71881f3fa4062416f1bbf82f0ad8634d10133aa1cdfd0261762"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
