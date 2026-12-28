@@ -1725,7 +1725,7 @@ fn draw_tractor_beams(
     }
 }
 
-/// A single native nonliving visual entity carries the actual shape of each absorbed cluster.
+/// One data-declared, silent, noninteractive visual anchor carries the actual shape of each cluster.
 struct FlightClusterRenderer;
 impl EntityRenderer for FlightClusterRenderer {
     fn submit(&self,entity:&EntityRenderState,draw:&mut dyn BlockEntityDrawContext)->Result<(),String>{
@@ -2359,12 +2359,15 @@ fn spawn_cluster_display(
 ) -> bool {
     if lock(&CLUSTERS).len() >= MAX_CLUSTER_DISPLAYS { return false; }
     if let Some(shape)=cluster_shape_from_states(host,center,blocks){
-        if let Some(ent)=level.spawn_entity(host,FLIGHT_CLUSTER_TYPE,center,&EntitySpawn::new(SpawnBody::General)){
+        let mut nbt=Compound::new();
+        for k in ["NoAI","NoGravity","Silent","Invulnerable","PersistenceRequired"] {nbt.insert(k.into(),Tag::Byte(1));}
+        nbt.insert("Tags".into(),Tag::List(vec![Tag::String("ws_cluster".into()),Tag::String("ws_cluster_visual".into())]));
+        let anchor=host.summon(level.dimension_id(),FLIGHT_CLUSTER_TYPE,center,nbt);
+        if let Some(ent)=anchor.and_then(|cid|host.entity(cid)){
             let cid=ent.id();
             if let Some(wire)=logic::cluster_shape::encode(cid,&shape){
                 let r=logic::cluster_shape::radius(&shape);
                 let _=ent.set_render_bounding_box(host,Some([[-r;3],[r;3]]));
-                let _=ent.add_tag(host,"ws_cluster");
                 lock(&CLUSTERS).insert(cid,(id,count,head));
                 // owner is the actual spawning storm, not the cluster's own network id.
                 lock(&CLUSTER_SHAPE_WIRES).insert(cid,std::sync::Arc::new(wire.clone()));
@@ -5045,7 +5048,9 @@ impl Hooks for WitherStormMod {
         lock(&SUM_NEXT_CHECK).clear();
         lock(&PENDING_BLASTS).clear();
         lock(&FRAGMENTS).clear();lock(&VICTORY_HISTORY).clear();
-        lock(&STORMS).clear();lock(&GROUND_CACHE).clear();lock(&CLUSTERS).clear();
+        let cluster_ids:Vec<_>=lock(&CLUSTERS).drain().map(|(id,_)|id).collect();
+        for id in cluster_ids{if let Some(e)=host.entity(id){let _=e.discard(host);}}
+        lock(&STORMS).clear();lock(&GROUND_CACHE).clear();
         lock(&CLUSTER_SHAPE_WIRES).clear();
         lock(&BLOCK_JOBS).clear();lock(&FLUID_JOBS).clear();lock(&PENDING_CONSUMED).clear();lock(&HELD_ITEMS).clear();
         ADOPT_PLAYER_SEEN.store(false,std::sync::atomic::Ordering::Relaxed);
@@ -5101,7 +5106,7 @@ impl Hooks for WitherStormMod {
         *lock(&SYNC_TOKEN) = Some(token);
         let shape_token=r.payload_handlers().registrar("1").optional().play_to_client_typed::<String>(PayloadId(CLUSTER_SHAPE_CHANNEL.to_owned()),handle_cluster_shape);
         *lock(&CLUSTER_SHAPE_TOKEN)=Some(shape_token);
-        r.declare_general_entity("flight_cluster",GeneralEntityCategory::Misc,1.0,1.0,GeneralSavePolicy::NoSave,false,16,1,1,&[]).expect("register flight cluster general entity");
+        // Entity row is declared in the data registry, not dynamically during package registration.
 
         let sick = r
             .payload_handlers()
@@ -5679,6 +5684,7 @@ impl Hooks for WitherStormMod {
 
     fn living_incoming_damage(&self,_level:&mut dyn LevelRandomHost,event:&mut LivingIncomingDamageEvent<'_>)->Flow{
         let id=event.entity as u32;
+        if event.kind==FLIGHT_CLUSTER_TYPE{return Flow::Cancel;}
         if event.kind==CORE_DEFENDER_PART_TYPE{
             if let Some(link)=lock(&CORE_DEFENSE_PARTS).get(&id).copied(){
                 defender_record_damage(link,event.source,event.container.new_damage(),false);
@@ -5694,10 +5700,10 @@ impl Hooks for WitherStormMod {
         Flow::Continue
     }
     fn living_knockback(&self,_level:&mut dyn LevelRandomHost,event:&mut LivingKnockbackEvent<'_>)->Flow{
-        if matches!(event.kind,CORE_DEFENDER_TYPE|CORE_DEFENDER_PART_TYPE){Flow::Cancel}else{Flow::Continue}
+        if matches!(event.kind,CORE_DEFENDER_TYPE|CORE_DEFENDER_PART_TYPE|FLIGHT_CLUSTER_TYPE){Flow::Cancel}else{Flow::Continue}
     }
     fn living_experience_drop(&self,_host:&mut dyn ServerHost,event:&mut LivingExperienceDropEvent<'_>)->Flow{
-        if event.kind==CORE_DEFENDER_PART_TYPE{Flow::Cancel}else{Flow::Continue}
+        if matches!(event.kind,CORE_DEFENDER_PART_TYPE|FLIGHT_CLUSTER_TYPE){Flow::Cancel}else{Flow::Continue}
     }
 
     fn living_damage_pre(&self, _level: &mut dyn LevelRandomHost, event: &mut LivingDamagePreEvent<'_>) {
@@ -6019,13 +6025,13 @@ impl Hooks for WitherStormMod {
             lock(&FLUID_JOBS).retain(|id,_| alive_ids.contains(id));
         }
         // Only remove this mod's orphan displays; never cancel vanilla display loads.
-        if now % 200 == 0 {
+        if first_player_tick || now % 200 == 0 {
             let tracked: Vec<u32> = lock(&CLUSTERS).keys().copied().collect();
             for lv in online_levels(host) {
                 if let Some(ents) = lv.all_entities(host) {
                     for e in ents {
                         if tracked.contains(&e.id()) { continue; }
-                        if e.kind(host).map(|k| k.id(host) == "minecraft:block_display").unwrap_or(false)
+                        if e.kind(host).map(|k| k.id(host)==FLIGHT_CLUSTER_TYPE || k.id(host)=="minecraft:block_display").unwrap_or(false)
                             && e.tags(host).map(|t| t.iter().any(|x| x == "ws_cluster")).unwrap_or(false) {
                             let _ = e.discard(host);
                         }

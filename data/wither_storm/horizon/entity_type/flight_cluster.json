@@ -1,0 +1,15 @@
+{
+  "template": "minecraft:bat",
+  "width": 0.1,
+  "height": 0.1,
+  "eye_height": 0.05,
+  "shadow_radius": 0.0,
+  "fire_immune": true,
+  "allowed_in_peaceful": true,
+  "attributes": {
+    "minecraft:max_health": 1.0,
+    "minecraft:movement_speed": 0.0,
+    "minecraft:follow_range": 0.0,
+    "minecraft:knockback_resistance": 1.0
+  }
+}
