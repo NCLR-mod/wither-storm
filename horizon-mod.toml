@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.30-preview"
-description = "凋零风暴 1.64.30-preview：完整牵引光束、环绕碎片、吞噬和进化视觉恢复。"
+version = "1.64.31-preview"
+description = "凋零风暴 1.64.31-preview：最终炸弹置地、蓄势、冲击波与风暴质量体崩落特效。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"

@@ -377,6 +377,40 @@ impl BombFuse {
         match self.remaining { 0..=60 => 10, 61..=200 => 20, _ => 40 }
     }
 }
+/// Cosmetic fuse progression, independent of the existing game fuse.
+#[derive(Clone, Copy, Debug)]
+pub struct BombVisual { pub interval:u32, pub orbit_radius:f64, pub spokes:usize, pub sparks:i32, pub scale:f32 }
+pub fn bomb_visual(remaining:u32)->BombVisual {
+    let charge=1.0-remaining.min(FORMIDI_FUSE) as f64/FORMIDI_FUSE as f64;
+    let (interval,spokes,sparks)=match remaining { 0..=40=>(2,16,20), 41..=120=>(4,12,12), 121..=300=>(6,10,8), _=>(10,8,5) };
+    BombVisual{interval,spokes,sparks,orbit_radius:0.7+charge*1.9,scale:(0.8+charge*2.5) as f32}
+}
+pub fn bomb_orbit(center:[f64;3],phase:f64,index:usize,spokes:usize,radius:f64)->[f64;3] {
+    let a=phase+std::f64::consts::TAU*index as f64/spokes.max(1) as f64;
+    [center[0]+a.cos()*radius,center[1]+(a*2.0+phase).sin()*radius*0.24,center[2]+a.sin()*radius]
+}
+pub fn mass_debris_velocity(index:usize,count:usize,seed:u64)->([f64;3],f32) {
+    let a=(index as f64+((seed%101)as f64/101.0))*std::f64::consts::TAU/count.max(1)as f64;
+    let fan=0.32+((index*37+seed as usize%83)%89)as f64/89.0*0.68;
+    ([a.cos()*fan,0.22+(index%5)as f64*0.12,a.sin()*fan],(1.0+(index%5)as f32*0.45).min(2.8))
+}
+pub fn mass_debris_step(velocity:[f64;3])->[f64;3] {
+    [velocity[0]*0.96,(velocity[1]-0.075).max(-1.5),velocity[2]*0.96]
+}
+#[cfg(test)] mod bomb_visual_tests{
+    use super::*;
+    #[test] fn fuse_vfx_escalate_without_changing_fuse(){
+        let start=bomb_visual(FORMIDI_FUSE);let near=bomb_visual(20);
+        assert!(near.interval<start.interval&&near.spokes>start.spokes&&near.sparks>start.sparks&&near.orbit_radius>start.orbit_radius);
+        assert_eq!(BombFuse::new(true).remaining,FORMIDI_FUSE);
+    }
+    #[test] fn orbit_points_are_radial_and_finite(){
+        let c=[5.,8.,-2.]; for i in 0..16{let p=bomb_orbit(c,0.37,i,16,2.1);let r=((p[0]-c[0]).powi(2)+(p[2]-c[2]).powi(2)).sqrt();assert!((r-2.1).abs()<1e-9&&p.iter().all(|v|v.is_finite()));}
+    }
+    #[test] fn mass_debris_spreads_and_falls_without_runaway_acceleration(){
+        let (mut v,scale)=mass_debris_velocity(3,36,51);assert!(v[1]>0.&&scale>=1.); let x=v[0].abs();for _ in 0..180{v=mass_debris_step(v);}assert_eq!(v[1],-1.5);assert!(v[0].abs()<x && v.iter().all(|x|x.is_finite()));
+    }
+}
 pub fn dismantled_descent(y: f64, ground: i32) -> f64 {
     if !y.is_finite() || ground <= -64 { return y; }
     let target = ground as f64 + 2.0;

@@ -119,6 +119,7 @@ struct StormAnim {
 }
 static STORM_ANIM: LazyLock<Mutex<HashMap<u32, StormAnim>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static PARTICLE_KEYS: Mutex<Option<[ParticleKey; 4]>> = Mutex::new(None);
+static BOMB_FX_KEYS: Mutex<Option<[ParticleKey; 3]>> = Mutex::new(None);
 /// 当前这一帧风暴模型使用的整体染色（受击闪红 / 成形紫光 / 崩解灼闪）。
 static DRAW_TINT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xFFFFFF);
 static CORE_KEY: Mutex<Option<ItemKey>> = Mutex::new(None);
@@ -1973,6 +1974,14 @@ const BOMB_TAG: &str = "ws_bomb_fuse";
 const BOMB_TIME_PREFIX: &str = "ws_bomb_ticks_";
 const BOMB_FORMIDI_TAG: &str = "ws_bomb_formidi";
 const MAX_PRIMED_BOMBS: usize = 64;
+// Cosmetic pieces from the storm's mass are separate from real consumed blocks and loot.
+const BOMB_MASS_TAG: &str = "ws_bomb_mass_visual";
+const MAX_MASS_DEBRIS: usize = 48;
+#[derive(Clone, Copy)]
+struct MassDebris { velocity: [f64;3], age: u16 }
+static MASS_DEBRIS: LazyLock<Mutex<HashMap<u32, MassDebris>>> = LazyLock::new(||Mutex::new(HashMap::new()));
+static BOMB_SHOCKS: LazyLock<Mutex<Vec<(String,[f64;3],u8)>>> = LazyLock::new(||Mutex::new(Vec::new()));
+
 /// 祭坛召唤时落点那个骷髅（事件触发时方块还没写入，下一 tick 再清掉，顺带消耗手里的头颅）。
 static PENDING_ALTAR_CLEAR: LazyLock<Mutex<Vec<(String, [i32; 3])>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 /// 超级信标/辅助信标的剩余冷却 tick，按方块坐标记录。
@@ -4097,6 +4106,129 @@ fn send_block_particles(host: &mut dyn ServerHost, level: LevelRef, at: [f64; 3]
     let _ = level.send_particles(host, &opts, Some(state), at, [0.35, 0.35, 0.35], 0.12, count);
 }
 
+/// Real native scheduled block ticks persist through chunk saves. No global scanning of blocks.
+struct FormidiAmbient;
+#[mod_api::horizon_part]
+impl BlockPart for FormidiAmbient {
+    fn on_place(&self, level:&mut dyn LevelWriteHost,event:&mut OnPlaceEvent)->Flow {
+        let p=[event.pos.x,event.pos.y,event.pos.z];
+        let _=level.schedule_block_tick(p,event.state.block(),8);
+        Flow::Continue // preserve vanilla redstone ignition
+    }
+    fn tick_block(&self, level:&mut dyn LevelWriteHost,event:&mut TickBlockEvent)->Flow {
+        let p=[event.pos.x,event.pos.y,event.pos.z];
+        if !level.block_state(p).is_some_and(|state|state.block()==event.state.block()){return Flow::Continue;}
+        if let Some(keys)=*lock(&BOMB_FX_KEYS) {
+            let c=p.map(|n|n as f64+0.5);
+            let phase=level.game_time().unwrap_or(0) as f64*0.13;
+            let dust=ParticleOptions::dust(keys[0],[0.68,0.18,0.95],1.0);
+            for i in 0..4 {
+                let at=logic::bomb_orbit(c,phase,i,4,0.7);
+                let _=level.send_particles(&dust,None,at,[0.03;3],0.01,1);
+            }
+            let _=level.send_particles(&ParticleOptions::simple(keys[1]),None,c,[0.35,0.25,0.35],0.03,3);
+        }
+        let _=level.schedule_block_tick(p,event.state.block(),8);
+        Flow::Continue
+    }
+}
+fn emit_primed_bomb_fx(host:&mut dyn ServerHost,level:LevelRef,c:[f64;3],remaining:u32){
+    let v=logic::bomb_visual(remaining);
+    if remaining%v.interval!=0{return;}
+    let Some(keys)=*lock(&BOMB_FX_KEYS) else{return;};
+    let angle=(logic::FORMIDI_FUSE.saturating_sub(remaining)) as f64*0.16;
+    let charge=1.0-remaining.min(logic::FORMIDI_FUSE) as f32/logic::FORMIDI_FUSE as f32;
+    let dust=ParticleOptions::dust(keys[0],[0.66+0.34*charge,0.14+0.70*charge,1.0],v.scale);
+    for i in 0..v.spokes {
+        let at=logic::bomb_orbit(c,angle,i,v.spokes,v.orbit_radius);
+        let _=level.send_particles(host,&dust,None,at,[0.035;3],0.03,1);
+    }
+    let _=level.send_particles(host,&ParticleOptions::simple(keys[1]),None,c,[v.orbit_radius*0.42;3],0.06+charge as f64*0.09,v.sparks);
+    if remaining<=120 {
+        let _=level.send_particles(host,&ParticleOptions::simple(keys[2]),None,c,[v.orbit_radius*0.30;3],0.12,v.sparks/2);
+    }
+}
+fn start_bomb_shock(host:&mut dyn ServerHost,level:LevelRef,c:[f64;3]){
+    if let Some(keys)=*lock(&BOMB_FX_KEYS) {
+        let dust=ParticleOptions::dust(keys[0],[0.94,0.78,1.0],4.0);
+        let _=level.send_particles(host,&dust,None,c,[1.8;3],0.30,60);
+        let _=level.send_particles(host,&ParticleOptions::simple(keys[2]),None,c,[1.5;3],0.5,80);
+        let _=level.send_particles(host,&ParticleOptions::simple(keys[1]),None,c,[2.5;3],0.4,80);
+    }
+    let mut q=lock(&BOMB_SHOCKS);if q.len()<16{q.push((level.dimension_id().to_string(),c,0));}
+}
+fn tick_bomb_shocks(host:&mut dyn ServerHost){
+    let entries=std::mem::take(&mut *lock(&BOMB_SHOCKS));
+    let keys=*lock(&BOMB_FX_KEYS);let mut keep=Vec::new();
+    for (dim,c,age) in entries {
+        let Some(level)=host.level(&dim) else{continue;};
+        if age>=32||!level.is_loaded(host,c.map(|v|v.floor() as i32)){continue;}
+        if age%4==0 {
+            if let Some(keys)=keys {
+                let r=2.0+age as f64*0.85;
+                let scale=(4.0-age as f32*0.08).max(1.0);
+                let dust=ParticleOptions::dust(keys[0],[0.7,0.22,1.0],scale);
+                for i in 0..24 {
+                    let at=logic::bomb_orbit(c,0.07*age as f64,i,24,r);
+                    let _=level.send_particles(host,&dust,None,at,[0.28;3],0.08,2);
+                }
+                let _=level.send_particles(host,&ParticleOptions::simple(keys[1]),None,[c[0],c[1]+age as f64*0.55,c[2]],[r*0.23,1.3,r*0.23],0.2,20);
+            }
+        }
+        keep.push((dim,c,age+1));
+    }
+    lock(&BOMB_SHOCKS).extend(keep);
+}
+fn spawn_bomb_mass(host:&mut dyn ServerHost,level:LevelRef,origin:[f64;3],seed:u32){
+    let blocks=["wither_storm:tainted_stone","wither_storm:tainted_cobblestone","wither_storm:hardened_flesh_block","wither_storm:withered_phlegm_block"];
+    let available=MAX_MASS_DEBRIS.saturating_sub(lock(&MASS_DEBRIS).len()).min(36);
+    for i in 0..available {
+        let (velocity,scale)=logic::mass_debris_velocity(i,available,seed as u64);
+        let p=[origin[0]+velocity[0]*12.0,origin[1]+17.0+(i%7)as f64*3.5,origin[2]+velocity[2]*12.0];
+        if !level.is_loaded(host,p.map(|v|v.floor() as i32)){continue;}
+        let mut nbt=Compound::new();let mut state=Compound::new();
+        state.insert("Name".into(),Tag::String(blocks[if i%11==0{3}else{i%3}].into()));
+        state.insert("Properties".into(),Tag::Compound(Compound::new())); nbt.insert("block_state".into(),Tag::Compound(state));
+        nbt.insert("Tags".into(),Tag::List(vec![Tag::String(BOMB_MASS_TAG.into())]));
+        nbt.insert("teleport_duration".into(),Tag::Int(2));
+        let float_list=|values:&[f32]|Tag::List(values.iter().map(|x|Tag::Float(x.to_bits())).collect());
+        let mut transform=Compound::new();
+        transform.insert("scale".into(),float_list(&[scale;3]));
+        transform.insert("translation".into(),float_list(&[-scale*0.5;3]));
+        transform.insert("left_rotation".into(),float_list(&[0.,0.,0.,1.]));
+        transform.insert("right_rotation".into(),float_list(&[0.,0.,0.,1.]));
+        nbt.insert("transformation".into(),Tag::Compound(transform));
+        if let Some(id)=host.summon(level.dimension_id(),"minecraft:block_display",p,nbt){
+            lock(&MASS_DEBRIS).insert(id,MassDebris{velocity,age:0});
+        }
+    }
+}
+fn clear_mass_debris(host:&mut dyn ServerHost){
+    let ids:Vec<_>=lock(&MASS_DEBRIS).drain().map(|(id,_)|id).collect();
+    for id in ids{if let Some(ent)=host.entity(id){let _=ent.discard(host);}}
+    lock(&BOMB_SHOCKS).clear();
+}
+fn tick_mass_debris(host:&mut dyn ServerHost){
+    let entries:Vec<_>=lock(&MASS_DEBRIS).iter().map(|(&id,&s)|(id,s)).collect();
+    for (id,mut d) in entries{
+        let Some(ent)=host.entity(id)else{lock(&MASS_DEBRIS).remove(&id);continue;};
+        let (Some(level),Some(p))=(ent.level(host),ent.position(host))else{lock(&MASS_DEBRIS).remove(&id);let _=ent.discard(host);continue;};
+        let next=std::array::from_fn(|i|p[i]+d.velocity[i]);
+        let stop=d.age>=140||!level.is_loaded(host,next.map(|x|x.floor()as i32));
+        let hit=if stop{None}else{level.clip(host,p,next,ClipBlock::Collider,ClipFluid::None)};
+        if stop||hit.as_ref().is_some_and(|h|!h.miss||h.world_border){
+            if let Some(hit)=hit {send_particles(host,level,0,hit.location,[0.8;3],0.12,8);}
+            let _=ent.discard(host);lock(&MASS_DEBRIS).remove(&id);continue;
+        }
+        let rot=ent.rotation(host).unwrap_or([0.;2]);
+        if !ent.teleport_to(host,next,Some([rot[0]+9.0,rot[1]+7.0])){
+            let _=ent.discard(host);lock(&MASS_DEBRIS).remove(&id);continue;
+        }
+        if d.age%5==0{send_particles(host,level,1,p,[0.22;3],0.03,2);}
+        d.velocity=logic::mass_debris_step(d.velocity);d.age+=1;lock(&MASS_DEBRIS).insert(id,d);
+    }
+}
+
 /// Boss 条标题（原版凋灵 Boss 条直接取实体 CustomName，写入阶段名与序号）。
 fn stage_title(_stage: u8) -> String {
     // 用户要求：命名牌和 Boss 条只显示“凋零风暴”，不再暴露内部视觉子阶段/进度。
@@ -4791,6 +4923,7 @@ impl Hooks for WitherStormMod {
                 if dying { let _ = save_collapse_checkpoint(host,ent,death_tick.min(logic::COLLAPSE_TICKS)); }
             }
         }
+        clear_mass_debris(host);
         let bombs: Vec<_> = lock(&PRIMED_BOMBS).drain().collect();
         for (id, fuse) in bombs {
             if let Some(ent) = host.entity(id) { save_bomb_fuse(host, ent, fuse.remaining); }
@@ -4873,6 +5006,7 @@ impl Hooks for WitherStormMod {
             r.particle_key("minecraft:large_smoke"),
             r.particle_key("minecraft:block"),
         ]);
+        *lock(&BOMB_FX_KEYS)=Some([r.particle_key("minecraft:dust"),r.particle_key("minecraft:reverse_portal"),r.particle_key("minecraft:end_rod")]);
         let core = r.item_key("wither_storm:storm_core");
         *lock(&CORE_KEY) = Some(core);
         r.item_part(core, StormCore);
@@ -4937,6 +5071,8 @@ impl Hooks for WitherStormMod {
         r.block_part(beacon, SuperBeaconPart { support: false });
         let support_beacon = r.block_key("wither_storm:super_support_beacon");
         r.block_part(support_beacon, SuperBeaconPart { support: true });
+        let bomb=r.block_key("wither_storm:formidibomb");
+        r.block_part(bomb,FormidiAmbient);
 
         // 腐化目标方块 key 缓存（原版 52 条 tainting 归成 14 类）。
         {
@@ -8718,6 +8854,10 @@ fn adopt_primed_bombs(host: &mut dyn ServerHost) {
             if lock(&PRIMED_BOMBS).contains_key(&ent.id()) { continue; }
             if !ent.kind(host).map(|k| k.id(host) == "minecraft:block_display").unwrap_or(false) { continue; }
             let Some(tags) = ent.tags(host) else { continue };
+            if tags.iter().any(|t| t == BOMB_MASS_TAG) {
+                if !lock(&MASS_DEBRIS).contains_key(&ent.id()){let _=ent.discard(host);}
+                continue;
+            }
             if !tags.iter().any(|t| t == BOMB_TAG) { continue; }
             let formidi = tags.iter().any(|t| t == BOMB_FORMIDI_TAG);
             let remaining = tags.iter().filter_map(|t| t.strip_prefix(BOMB_TIME_PREFIX)?.parse::<u32>().ok()).min();
@@ -8820,6 +8960,7 @@ fn tick_inventory_bombs(host: &mut dyn ServerHost) {
 }
 
 fn process_blasts(host: &mut dyn ServerHost) {
+    tick_bomb_shocks(host);tick_mass_debris(host);
     let requests = std::mem::take(&mut *lock(&PENDING_BLASTS));
     for (dim, pos, formidi) in requests {
         // Ignition is transient: never detonate a different future block at this coordinate.
@@ -8848,9 +8989,8 @@ fn process_blasts(host: &mut dyn ServerHost) {
             if fuse.formidi && fuse.remaining % fuse.pulse_interval() == 0 {
                 play_block_sound(host, level, "wither_storm:formidibomb_pulse_loop", c, 2.0, 1.0 + (1.0 - fuse.remaining as f32 / 600.0)*0.5);
             }
-            if fuse.remaining % 5 == 0 {
-                send_particles(host, level, if fuse.formidi { 0 } else { 1 }, [c[0], p[1]+1.0, c[2]], [0.3,0.2,0.3], 0.04, 2);
-            }
+            if fuse.formidi {emit_primed_bomb_fx(host,level,c,fuse.remaining);}
+            else if fuse.remaining%5==0{send_particles(host,level,1,[c[0],p[1]+1.0,c[2]],[0.3,0.2,0.3],0.04,2);}
             if fuse.remaining % 20 == 0 {
                 if let Some(players) = level.online_players(host) {
                     for player in players {
@@ -8879,6 +9019,7 @@ fn detonate_bomb(host: &mut dyn ServerHost, level: LevelRef, c: [f64; 3], formid
     let radius = if formidi { 22.0 } else { 14.0 };
     // Resolve the progression hit only on the eligible form; normal later forms stay immune.
     let mut changed = false;
+    let mut mass_origins=Vec::new();
     if formidi {
         if let Some(ents) = level.all_entities(host) {
             for ent in ents {
@@ -8894,6 +9035,7 @@ fn detonate_bomb(host: &mut dyn ServerHost, level: LevelRef, c: [f64; 3], formid
                         st.consumed = STAGE_REQ[13];
                         st.final_torn = false;
                         st.recovery_ticks = logic::RECOVERY_TICKS;
+                        st.shake=st.shake.max(45);
                         st.last_target_pos = None;
                         st.target_id = None;
                         st.vx = 0.0; st.vy = 0.0; st.vz = 0.0;
@@ -8908,12 +9050,15 @@ fn detonate_bomb(host: &mut dyn ServerHost, level: LevelRef, c: [f64; 3], formid
                     let _ = ent.set_velocity(host, [0.0, 0.0, 0.0]);
                     sync_state(host, id, 13, 0.0, 0.0, level);
                     send_particles(host, level, 0, ep, [8.0,8.0,8.0], 0.4, 60);
+                    mass_origins.push((ep,id));
                 }
             }
         }
     }
     let _ = level.explode(host, None, c, radius, true, ExplosionInteraction::Tnt, ExplosionSettings::default());
     if formidi {
+        for (origin,id) in mass_origins{spawn_bomb_mass(host,level,origin,id);}
+        start_bomb_shock(host,level,c);
         play_block_sound(host, level, "wither_storm:formidibomb_explosion", c, 8.0, 0.6);
         if let Some(players) = level.online_players(host) {
             for p in players {
