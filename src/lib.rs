@@ -8,6 +8,7 @@
 //! 未加载区块保护、无风暴实体时跳过重负载逻辑、分阶段诊断（/witherstorm diag 可见）。
 
 mod logic;
+mod ambience;
 mod models;
 mod structures;
 mod symbiont_model;
@@ -94,8 +95,6 @@ static CLIENT_SICKNESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 const SICKNESS_SAVE_KEY: &str = "wither_storm_sickness_v1";
 const SICKNESS_TAG: &str = "ws_sickness_v1_";
 const SICKENED_TAG: &str = "ws_sickened";
-/// 客户端天象平滑：alpha 与 phase，对应原版 WitherStormAmbienceEffects 的 alpha/alphaO。
-static AMBIENCE: Mutex<(f32, f32, u8)> = Mutex::new((1.0, 1.0, 0));
 /// 客户端镜头震动：剩余 tick、总时长与强度。
 static SHAKE_CLIENT: Mutex<(u8, u8, f32)> = Mutex::new((0, 0, 0.0));
 static WITHER_SICKNESS_PNG: &[u8] = include_bytes!("../assets/wither_storm/textures/gui/wither_sickness.png");
@@ -5142,6 +5141,7 @@ impl Hooks for WitherStormMod {
     }
 
     fn server_stopping(&self, host: &mut dyn ServerHost, _event: &mut ServerStoppingEvent) {
+        ambience::server_reset();
         let states:Vec<_>=lock(&STORMS).iter().map(|(id,st)|(*id,st.consumed,st.recovery_ticks,st.hole_open,st.hole_timer,st.hole_need,st.dying||st.lethal_pending,st.death_ticks)).collect();
         for (id,consumed,recovery,open,elapsed,need,dying,death_tick) in states {
             if let Some(ent) = host.entity(id) {
@@ -5183,9 +5183,18 @@ impl Hooks for WitherStormMod {
         lock(&CLIENT_STORMS).clear();
         lock(&CLIENT_CLUSTER_SHAPES).clear();
         lock(&STORM_ANIM).clear();
-        *lock(&AMBIENCE) = (1.0, 1.0, 0);
+        ambience::client_reset();
         *lock(&SHAKE_CLIENT) = (0, 0, 0.0);
         CLIENT_SICKNESS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn client_level_unload(&self,_host:&mut dyn ClientHost,_event:&mut ClientLevelUnloadEvent<'_>){
+        ambience::client_reset();
+        lock(&CLIENT_STORMS).clear();
+        lock(&CLIENT_CLUSTER_SHAPES).clear();
+        lock(&STORM_ANIM).clear();
+        *lock(&SHAKE_CLIENT)=(0,0,0.);
+        DRAW_LOD.store(0,std::sync::atomic::Ordering::Relaxed);
     }
 
     fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
@@ -5221,6 +5230,7 @@ impl Hooks for WitherStormMod {
 
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         { let mut d = lock(&DIAG); d.reg_start = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed); }
+        ambience::register(r);
         let token = r
             .payload_handlers()
             .registrar("1")
@@ -5360,87 +5370,45 @@ impl Hooks for WitherStormMod {
         { let mut d = lock(&DIAG); d.reg_end = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed); }
     }
 
-    fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
-        let mut map = lock(&CLIENT_STORMS);
-        let any = !map.is_empty();
-        for st in map.values_mut() {
-            st.hurt = st.hurt.saturating_sub(1);
-        }
-        let storm_states: Vec<(u32, u8, bool)> = map.iter().map(|(id, st)| (*id, st.stage, st.flags & 2 != 0)).collect();
-        drop(map);
-        // 标题界面/没有风暴时不要调用 host.camera()：v1.52 起在标题每 tick 调它会让 iOS 主线程卡死。
-        // 这里只平滑恢复雾色，等真正进世界且存在风暴时再读取相机与实体。
-        if storm_states.is_empty() {
-            let mut sh = lock(&SHAKE_CLIENT);
-            if sh.0 > 0 { sh.0 -= 1; }
-            drop(sh);
-            let mut amb = lock(&AMBIENCE);
-            if amb.0 < 0.999 {
-                amb.0 += (1.0 - amb.0) / 100.0;
-                if amb.0 > 0.999 { amb.0 = 1.0; }
-            }
-            amb.2 = 0;
-            return;
-        }
-        // 原版 WitherStormAmbienceEffects.tick：选 consumed 最大的风暴（stage 单调对应），
-        // 按相机距风暴 200 格开始过渡，alpha 以 /25 平滑；无风暴时以 /100 回到 1。
-        let cam = host.camera().map(|c| c.position);
-        let storm_states_snapshot = storm_states.clone();
-        let mut best: Option<(u8, [f64; 3])> = None;
-        for (id, stage, dying) in storm_states {
-            if dying { continue; }
-            if let (Some(pos), Some(cam)) = (host.entity(id).and_then(|e| e.position(host)), cam) {
-                let d = ((pos[0]-cam[0]).powi(2)+(pos[1]-cam[1]).powi(2)+(pos[2]-cam[2]).powi(2)).sqrt();
-                if best.map(|(s, _)| stage > s).unwrap_or(true) { best = Some((stage, pos)); }
-                let _ = d;
-            }
-        }
-        // 远端渲染 LOD：按相机到最近风暴的距离决定跳过哪一档细小立方体。
-        if let Some(cam) = cam {
-            let mut nearest = f64::MAX;
-            for (id, _, _) in &storm_states_snapshot {
-                if let Some(p) = host.entity(*id).and_then(|e| e.position(host)) {
-                    let d = ((p[0]-cam[0]).powi(2)+(p[1]-cam[1]).powi(2)+(p[2]-cam[2]).powi(2)).sqrt();
-                    if d < nearest { nearest = d; }
+    fn client_tick_post(&self,host:&mut dyn ClientHost,_event:&mut ClientTickPostEvent){
+        let now=CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
+        let storm_states:Vec<_>={
+            let mut map=lock(&CLIENT_STORMS);
+            for st in map.values_mut(){st.hurt=st.hurt.saturating_sub(1);}
+            map.iter().map(|(&id,s)|(id,s.stage,s.flags,s.last_sync)).collect()
+        };
+        // No world-camera call at the title screen or during an idle world.
+        // The separate authoritative atmosphere snapshot can exist even when
+        // the distant actual model is outside the entity rendering range.
+        let camera=if !storm_states.is_empty()||ambience::needs_camera(now){host.camera()}else{None};
+        ambience::tick(host,camera.as_ref(),&storm_states,now);
+        // Preserve the previous model LOD logic (no change to effect density).
+        if let Some(cam)=camera.as_ref(){
+            let mut nearest=f64::MAX;
+            for &(id,_,_,_) in &storm_states{
+                if let Some(p)=host.entity(id).and_then(|e|e.position(host)){
+                    let d=((p[0]-cam.position[0]).powi(2)+(p[1]-cam.position[1]).powi(2)+(p[2]-cam.position[2]).powi(2)).sqrt();
+                    if d<nearest{nearest=d;}
                 }
             }
-            let lod = if nearest > 180.0 { 2 } else if nearest > 96.0 { 1 } else { 0 };
-            DRAW_LOD.store(lod, std::sync::atomic::Ordering::Relaxed);
+            let lod=if nearest>180.0{2}else if nearest>96.0{1}else{0};
+            DRAW_LOD.store(lod,std::sync::atomic::Ordering::Relaxed);
         }
-        let mut amb = lock(&AMBIENCE);
-        let target = if let (Some((stage, pos)), Some(cam)) = (best, cam) {
-            let phase = STAGE_PHASE[stage.min(16) as usize];
-            let dist = ((pos[0]-cam[0]).powi(2)+(pos[1]-cam[1]).powi(2)+(pos[2]-cam[2]).powi(2)).sqrt();
-            let distf = (((dist - 200.0) * 0.005) as f32).clamp(0.0, 1.0);
-            if phase < 5 { 1.0 }
-            else if phase == 5 {
-                let lo = STAGE_REQ[11.min(stage.min(16) as usize) as usize] as f64;
-                let hi = STAGE_REQ[13.min(stage.min(16) as usize) as usize] as f64;
-                let progress = if hi > lo { 0.5 } else { 0.5 };
-                (distf + ((1.0 - progress as f32).clamp(0.15, 1.0))).min(1.0)
-            } else {
-                (distf + 0.15).min(1.0)
-            }
-        } else { 1.0 };
-        amb.0 += (target - amb.0) / if best.is_some() { 25.0 } else { 100.0 };
-        amb.2 = best.map(|(s, _)| s).unwrap_or(0);
-        drop(amb);
-        // 镜头震动计倒计时。
-        let mut sh = lock(&SHAKE_CLIENT);
-        if sh.0 > 0 { sh.0 -= 1; }
+        let mut sh=lock(&SHAKE_CLIENT);if sh.0>0{sh.0-=1;}
     }
 
-    /// 原版 ViewportEvent.ComputeFogColor：雾色向默认 fogColor(133,69,62) 按 alpha 过渡。
-    fn compute_fog_color(&self, _host: &dyn ClientHost, event: &mut ComputeFogColorEvent<'_>) {
-        let alpha = {
-            let amb = lock(&AMBIENCE);
-            amb.0.clamp(0.0, 1.0)
-        };
-        if alpha >= 0.999 { return; }
-        let storm = [133.0f32 / 255.0, 69.0 / 255.0, 62.0 / 255.0];
-        for i in 0..3 {
-            event.rgb[i] = storm[i] + (event.rgb[i] - storm[i]) * alpha;
-        }
+    fn compute_sky_color(&self,_host:&dyn ClientHost,event:&mut ComputeSkyColorEvent<'_>){
+        *event.rgb=ambience::tint(*event.rgb,ambience::SKY,ambience::blend(event.partial));
+    }
+    fn compute_cloud_color(&self,_host:&dyn ClientHost,event:&mut ComputeCloudColorEvent<'_>){
+        // Do not create clouds or change the user's cloud alpha/settings.
+        *event.color=ambience::tint_cloud(*event.color,ambience::blend(event.partial));
+    }
+    fn compute_fog_color(&self,_host:&dyn ClientHost,event:&mut ComputeFogColorEvent<'_>){
+        // The original atmospheric effect must not replace water/lava/snow
+        // fog or other vanilla camera-submersion effects.
+        if event.fog_type!=mod_api::client::fog::FogType::Atmospheric{return}
+        *event.rgb=ambience::tint(*event.rgb,ambience::FOG,ambience::blend(event.partial));
     }
 
     /// 原版 PlayerCameraShaker：duration 内按 power*(rand*2-1)*duration/initialDuration 抖动。
@@ -7009,6 +6977,7 @@ impl Hooks for WitherStormMod {
         }
         if now % 20 == 0 { tick_bowels_players(host, now); }
         tick_symbionts(host, now);
+        ambience::sync(host,now);
     }
 }
 

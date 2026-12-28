@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.36-preview"
-description = "凋零风暴 1.64.36-preview：方块簇独立加速、螺旋飞升与拆解时真实簇坠落动画。"
+version = "1.64.37-preview"
+description = "凋零风暴 1.64.37-preview：真实吞噬进度渐暗天空、云层与雾色，保留完整风暴特效。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "4b223ca7fe863cf591b92b7fd7e31a14b6e64d252c25487b638bfbe80eda5bcbce2ebbd059c7aa7ea631c773a1a4bdda4a009bf4a0b8e4d574d1b3ed9cf70a1e"
+sha512 = "78dde3e1ffdeb0b875d9e81ca2e483d0b75830f8465e701169f4da8ef2316867391e086afb3e3c6cee90e983c9a3af240106c5a849baa2f11ccedf688293efc0"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
