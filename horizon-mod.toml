@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.37-preview"
-description = "凋零风暴 1.64.37-preview：真实吞噬进度渐暗天空、云层与雾色，保留完整风暴特效。"
+version = "1.64.38-preview"
+description = "凋零风暴 1.64.38-preview：患病生物主动攻击、凋零伤害、传播与击杀回血，保留完整风暴特效。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "78dde3e1ffdeb0b875d9e81ca2e483d0b75830f8465e701169f4da8ef2316867391e086afb3e3c6cee90e983c9a3af240106c5a849baa2f11ccedf688293efc0"
+sha512 = "44c2984cb795426c19c8de60c75240aca78cd0951af325bcdecae23cea710153876b59ea4dfcfa67c1f16da359e50bfa3a5ebd1e264a866a7cc0faa7c81d91c9"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

@@ -9,6 +9,7 @@
 
 mod logic;
 mod ambience;
+mod sickened;
 mod models;
 mod structures;
 mod symbiont_model;
@@ -5142,6 +5143,7 @@ impl Hooks for WitherStormMod {
 
     fn server_stopping(&self, host: &mut dyn ServerHost, _event: &mut ServerStoppingEvent) {
         ambience::server_reset();
+        sickened::reset();
         let states:Vec<_>=lock(&STORMS).iter().map(|(id,st)|(*id,st.consumed,st.recovery_ticks,st.hole_open,st.hole_timer,st.hole_need,st.dying||st.lethal_pending,st.death_ticks)).collect();
         for (id,consumed,recovery,open,elapsed,need,dying,death_tick) in states {
             if let Some(ent) = host.entity(id) {
@@ -5877,6 +5879,16 @@ impl Hooks for WitherStormMod {
         event.container.set_post_attack_invulnerability_ticks(8);
     }
 
+    fn living_change_target(&self,host:&dyn Host,event:&mut LivingChangeTargetEvent<'_>)->Flow{
+        sickened::change_target(host,event)
+    }
+    fn living_damage_post(&self,_host:&mut dyn LevelRandomHost,event:&mut LivingDamagePostEvent<'_>){
+        sickened::hit(event);
+    }
+    fn living_death_post(&self,host:&mut dyn ServerHost,event:&mut LivingDeathPostEvent<'_>){
+        sickened::finish(host,event);
+    }
+
     fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
         // A dying player retains the infection, but the lost max-health is reset.
         if let Some(player) = host.players().server_players().iter().find(|p| p.entity().id()==event.entity).copied() {
@@ -5961,8 +5973,8 @@ impl Hooks for WitherStormMod {
                         let mut drop=Compound::new();drop.insert("Item".into(),Tag::Compound(item));drop.insert("PickupDelay".into(),Tag::Short(10));
                         let _=host.summon(dlev.dimension_id(),"minecraft:item",dpos,drop);
                     }
-                } else if tags.iter().any(|t|t=="ws_infected") && !tags.iter().any(|t|t=="ws_conversion_done") {
-                    convert_sickened_on_death(host,dead_ent);
+                } else {
+                    sickened::capture(host,dead_ent,&tags,event);
                 }
                 if tags.iter().any(|t| t == "ws_core") {
                     lock(&CORE_DEFENSE_WARN).remove(&dead_ent.id());
@@ -6068,6 +6080,7 @@ impl Hooks for WitherStormMod {
         { let mut d = lock(&DIAG); if d.first_server_tick.is_none() { d.first_server_tick = Some(now); } }
         if now % 4 == 0 && !lock(&STORMS).is_empty() { refresh_held_items(host); }
         flush_defender_damage(host);
+        sickened::flush(host,now);
         if now%20==0{prune_defender_parts(host);}
         process_altar_cleanup(host);
         if now%5==0 {bowels_update_holds(host);}
@@ -7546,19 +7559,6 @@ fn cure_loaded_sickness(host:&mut dyn ServerHost){
         }
     }
 }
-fn convert_sickened_on_death(host:&mut dyn ServerHost,e:EntityRef){
-    let Some(kind)=e.kind(host).map(|k|k.id(host).to_string()) else{return};
-    if !logic::sickened_kind(&kind){return}
-    let (Some(pos),Some(level))=(e.position(host),e.level(host)) else{return};
-    if !e.add_tag(host,"ws_conversion_done"){return}
-    let mut nbt=Compound::new();
-    nbt.insert("Tags".into(),Tag::List(vec![Tag::String(SICKENED_TAG.into())]));
-    nbt.insert("PersistenceRequired".into(),Tag::Byte(1));
-    let name=e.name(host).unwrap_or_default();let name=name.strip_prefix("患病的").unwrap_or(&name);
-    nbt.insert("CustomName".into(),text_component(&format!("患病的{name}")));
-    if host.summon(level.dimension_id(),&kind,pos,nbt).is_none(){let _=e.remove_tag(host,"ws_conversion_done");}
-    else{play_sound(host,level,"wither_storm:mob_infected",pos,1.2,0.9);}
-}
 fn tick_sickness(host:&mut dyn ServerHost,now:u64){
     let main_ids:Vec<_>=lock(&STORMS).iter().filter(|(_,s)|s.stage>=3&&!s.dying&&!s.lethal_pending&&s.recovery_ticks==0).map(|(&id,s)|(id,s.stage)).collect();
     let mut sources=Vec::new();
@@ -7586,18 +7586,25 @@ fn tick_sickness(host:&mut dyn ServerHost,now:u64){
     if now%100!=0{return}
     for level in online_levels(host){
         let mut new_count=0;
-        for e in level.all_entities(host).unwrap_or_default(){
+        let mut field_budget=0;
+        let mut entities=level.all_entities(host).unwrap_or_default();
+        let n=entities.len();
+        if n>0 { entities.rotate_left(((now/100).wrapping_mul(32) % n as u64) as usize); }
+        for e in entities{
             if player_ids.contains(&e.id())||!e.is_alive(host).unwrap_or(false){continue}
             let (Some(l),Some(pos),Some(kind),Some(tags))=(host.living(e),e.position(host),e.kind(host),e.tags(host))else{continue};
             if tags.iter().any(|t|t==SICKENED_TAG){
                 if let Some(glow)=host.effect_key("minecraft:glowing"){let _=l.add_effect(host,&ActiveEffect::new(glow,120,0,false,false,false));}
                 if let Some(mob)=host.mob(e){
-                    let target=players.iter().filter(|p|!p.is_creative(host).unwrap_or(true)&&!p.is_spectator(host).unwrap_or(true)&&p.entity().level(host).map(|lv|lv.dimension_id()==level.dimension_id()).unwrap_or(false))
+                    let field_mob=sickened::field(&tags);
+                    let target=players.iter().filter(|p|!p.is_creative(host).unwrap_or(true)&&!p.is_spectator(host).unwrap_or(true)&&p.entity().is_alive(host)==Some(true)&&p.entity().level(host).map(|lv|lv.dimension_id()==level.dimension_id()).unwrap_or(false))
                         .filter_map(|p|p.entity().position(host).map(|pp|(p.entity(),pp))).filter(|(_,pp)|logic::in_range(pos,*pp,24.))
-                        .min_by(|a,b|logic::distance_sq(pos,a.1).total_cmp(&logic::distance_sq(pos,b.1)));
+                        .min_by(|a,b|logic::distance_sq(pos,a.1).total_cmp(&logic::distance_sq(pos,b.1)))
+                        .or_else(||if field_mob {sickened::field_target(host,level,e,pos,now,&mut field_budget)}else{None});
+                    if field_mob {sickened::track(host,e,target.map(|(t,_)|t),now);}
                     if let Some((target,pp))=target{
                         if let Some(tl)=host.living(target){let _=mob.set_target(host,Some(tl));}
-                        if logic::in_range(pos,pp,2.5){let _=target.hurt(host,"minecraft:mob_attack",3.0,Some(e),Some(e));}
+                        if logic::in_range(pos,pp,2.5){sickened::attack(host,level,e,target,pos,pp);}
                         else{let _=mob.move_to(host,pp,1.0);}
                     }else{let _=mob.set_target(host,None);}
                 }

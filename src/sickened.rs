@@ -1,0 +1,249 @@
+//! Field sickened are a faction, separate from the scripted bowels fight.
+//! CWSM 3.3/3.4 changelogs describe their targeting, wither on hits,
+//! spreading on kills, and recovery on kills. The vanilla templates remain.
+use super::*;
+
+const FIELD_RADIUS: f64 = 24.0;
+const MAX_FIELD_SEARCHES: usize = 32;
+const MAX_CANDIDATES: usize = 96;
+const KILL_HEAL: f32 = 3.0; // NCLR approximation, upstream public changelog gives no value.
+const WITHER_TICKS: i32 = 100;
+#[derive(Clone)]
+struct DeathCandidate {
+    victim_uuid: u128,
+    kind: String,
+    name: String,
+    dim: String,
+    pos: [f64; 3],
+    attacker: Option<(u32, u128)>,
+    tick: u64,
+    damage_type: String,
+    legacy: bool,
+}
+#[derive(Clone)]
+struct AttackTarget { attacker_uuid:u128, target_id:u32, target_uuid:u128, dim:String, expires:u64 }
+static TARGETS:LazyLock<Mutex<HashMap<u32,AttackTarget>>>=LazyLock::new(||Mutex::new(HashMap::new()));
+static HITS:LazyLock<Mutex<Vec<(u32,AttackTarget)>>>=LazyLock::new(||Mutex::new(Vec::new()));
+static PENDING: LazyLock<Mutex<HashMap<u32, DeathCandidate>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn special(tags: &[String]) -> bool {
+    tags.iter().any(|t| matches!(t.as_str(),
+        "wither_storm" | FRAGMENT_MARK | "ws_core" | "ws_core_mob" |
+        "ws_core_visual" | "ws_minion" | "ws_symbiont") ||
+        t.starts_with("ws_core_guard_")) ||
+        defense_slot(tags).is_some() || defense_part(tags).is_some()
+}
+fn sickened(tags: &[String]) -> bool { tags.iter().any(|t| t == SICKENED_TAG) }
+pub(crate) fn field(tags: &[String]) -> bool { sickened(tags) && !special(tags) }
+fn allowed_kind(kind: &str) -> bool {
+    kind.starts_with("minecraft:") && !logic::sickness_immune(kind) &&
+        !matches!(kind, "minecraft:wandering_trader" | "minecraft:allay")
+}
+fn can_convert(kind: &str) -> bool {
+    // The author specifically excludes conversion of ordinary iron golems.
+    kind != "minecraft:iron_golem" && logic::sickened_kind(kind)
+}
+fn ordinary_target(host: &dyn Host, e: EntityRef) -> bool {
+    let Some(tags) = e.tags(host) else { return false };
+    !special(&tags) && !sickened(&tags) &&
+        e.kind(host).is_some_and(|k| allowed_kind(&k.id(host)))
+}
+
+pub(crate) fn change_target(host: &dyn Host, event: &mut LivingChangeTargetEvent<'_>) -> Flow {
+    let Some(tags) = event.mob.entity().tags(host) else { return Flow::Continue };
+    if !sickened(&tags) { return Flow::Continue }
+    if let Some(new) = *event.new_target {
+        if new.entity().tags(host).is_some_and(|t| sickened(&t) || special(&t)) {
+            *event.new_target = None;
+        }
+    }
+    Flow::Continue
+}
+
+// Existing player priority is kept. When no player is in range, query only a
+// bounded local box for ordinary mobs; never do a second whole-level scan.
+pub(crate) fn field_target(
+    host: &dyn ServerHost, level: LevelRef, e: EntityRef, pos: [f64;3],
+    now: u64, budget: &mut usize,
+) -> Option<(EntityRef, [f64;3])> {
+    if *budget >= MAX_FIELD_SEARCHES { return None }
+    *budget += 1;
+    let mut ents = level.entities_in(host, pos.map(|v| v-FIELD_RADIUS), pos.map(|v| v+FIELD_RADIUS))?;
+    if ents.is_empty() { return None }
+    // Rotate the bounded sample in dense areas instead of always selecting
+    // the first entities returned by the engine.
+    let n = ents.len();
+    ents.rotate_left(((now/100).wrapping_add(e.id() as u64) % n as u64) as usize);
+    ents.into_iter().take(MAX_CANDIDATES)
+        .filter(|other| other.id()!=e.id() && other.is_alive(host)==Some(true) &&
+            host.mob(*other).is_some() && ordinary_target(host,*other) &&
+            host.living(*other).is_some_and(|l| !l.is_tamed(host).unwrap_or(false)))
+        .filter_map(|other| other.position(host).map(|p| (other,p)))
+        .filter(|(_,p)| logic::in_range(pos,*p,FIELD_RADIUS))
+        .min_by(|a,b| logic::distance_sq(pos,a.1).total_cmp(&logic::distance_sq(pos,b.1)))
+}
+
+// The native Post callback has no writable entity host. Remember the exact
+// target and UUID from the server's actual selection, then defer a positive
+// health-damage notification until a writable host can revalidate both ends.
+pub(crate) fn track(host:&mut dyn ServerHost, mob:EntityRef, target:Option<EntityRef>, now:u64) {
+    let entry=target.and_then(|t| {
+        Some(AttackTarget{attacker_uuid:mob.uuid(host)?,target_id:t.id(),target_uuid:t.uuid(host)?,
+            dim:mob.level(host)?.dimension_id().to_string(),expires:now.saturating_add(105)})
+    });
+    let mut map=lock(&TARGETS);
+    map.remove(&mob.id());
+    if let Some(v)=entry.filter(|_|map.len()<128) {map.insert(mob.id(),v);}
+}
+fn actual_hit(t:&AttackTarget, victim:u32, damage:f32, damage_type:&str, now:u64) -> bool {
+    victim==t.target_id && damage.is_finite() && damage>0. && now<=t.expires &&
+        matches!(damage_type,"minecraft:mob_attack"|"minecraft:arrow"|"minecraft:trident"|"minecraft:sting")
+}
+pub(crate) fn hit(event:&LivingDamagePostEvent<'_>) {
+    let attacker=event.source.causing as u32;
+    if attacker==0 {return}
+    let now=*lock(&TICK_COUNTER);
+    let entry=lock(&TARGETS).get(&attacker).cloned();
+    let Some(entry)=entry.filter(|t|actual_hit(t,event.entity as u32,event.container.health_damage(),event.source.damage_type,now)) else {return};
+    let mut hits=lock(&HITS);
+    if hits.len()<128 && !hits.iter().any(|(id,t)|*id==attacker && t.target_uuid==entry.target_uuid) {hits.push((attacker,entry));}
+}
+pub(crate) fn flush(host:&mut dyn ServerHost,now:u64) {
+    let hits=std::mem::take(&mut *lock(&HITS));
+    for (id,t) in hits {
+        if now>t.expires {continue}
+        let (Some(a),Some(v))=(host.entity(id),host.entity(t.target_id))else{continue};
+        if a.uuid(host)!=Some(t.attacker_uuid) || v.uuid(host)!=Some(t.target_uuid) ||
+            a.is_alive(host)!=Some(true) || v.is_alive(host)!=Some(true) ||
+            !a.level(host).is_some_and(|l|l.dimension_id()==t.dim) ||
+            !v.level(host).is_some_and(|l|l.dimension_id()==t.dim) ||
+            !a.tags(host).is_some_and(|s|field(&s)) || !ordinary_target(host,v) {continue}
+        if host.players().server_players().iter().any(|p|p.entity().id()==v.id() &&
+            (p.is_creative(host).unwrap_or(true)||p.is_spectator(host).unwrap_or(true))) {continue}
+        if let (Some(living),Some(key))=(host.living(v),host.effect_key("minecraft:wither")) {
+            let _=living.add_effect(host,&ActiveEffect::new(key,WITHER_TICKS,0,false,true,true));
+        }
+    }
+    // Expiry is checked independently of whether a hit was queued.
+    lock(&TARGETS).retain(|_,t|now<=t.expires);
+    lock(&PENDING).retain(|_,c|now.saturating_sub(c.tick)<=2);
+}
+pub(crate) fn attack(host: &mut dyn ServerHost, level: LevelRef, mob: EntityRef,
+    target: EntityRef, pos: [f64;3], other: [f64;3]) {
+    if !logic::in_range(pos,other,2.5) { return }
+    let from=[pos[0],pos[1]+0.8,pos[2]];
+    let to=[other[0],other[1]+0.8,other[2]];
+    if !level.clip(host,from,to,ClipBlock::Collider,ClipFluid::None)
+        .is_some_and(|h| h.miss && !h.world_border) { return }
+    let _=target.hurt(host,"minecraft:mob_attack",3.0,Some(mob),Some(mob));
+}
+
+// Track the exact pre-death victim and source, but don't convert before a
+// cancellable death event has actually completed. The normal death tail is
+// authoritative, including if vanilla replaces a villager with a zombie.
+pub(crate) fn capture(host: &mut dyn ServerHost, e: EntityRef, tags: &[String],
+    event: &LivingDeathEvent<'_>) {
+    if special(tags) || sickened(tags) || tags.iter().any(|t| t=="ws_conversion_done") { return }
+    let Some(kind)=e.kind(host).map(|k|k.id(host)) else { return };
+    if !allowed_kind(&kind) { return }
+    let legacy=tags.iter().any(|t| t=="ws_infected") && can_convert(&kind);
+    let attacker=host.entity(event.source.causing as u32).filter(|a| a.id()!=e.id())
+        .and_then(|a| {
+            let t=a.tags(host)?;
+            if !field(&t) || a.is_alive(host)!=Some(true) ||
+                a.level(host)?.dimension_id()!=e.level(host)?.dimension_id() ||
+                host.living(a)?.is_tamed(host).unwrap_or(false) { return None }
+            Some((a.id(),a.uuid(host)?))
+        });
+    // Only a real source kill, or an already active infection, qualifies.
+    // Preserve tamed pets from the *new* opportunistic spread path.
+    if !legacy && (attacker.is_none() ||
+        host.living(e).is_some_and(|l|l.is_tamed(host).unwrap_or(false))) { return }
+    let (Some(victim_uuid),Some(pos),Some(level)) = (e.uuid(host),e.position(host),e.level(host)) else { return };
+    let tick=*lock(&TICK_COUNTER);
+    let entry=DeathCandidate{victim_uuid,kind,name:e.name(host).unwrap_or_default(),
+        dim:level.dimension_id().to_string(),pos,attacker,tick,damage_type:event.source.damage_type.to_string(),legacy};
+    let mut queue=lock(&PENDING);
+    if queue.len()<128 || queue.contains_key(&e.id()) { queue.insert(e.id(),entry); }
+}
+fn matches_death(c:&DeathCandidate, tick:u64, damage_type:&str, attacker:u32)->bool{
+    tick.saturating_sub(c.tick)<=2 && tick>=c.tick && damage_type==c.damage_type &&
+        (c.legacy || c.attacker.is_some_and(|(id,_)|attacker==id))
+}
+pub(crate) fn finish(host: &mut dyn ServerHost, event: &LivingDeathPostEvent<'_>) {
+    let Some(c) = lock(&PENDING).remove(&event.entity) else { return };
+    let tick=*lock(&TICK_COUNTER);
+    if !matches_death(&c,tick,event.damage_type,event.attacker) { return }
+    // Some death tails borrow the dying body out of the level. If the id
+    // resolves at all, it must still be the same uuid and dead.
+    if let Some(e)=host.entity(event.entity) {
+        if e.uuid(host)!=Some(c.victim_uuid) || e.is_alive(host)!=Some(false) {return}
+    }
+    let killer=c.attacker.filter(|(id,_)|event.attacker==*id)
+        .and_then(|(id,uuid)| {
+            let k=host.entity(id)?;
+            if k.uuid(host)==Some(uuid) && k.is_alive(host)==Some(true) &&
+                k.level(host).is_some_and(|l|l.dimension_id()==c.dim) &&
+                k.tags(host).is_some_and(|t|field(&t)) {Some(k)}else{None}
+        });
+    if !c.legacy && killer.is_none(){return}
+    // Heal only the verified killer. A real ordinary kill need not have a
+    // matching sickened template for this part (for example an iron golem).
+    if let Some(l)=killer.and_then(|k|host.living(k)) { let _=l.heal(host,KILL_HEAL); }
+    if !can_convert(&c.kind) { return }
+    let Some(level)=host.level(&c.dim) else { return };
+    if !level.is_loaded(host,c.pos.map(|v|v.floor() as i32)) { return }
+    let mut nbt=Compound::new();
+    nbt.insert("Tags".into(),Tag::List(vec![Tag::String(SICKENED_TAG.into())]));
+    nbt.insert("PersistenceRequired".into(),Tag::Byte(1));
+    let plain=c.name.strip_prefix("患病的").unwrap_or(&c.name);
+    nbt.insert("CustomName".into(),text_component(&format!("患病的{plain}")));
+    if host.summon(&c.dim,&c.kind,c.pos,nbt).is_some() {
+        play_sound(host,level,"wither_storm:mob_infected",c.pos,1.2,0.9);
+    }
+}
+pub(crate) fn reset() { lock(&PENDING).clear();lock(&TARGETS).clear();lock(&HITS).clear(); }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn tags(vals:&[&str])->Vec<String>{vals.iter().map(|v|v.to_string()).collect()}
+    #[test] fn faction_excludes_scripted_and_ordinary() {
+        assert!(field(&tags(&[SICKENED_TAG])));
+        assert!(!field(&tags(&[SICKENED_TAG,"ws_core_mob"])));
+        assert!(!field(&tags(&["ws_infected"])));
+        assert!(special(&tags(&["ws_core_guard_0"])));
+        assert!(special(&tags(&[FRAGMENT_MARK])));
+    }
+    #[test] fn post_damage_requires_the_real_selected_target_and_health_loss() {
+        let t=AttackTarget{attacker_uuid:1,target_id:7,target_uuid:2,dim:"minecraft:overworld".into(),expires:105};
+        assert!(actual_hit(&t,7,1.,"minecraft:mob_attack",104));
+        assert!(actual_hit(&t,7,1.,"minecraft:arrow",104));
+        assert!(!actual_hit(&t,7,0.,"minecraft:mob_attack",104));
+        assert!(!actual_hit(&t,8,1.,"minecraft:mob_attack",104));
+        assert!(!actual_hit(&t,7,1.,"minecraft:wither",104));
+        assert!(!actual_hit(&t,7,1.,"minecraft:mob_attack",106));
+    }
+    #[test] fn death_confirmation_is_bounded_and_requires_source() {
+        let mut c=DeathCandidate{victim_uuid:4,kind:"minecraft:pig".into(),name:"pig".into(),dim:"minecraft:overworld".into(),
+            pos:[0.,64.,0.],attacker:Some((23,9)),tick:100,damage_type:"minecraft:mob_attack".into(),legacy:false};
+        assert!(matches_death(&c,101,"minecraft:mob_attack",23));
+        assert!(!matches_death(&c,103,"minecraft:mob_attack",23));
+        assert!(!matches_death(&c,101,"minecraft:mob_attack",24));
+        assert!(!matches_death(&c,101,"minecraft:fall",23));
+        assert!(!matches_death(&c,99,"minecraft:mob_attack",23));
+        // Existing exposure-based deaths retain their original cause.
+        c.legacy=true;c.attacker=None;c.damage_type="minecraft:wither".into();
+        assert!(matches_death(&c,100,"minecraft:wither",0));
+    }
+    #[test] fn ordinary_mob_and_conversion_rules_differ() {
+        assert!(allowed_kind("minecraft:iron_golem"));
+        assert!(!can_convert("minecraft:iron_golem"));
+        assert!(can_convert("minecraft:villager"));
+        assert!(can_convert("minecraft:chicken"));
+        assert!(!allowed_kind("mod:maid"));
+        assert!(!allowed_kind("minecraft:wither"));
+        assert!(!can_convert("minecraft:player"));
+    }
+}
