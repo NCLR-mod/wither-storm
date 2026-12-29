@@ -559,6 +559,41 @@ pub fn pull_velocity(p: [f64; 3], target: [f64; 3], speed: f64) -> [f64; 3] {
     if !d.is_finite() || d < 0.001 { return [0.0;3]; }
     std::array::from_fn(|i| (target[i]-p[i])/d*speed.min(d))
 }
+/// The original v3.5 item absorption and v4.2 small-slime tornado use
+/// inward spirals while preserving the existing NCLR pull-speed budget.
+/// The original published notes do not expose the exact curve constants.
+pub fn tracked_absorption_velocity(p:[f64;3],target:[f64;3],speed:f64)->[f64;3]{
+    let d=std::array::from_fn::<_,3,_>(|i|target[i]-p[i]);
+    let dist=d.iter().map(|v|v*v).sum::<f64>().sqrt();
+    if !dist.is_finite()||dist<0.001||!speed.is_finite()||speed<=0.{return [0.;3]}
+    if dist<3.0{return pull_velocity(p,target,speed)}
+    let horizontal=hypot2(d[0],d[2]);
+    let swirl=(horizontal/12.0).clamp(0.,1.)*0.60;
+    let v=[d[0]+d[2]*swirl,d[1],d[2]-d[0]*swirl];
+    let norm=v.iter().map(|x|x*x).sum::<f64>().sqrt();
+    v.map(|x|x/norm*speed.min(dist))
+}
+/// Use registry IDs and live dimensions, not translated/custom names. The
+/// vanilla size-one slime family is below 0.75 on both axes (larger sizes
+/// use the normal beam path rather than automatic mass suction).
+pub fn tracked_small_slime(id:&str,dimensions:Option<[f64;2]>)->bool{
+    matches!(id,"minecraft:slime"|"minecraft:magma_cube") && dimensions.is_some_and(|d|d.iter().all(|v|v.is_finite()&&*v>0.&&*v<0.75))
+}
+/// Original 3.5 hunchback water-mob exclusion and 3.5.1 armor-stand exclusion.
+pub fn storm_ignores_mob(id:&str,phase:u8)->bool{
+    id=="minecraft:armor_stand" || (phase<=3&&matches!(id,
+        "minecraft:cod"|"minecraft:salmon"|"minecraft:pufferfish"|"minecraft:tropical_fish"|"minecraft:tadpole"|"minecraft:squid"|"minecraft:glow_squid"))
+}
+#[test]fn tracked_tornado_converges_respects_speed_and_registry_identity(){
+    let t=[0.,30.,0.];let mut p=[40.,4.,10.];let mut swept=0.;
+    for _ in 0..180 {let v=tracked_absorption_velocity(p,t,0.5);let before=distance_sq(p,t);swept+=(p[0]*v[2]-p[2]*v[0]).abs();assert!(v.iter().map(|x|x*x).sum::<f64>().sqrt()<=0.500001);p=std::array::from_fn(|i|p[i]+v[i]);assert!(distance_sq(p,t)<=before+1e-9);}
+    assert!(swept>10.&&distance_sq(p,t)<0.01);assert_eq!(tracked_absorption_velocity([f64::NAN,0.,0.],t,0.5),[0.;3]);
+    assert_eq!(tracked_absorption_velocity([0.,29.,0.],t,0.5),[0.,0.5,0.]);
+    assert!(tracked_small_slime("minecraft:slime",Some([0.52,0.52])));assert!(tracked_small_slime("minecraft:magma_cube",Some([0.52,0.52])));
+    assert!(!tracked_small_slime("minecraft:slime",Some([1.04,1.04])));assert!(!tracked_small_slime("minecraft:slime",None));assert!(!tracked_small_slime("minecraft:pig",Some([0.5,0.5])));
+    for kind in ["minecraft:cod","minecraft:salmon","minecraft:pufferfish","minecraft:tropical_fish","minecraft:tadpole","minecraft:squid","minecraft:glow_squid"]{assert!(storm_ignores_mob(kind,3));assert!(!storm_ignores_mob(kind,4));}
+    assert!(storm_ignores_mob("minecraft:armor_stand",7));assert!(!storm_ignores_mob("minecraft:zombie",2));assert!(!storm_ignores_mob("minecraft:item",2));
+}
 /// Each flying cluster has its own loaded lifetime, not the storm's age.
 /// The port's existing speed cap is preserved. Ground clusters curve around
 /// the absorption point; head clusters remain in their individual beam.

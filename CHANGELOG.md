@@ -1,3 +1,8 @@
+## 1.64.41-preview - Original passive absorption spirals
+
+- Original author 1.19.4-3.5 / 1.20.1-4.2 changelog: loose items and small slimes follow an inward tornado curve. Keep the live pull-speed cap and reduce tangent near the collection point; no extra scans, particles or permanent state. Only actual registry slime/magma cube with size-one live dimensions uses passive suction; larger slimes still use normal beams, not a custom display-name test. Curve constants are NCLR adaptation, not claimed source-exact.
+- Original 3.5 / 3.5.1 target exclusions: hunchback fish and squid excluded from mob pickup; armor stands excluded in main and fragments. Actual item stack, death, discard and growth confirmation rules unchanged. iOS motion and visual acceptance pending.
+
 ## 1.64.39-preview — 幼年风暴危机进化
 
 - 对照 [原作者 3.4 更新记录](https://github.com/nonamecrackers2/cwsm-update-info/blob/main/1.19.4-3.4-changelog.md) 与 [原版风暴阶段说明](https://crackerswitherstormmod.wiki.gg/wiki/Wither_Storm)：幼年 0.0–3.2 阶段生命被正常伤害耗尽时，应强制进化至 4.0，而不是完成最终胜利。此次在真实 NCLR `living_death` 前置钩子确认本体及原生伤害来源，先实际恢复正生命并读回，才取消死亡，避免宿主对零生命被取消实体的 20 tick 自动清理。保持同一实体、UUID、位置、飞行和已有块簇，不进入旧退场/胜利记录/掉落/经验路径，无重复召唤。原版作者未公布精确的提前健康阈值；此处采用公开玩法描述的真实致命伤害，而非猜测非致命阈值。

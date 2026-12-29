@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.40-preview"
-description = "凋零风暴 1.64.40-preview：六次独立牵引接触感染，保留完整特效。"
+version = "1.64.41-preview"
+description = "凋零风暴 1.64.41-preview：原版物品与小史莱姆旋涡吸收，保留完整特效与机制。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "47077bed3cf91c1a76195d78d6997836d751e841d905d1223bffbc982bac0e6fef386eeeb4d6f4115bff5cf4d94b18c5ef4ba34e49091e67406697a093c7c946"
+sha512 = "c8ca1976e8eaeb952c1b0c23801f262e0d2fa31171a7af04d89de04f6998830eaf9f59a64cb6d7cc42dab3cd4b70c88641f42ac2c399d6f7b5596a14dc0dd734"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

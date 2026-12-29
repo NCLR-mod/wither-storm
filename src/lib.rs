@@ -7405,7 +7405,8 @@ fn pull_entities_original(
         let dy = op[1] - pos[1];
         let dz = op[2] - pos[2];
         if dx * dx + dz * dz > search_r * search_r || dy.abs() > search_y + 60.0 { continue; }
-        if other.kind(host).map(|k| k.id(host) == "minecraft:block_display").unwrap_or(false) { continue; }
+        let Some(kind)=other.kind(host).map(|k|k.id(host)) else{continue};
+        if kind=="minecraft:block_display"||logic::storm_ignores_mob(&kind,phase){continue;}
         if other.tags(host).map(|t| t.iter().any(|x| x == "wither_storm" || x == FRAGMENT_MARK || x == "ws_core" || x == "ws_minion" || x == "ws_infected" || x == "ws_flaming_skull" || x == "ws_cluster")).unwrap_or(false) { continue; }
         let living = host.living(other);
         let name = other.name(host).unwrap_or_default();
@@ -7438,7 +7439,8 @@ fn pull_entities_original(
             let d = ((op[0]-pos[0]).powi(2)+(op[1]-pos[1]).powi(2)+(op[2]-pos[2]).powi(2)).sqrt();
             if d >= lim { continue; }
         }
-        let is_slime = living.is_some() && (name.contains("史莱姆") || name.to_lowercase().contains("slime") || name.contains("岩浆怪"));
+        let is_slime= living.is_some() && matches!(kind.as_str(),"minecraft:slime"|"minecraft:magma_cube")
+            && logic::tracked_small_slime(&kind,other.dimensions(host));
         let ep3 = [op[0], op[1] + 0.5, op[2]];
 
         // 1. tracked 物品/史莱姆：consumptionRadius+50(+100) 内，以 0.5 拉向吸收点。
@@ -7457,13 +7459,9 @@ fn pull_entities_original(
                     }
                     continue;
                 }
-                let d = [absorption[0]-op[0], absorption[1]-op[1]-0.5, absorption[2]-op[2]];
-                let dl = (d[0]*d[0]+d[1]*d[1]+d[2]*d[2]).sqrt().max(0.001);
-                if dl >= 320.0 {
-                    let _ = other.teleport_to(host, absorption, None);
-                } else {
-                    let _ = other.set_velocity(host, [d[0]/dl*0.5, d[1]/dl*0.5, d[2]/dl*0.5]);
-                }
+                // Only passive tracked item/small-slime absorption spirals.
+                // Do not teleport a distant candidate straight into the body.
+                let _=other.set_velocity(host,logic::tracked_absorption_velocity(ep3,absorption,0.5));
                 continue;
             }
             // 掉落物/史莱姆不在 tracked 范围时，仍可能落在牵引光束里被拉。
@@ -9450,6 +9448,7 @@ fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef
     let upper = std::array::from_fn(|i| anchor[i].max(end[i])+6.0);
     for e in level.entities_in(host,lower,upper).unwrap_or_default().into_iter().take(48) {
         if e.id()==fragment.id() || player_ids.contains(&e.id()) { continue; }
+        if e.kind(host).is_none_or(|k|logic::storm_ignores_mob(&k.id(host),6)){continue;}
         if e.tags(host).map(|t| t.iter().any(|x| matches!(x.as_str(),"wither_storm" | "ws_core" | "ws_minion" | "ws_symbiont" | "ws_cluster" | BOMB_TAG | "ws_infected"))).unwrap_or(true) { continue; }
         let Some(pos) = e.position(host) else { continue };
         let pp = [pos[0],pos[1]+0.5,pos[2]];
