@@ -1346,6 +1346,30 @@ pub fn nearest_head_target(anchor:[f64;3],players:&[(u32,[f64;3])],range:f64)->O
         (d.is_finite()&&d>1e-6&&d<=range*range).then_some((*id,*pos,d))
     }).min_by(|a,b|a.2.total_cmp(&b.2).then(a.0.cmp(&b.0))).map(|x|x.1)
 }
+/// Smooth, deterministic independent scanning. No entity position enters the
+/// aim; waypoint interpolation avoids snapping even when a player runs away.
+pub fn scan_head_direction(id:u32,age:u64,slot:usize)->[f64;3]{
+    fn rand(mut n:u64)->f64{n^=n>>30;n=n.wrapping_mul(0xbf58476d1ce4e5b9);n^=n>>27;n=n.wrapping_mul(0x94d049bb133111eb);n^=n>>31;(n>>11)as f64/9007199254740992.}
+    let seed=(id as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (slot as u64).wrapping_mul(0x517cc1b727220a95);
+    let period=480+slot as u64*67;
+    let t=age.wrapping_add(slot as u64*83);let step=t/period;let f=(t%period)as f64/period as f64;let f=f*f*(3.-2.*f);
+    let sample=|index:u64,axis:u64|rand(seed^index.wrapping_mul(0x9e3779b97f4a7c15)^axis);
+    let blend=|axis:u64|sample(step,axis)*(1.-f)+sample(step+1,axis)*f;
+    // Slowly rotate through the world while each head wanders in its own sector.
+    let yaw=(rand(u64::from(id)^0x30fa)*360.+slot as f64*120.+(age%3000)as f64*0.12+(blend(11)-0.5)*104.).to_radians();
+    let down=(32.+blend(29)*38.).to_radians();
+    [-yaw.sin()*down.cos(),-down.sin(),yaw.cos()*down.cos()]
+}
+pub fn tractor_contains(beam:Beam,p:[f64;3],scale:f64)->bool{
+    if beam.contains(p){return true}
+    let delta=std::array::from_fn::<_,3,_>(|i|p[i]-beam.origin[i]);
+    let along=delta.iter().zip(beam.dir).map(|(a,b)|a*b).sum::<f64>();
+    if !along.is_finite()||along<0.||along>beam.length{return false}
+    let (full,start,end)=tractor_visual_profile(scale,None);
+    let radius=start+(end-start)*(along/full.max(1e-6)).clamp(0.,1.);
+    let radial=delta.iter().zip(beam.dir).map(|(a,b)|(a-b*along).powi(2)).sum::<f64>();
+    radial<=radius*radius
+}
 pub fn head_angles(dir:[f64;3],body_yaw:f64)->(f32,f32){
     let y=((-dir[0]).atan2(dir[2]).to_degrees()-body_yaw+180.0).rem_euclid(360.0)-180.0;
     (y as f32,dir[1].atan2(dir[0].hypot(dir[2])).to_degrees() as f32)
@@ -1368,4 +1392,27 @@ fn independent_head_aim_and_taper(){
     assert_eq!(truncate_visual_beam(90.0,0.1,5.0,None),(90.0,5.0));
     let (l,w)=truncate_visual_beam(90.0,0.1,5.0,Some(45.5));
     assert_eq!(l,45.0);assert!((w-2.55).abs()<1e-8);
+}
+
+#[test]fn scan_is_continuous_independent_and_downward(){
+ let mut max_angle: f64=0.;
+ for t in 0..1600{
+  let a=scan_head_direction(42,t,0);let b=scan_head_direction(42,t+1,0);
+  let dot=a.iter().zip(b).map(|(x,y)|x*y).sum::<f64>().clamp(-1.,1.);
+  max_angle=max_angle.max(dot.acos().to_degrees());
+  assert!(a[1]< -0.5);assert!((a.iter().map(|v|v*v).sum::<f64>()-1.).abs()<1e-9);
+ }
+ assert!(max_angle<0.6);assert_ne!(scan_head_direction(42,200,0),scan_head_direction(42,200,1));
+ assert_ne!(scan_head_direction(42,200,0),scan_head_direction(42,1100,0));
+ let ray=Beam::toward([0.;3],[0.,0.,1.],180.).unwrap();
+ assert!(tractor_contains(ray,[8.,0.,170.],3.));assert!(!tractor_contains(ray,[8.,0.,190.],3.));
+}
+
+pub fn cached_mob_pull_velocity(p:[f64;3],head:[f64;3],absorb:[f64;3],speed:f64)->[f64;3]{
+    if distance_sq(p,head)<20.*20.{pull_velocity(p,absorb,0.5)}else{pull_velocity(p,head,speed.clamp(0.15,0.25))}
+}
+#[test]fn cached_live_mob_approach_keeps_native_speed_and_switches_near_head(){
+    let head=[0.,50.,0.];let absorb=[2.,50.,0.];
+    let p=[0.,10.,0.];let v=cached_mob_pull_velocity(p,head,absorb,0.2);assert!((v[1]-0.2).abs()<1e-9);
+    let near=[0.,45.,0.];let v=cached_mob_pull_velocity(near,head,absorb,0.2);assert!(v[0]>0.&&v[1]>0.);assert!((distance_sq(v,[0.;3]).sqrt()-0.5).abs()<1e-9);
 }

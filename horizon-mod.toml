@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.42-preview"
-description = "凋零风暴 1.64.42-preview：独立头部受击闪红、摇头与牵引光束恢复，保留完整特效。"
+version = "1.64.43-preview"
+description = "凋零风暴 1.64.43-preview：独立缓慢光束扫描、真实生物攻击与原版碎屑环透明贴图。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "2f18147dc7d6c6636d3c1cd6c8c27f6cc5e46c7c5b0b57ec46111962e3386e157e31883bfa6897b4ce9d7cfc23830cb69791827c759b2ef247028e9949112564"
+sha512 = "f6185f44448a79529a6d12e0bc1c750bd7ab19adaf7f7f42d5d7dc003a86f39a88463c944359d0f4f1a1001a9d5b34929ce282354f3a2e1939f63980286ac97f"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

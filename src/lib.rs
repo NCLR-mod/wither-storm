@@ -39,6 +39,11 @@ const BODY_SPRITE: &str = "wither_storm:block/wither_storm_body";
 const EMISSIVE_SPRITE: &str = "wither_storm:block/wither_storm_emissive";
 const INVUL_SPRITE: &str = "wither_storm:block/wither_storm_invulnerable";
 const DEBRIS_RING_SPRITE: &str = "wither_storm:block/wither_storm_debris_ring";
+const RING_PIPELINE_ID:&str="wither_storm:debris_ring_translucent";
+static RING_PIPELINE:Mutex<Option<RenderPipelineRef>>=Mutex::new(None);
+fn resolve_ring_pipeline(host:&dyn ClientHost){
+    *lock(&RING_PIPELINE)=Identifier::parse(RING_PIPELINE_ID).ok().and_then(|id|host.render_assets().render_pipeline(&id).ok());
+}
 const BEAM_SPRITE: &str = "wither_storm:block/wither_storm_beam";
 const SYMBIONT_SPRITE: &str = "wither_storm:entity/withered_symbiont";
 const SYMBIONT_EMISSIVE_SPRITE: &str = "wither_storm:entity/withered_symbiont_emissive";
@@ -1510,34 +1515,48 @@ fn submit_world_debris_rings(host: &dyn ClientHost, view: &WorldRenderView, draw
         // baseAlpha = clamp((400 - distance) * 0.005, 0.2, 0.5)。
         let base_alpha = ((400.0 - distance) * 0.005).clamp(0.2, 0.5) * opacity as f64;
         if base_alpha < 0.01 { continue; }
-        let mut quads: Vec<WorldQuad> = Vec::with_capacity(456);
-        for &(segments, bot, top, y, top_y, speed, clockwise, req) in rings.iter() {
-            if phase < req { continue; }
-            let spin = tick * speed as f64 * if clockwise { 1.0 } else { -1.0 };
-            let theta = std::f64::consts::TAU / segments as f64;
-            let point = |angle: f64, v: f64| -> [f64; 3] {
-                let rad = bot as f64 + (top - bot) as f64 * v;
-                let yy = y as f64 + (top_y - y) as f64 * v;
-                [pos[0] + angle.cos() * rad, pos[1] + yy, pos[2] + angle.sin() * rad]
+        // Prefer the real original 256x256 debris texture, preserving every
+        // alpha pixel, stippled cloud and faded edge. One actual quad per
+        // original ring sector, not a stack of flat-colour bands.
+        let pipeline=*lock(&RING_PIPELINE);
+        let mut textured:Vec<PipelineQuad>=Vec::with_capacity(114);
+        let mut fallback:Vec<WorldQuad>=Vec::new();
+        for &(segments,bot,top,y,top_y,speed,clockwise,req) in &rings{
+            if phase<req{continue}
+            let spin=tick*speed as f64*if clockwise{1.0}else{-1.0};
+            let theta=std::f64::consts::TAU/segments as f64;
+            let point=|angle:f64,v:f64|-> [f64;3]{
+                let rad=bot as f64+(top-bot)as f64*v;let yy=y as f64+(top_y-y)as f64*v;
+                [pos[0]+angle.cos()*rad,pos[1]+yy,pos[2]+angle.sin()*rad]
             };
-            for i in 0..segments {
-                let a1 = theta * i as f64 + spin;
-                let a2 = theta * (i as f64 + 1.0) + spin;
-                for gy in 0..4usize {
-                    let v0 = gy as f64 / 4.0;
-                    let v1 = (gy as f64 + 1.0) / 4.0;
-                    // The old gx loop drew four different colors on the *same*
-                    // quad, causing 4x serialization and excessive alpha overdraw.
-                    let color = logic::ring_band_color(RING_TEX_GRID[gy], base_alpha);
-                    if color >> 24 < 2 { continue; }
-                    let corners = [point(a1, v1), point(a1, v0), point(a2, v0), point(a2, v1)];
-                    quads.push(WorldQuad::new(corners, color, WorldDepth::Tested));
-                }
+            let alpha=(base_alpha*255.).round().clamp(0.,255.)as u32;
+            for i in 0..segments{
+                let a1=theta*i as f64+spin;let a2=a1+theta;
+                textured.push(PipelineQuad::spanning([point(a1,1.),point(a1,0.),point(a2,0.),point(a2,1.)],(alpha<<24)|0xffffff));
             }
         }
-        if !quads.is_empty() {
-            let _ = draw.quads(&quads);
+        if let Some(p)=pipeline{
+            if !textured.is_empty()&&draw.pipeline_quads(p,&textured).is_ok(){continue}
         }
+        // Optional pipeline unavailable on an older GPU/atlas: sample the
+        // original texture into distinct circumferential pieces, no overdraw.
+        for &(segments,bot,top,y,top_y,speed,clockwise,req) in &rings{
+            if phase<req{continue}
+            let spin=tick*speed as f64*if clockwise{1.0}else{-1.0};
+            let theta=std::f64::consts::TAU/segments as f64;
+            let point=|angle:f64,v:f64|-> [f64;3]{
+                let rad=bot as f64+(top-bot)as f64*v;let yy=y as f64+(top_y-y)as f64*v;
+                [pos[0]+angle.cos()*rad,pos[1]+yy,pos[2]+angle.sin()*rad]
+            };
+            for i in 0..segments{for gx in 0..2usize{for gy in 0..4usize{
+                let a1=theta*(i as f64+gx as f64/2.)+spin;let a2=a1+theta/2.;
+                let v0=gy as f64/4.;let v1=(gy+1)as f64/4.;
+                let row=RING_TEX_GRID[gy];let color=logic::ring_band_color([row[gx*2],row[gx*2+1],row[gx*2],row[gx*2+1]],base_alpha);
+                if color>>24<2{continue}
+                fallback.push(WorldQuad::new([point(a1,v1),point(a1,v0),point(a2,v0),point(a2,v1)],color,WorldDepth::Tested));
+            }}}
+        }
+        if !fallback.is_empty(){let _=draw.quads(&fallback);}
     }
 }
 
@@ -2050,6 +2069,7 @@ struct ServerStorm {
     target_id: Option<u32>,
     last_target_pos: Option<[f64; 3]>,
     head_rays: [Option<HeadRay>;3],
+    beam_contacts: Vec<EntityRef>,
     head_ray_stage: u8,
     stationary_ticks: u32,
     /// 原版 phase7 的腹腔洞口：持命令方块工具 6~10 分钟后打开（或 consumed 达最终阈值自动撕开）。
@@ -4658,7 +4678,7 @@ impl ItemPart for StormCore {
         setup_boss_bar(host, &bar_id, 0, &[player_ref]);
         lock(&STORMS).insert(
             id,
-            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
         );
         lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
         if burst {
@@ -5233,6 +5253,8 @@ impl Hooks for WitherStormMod {
         DRAW_LOD.store(0,std::sync::atomic::Ordering::Relaxed);
     }
 
+    fn client_setup(&self,host:&mut dyn ClientHost,_event:&mut ClientSetupEvent){resolve_ring_pipeline(host);}
+    fn client_resources_reloaded(&self,host:&mut dyn ClientHost,_event:&mut ClientResourcesReloadedEvent){resolve_ring_pipeline(host);}
     fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
         submit_world_debris_rings(host, &event.view, event.draw);
         submit_world_tractor_beams(host, &event.view, event.draw);
@@ -5517,6 +5539,12 @@ impl Hooks for WitherStormMod {
             else if i * 2 + 1 == health { out.push(icon(x, y, 43, 0)); }
         }
         Some(out)
+    }
+
+    fn register_render_pipelines(&self,_context:&RegistrationContext,event:&mut RegisterRenderPipelinesEvent<'_>){
+        let id=Identifier::parse(RING_PIPELINE_ID).expect("valid pipeline id");
+        event.pipelines.push(RenderPipeline::new(id.clone(),id,PipelineBlend::Translucent,WorldDepth::Tested)
+            .textured(PipelineTexture::Sprite(Identifier::parse(DEBRIS_RING_SPRITE).expect("ring sprite"))).optional());
     }
 
     fn register_runtime_sprites(
@@ -6378,7 +6406,7 @@ impl Hooks for WitherStormMod {
                     let mut map=lock(&STORMS);
                     if let Some(st)=map.get_mut(&id){
                         st.death_ticks=next_ticks;st.stage=seq_stage;st.last_hp=health_fraction;
-                        st.last_target_pos=None;st.head_rays=[None;3];st.head_ray_stage=255;st.target_id=None;st.head_roar=[0;3];st.head_bite=[0;3];st.eat_anim=0;st.evolve_anim=0;st.hurt=0;
+                        st.last_target_pos=None;st.head_rays=[None;3];st.beam_contacts.clear();st.head_ray_stage=255;st.target_id=None;st.head_roar=[0;3];st.head_bite=[0;3];st.eat_anim=0;st.evolve_anim=0;st.hurt=0;
                         st.shake=if old_stage!=seq_stage||next_ticks%40==1 {10}else{0};
                     }
                 }
@@ -6763,7 +6791,6 @@ impl Hooks for WitherStormMod {
                         }).min_by(|a,b| a.2.total_cmp(&b.2));
                     let target_id_now = chosen.map(|(pid,_,_)|pid);
                     let shot_target = chosen.map(|(_,tp,_)|tp);
-                    let shot_dist = chosen.map(|(_,_,d)|d).unwrap_or(f64::MAX);
                     // 原版高度：由机身宽度*1.5 半径扫描最高地表（此处用中心±半径5点采样保持性能），
                     // yToStart=min(levelHeight-1, bbox.maxY)，phase<=3 悬停 +10 格，phase>3 悬停 +75 格。
                     let gx = pos[0].floor() as i32;
@@ -6852,17 +6879,13 @@ impl Hooks for WitherStormMod {
                             };
                             if cd == 0 {
                                 let mut fired = false;
-                                if let Some(tp) = shot_target {
-                                    if shot_dist <= 64.0 {
-                                        let cur_pos = [nx, ny, nz];
-                                        let yaw_cur = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(body_yaw_deg);
-                                        let apexes = head_anchors(cur_pos, yaw_cur, stage);
-                                        let dim = lock(&STORMS).get(&id).map(|s| s.dimension.clone()).unwrap_or_default();
-                                        let aim = [tp[0], tp[1] + 1.0, tp[2]];
-                                        if let Some(apex) = apexes.first().copied() {
-                                            fired=spawn_normal_skull(host, level, &dim, id, apex, aim);
-                                            if fired {if let Some(st)=lock(&STORMS).get_mut(&id){st.head_roar[0]=st.head_roar[0].max(12);}}
-                                        }
+                                let cur_pos=[nx,ny,nz];
+                                let yaw_cur=ent.rotation(host).map(|r|r[0] as f64).unwrap_or(body_yaw_deg);
+                                if let Some(apex)=head_anchors(cur_pos,yaw_cur,stage).first().copied(){
+                                    let dim=lock(&STORMS).get(&id).map(|s|s.dimension.clone()).unwrap_or_default();
+                                    if let Some(aim)=storm_attack_target(host,level,id,phase_now,apex,64.){
+                                        fired=spawn_normal_skull(host,level,&dim,id,apex,aim);
+                                        if fired{if let Some(st)=lock(&STORMS).get_mut(&id){st.head_roar[0]=st.head_roar[0].max(12);}}
                                     }
                                 }
                                 let next_cd = if fired {
@@ -6877,8 +6900,8 @@ impl Hooks for WitherStormMod {
                             let mut first=None;
                             for (slot,h) in head_rays(id,stage).into_iter().enumerate(){
                                 let Some(h)=h else{continue};
-                                if logic::distance_sq(h.target,h.beam.origin)>128.0*128.0{continue}
-                                if spawn_normal_skull(host,level,&dim,id,h.beam.origin,h.target){
+                                let Some(aim)=storm_attack_target(host,level,id,phase_now,h.beam.origin,128.)else{continue};
+                                if spawn_normal_skull(host,level,&dim,id,h.beam.origin,aim){
                                     first.get_or_insert(h.beam.origin);
                                     if let Some(st)=lock(&STORMS).get_mut(&id){st.head_roar[slot]=st.head_roar[slot].max(12);}
                                     send_particles(host,level,1,h.beam.origin,[0.6,0.6,0.6],0.15,8);
@@ -6908,8 +6931,9 @@ impl Hooks for WitherStormMod {
                         let dim=lock(&STORMS).get(&id).map(|s|s.dimension.clone()).unwrap_or_default();
                         for (i,h) in head_rays(id,stage).into_iter().enumerate(){
                             let Some(h)=h else{continue};
-                            if head_roar_ready[i]&&logic::distance_sq(h.target,h.beam.origin)<=128.0*128.0{
-                                if spawn_flaming_skull(host,level,&dim,id,h.beam.origin,h.target,false){
+                            if head_roar_ready[i]{
+                                let Some(aim)=storm_attack_target(host,level,id,phase_now,h.beam.origin,128.)else{continue};
+                                if spawn_flaming_skull(host,level,&dim,id,h.beam.origin,aim,false){
                                     if let Some(st)=lock(&STORMS).get_mut(&id){st.head_roar[i]=st.head_roar[i].max(25);}
                                 }
                             }
@@ -6963,7 +6987,7 @@ impl Hooks for WitherStormMod {
                     // 进入吸收盒后物品按堆叠数、生物按 1 计入 consumed。
                     if phase_now <= 3 || age % 6 == 0 {
                         gained += pull_entities_original(host, level, pos, ent, id, stage, age);
-                    }
+                    }else{tick_cached_mob_beam_pulls(host,level,ent,id,stage);}
                     }
                 }
             }
@@ -7076,6 +7100,34 @@ fn head_anchors(pos: [f64; 3], body_yaw: f64, stage: u8) -> Vec<[f64; 3]> {
 }
 
 /// One authoritative aim per head. Every consumer reads the same truncated ray.
+fn storm_targetable(host:&dyn ServerHost,e:EntityRef,storm_id:u32,phase:u8)->bool{
+    if e.id()==storm_id{return false}
+    let Some(kind)=e.kind(host).map(|k|k.id(host))else{return false};
+    if logic::storm_ignores_mob(&kind,phase)||kind.starts_with("wither_storm:"){return false}
+    if e.tags(host).is_none_or(|tags|tags.iter().any(|v|matches!(v.as_str(),"wither_storm"|"ws_core"|"ws_minion"|"ws_infected"|"ws_symbiont"|"ws_cluster"|FRAGMENT_MARK|BOMB_TAG))){return false}
+    host.living(e).is_some_and(|l|l.health(host).is_some_and(|hp|hp.is_finite()&&hp>0.))
+}
+fn storm_attack_target(host:&mut dyn ServerHost,level:LevelRef,id:u32,phase:u8,apex:[f64;3],range:f64)->Option<[f64;3]>{
+    let players=level.online_players(host).unwrap_or_default();
+    let player_ids:std::collections::HashSet<_>=players.iter().map(|p|p.entity().id()).collect();
+    let mut candidates:Vec<(u32,[f64;3],f64)>=Vec::new();
+    let mut offer=|e:EntityRef,p:[f64;3]|{
+        let d=logic::distance_sq(apex,p);
+        if d.is_finite()&&d>1e-6&&d<=range*range{candidates.push((e.id(),p,d));}
+    };
+    for p in players{
+        if p.is_creative(host).unwrap_or(true)||p.is_spectator(host).unwrap_or(true){continue}
+        let e=p.entity();if !host.living(e).is_some_and(|l|l.health(host).is_some_and(|hp|hp.is_finite()&&hp>0.)){continue}
+        if let Some(at)=e.position(host){offer(e,[at[0],at[1]+1.0,at[2]]);}
+    }
+    let lower=apex.map(|n|n-range);let upper=apex.map(|n|n+range);
+    for e in level.entities_in(host,lower,upper).unwrap_or_default(){
+        if player_ids.contains(&e.id())||!storm_targetable(host,e,id,phase){continue}
+        if let Some(at)=e.position(host){offer(e,[at[0],at[1]+0.8,at[2]]);}
+    }
+    candidates.sort_unstable_by(|a,b|a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)));
+    candidates.into_iter().take(24).map(|(_,p,_)|p).find(|&p|level.clip(host,apex,p,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border))
+}
 fn refresh_head_rays(host:&mut dyn ServerHost,level:LevelRef,id:u32,pos:[f64;3],yaw:f64,stage:u8,age:u64){
     let Some((old_stage,injury,dying,old))=lock(&STORMS).get(&id).map(|s|(s.head_ray_stage,s.head_injury,s.dying,s.head_rays)) else{return};
     let mask_changed=(0..3).any(|i|old[i].is_some()&&!head_beam_active(stage,i,injury[i],dying));
@@ -7083,13 +7135,13 @@ fn refresh_head_rays(host:&mut dyn ServerHost,level:LevelRef,id:u32,pos:[f64;3],
     let mut rays=[None;3];
     if !dying && STAGE_PHASE[stage.min(16) as usize]>1 {
         let anchors=head_anchors(pos,yaw,stage);
-        let players:Vec<_>=level.online_players(host).unwrap_or_default().into_iter()
-            .filter(|p|!p.is_creative(host).unwrap_or(true)&&!p.is_spectator(host).unwrap_or(true))
-            .filter_map(|p|p.entity().position(host).map(|v|(p.entity().id(),[v[0],v[1]+1.2,v[2]]))).collect();
+        let scale=if stage<=8{0.7}else{3.0};
+        let (len,_,_)=logic::tractor_visual_profile(scale,None);
         for (i,a) in anchors.into_iter().enumerate(){
             if !head_beam_active(stage,i,injury[i],dying){continue}
-            let Some(target)=logic::nearest_head_target(a,&players,200.0) else{continue};
-            let Some(mut beam)=logic::Beam::toward(a,target,200.0) else{continue};
+            let dir=logic::scan_head_direction(id,age,i);
+            let target=std::array::from_fn(|j|a[j]+dir[j]*len);
+            let Some(mut beam)=logic::Beam::toward(a,target,len) else{continue};
             let Some(hit)=level.clip(host,a,beam.endpoint(),ClipBlock::Collider,ClipFluid::None) else{continue};
             let clipped=hit.world_border||!hit.miss;
             if clipped {beam.truncate(hit.location);}
@@ -7352,7 +7404,8 @@ fn pull_entities_original(
     let search_r = if phase > 3 { 80.0 } else { 60.0 };
     let search_y = if phase > 3 { 88.0 } else { 80.0 };
 
-    let mut gained = 0u64;
+    let mut gained=0u64;
+    let mut contacts=Vec::new();
     let players = level.online_players(host).unwrap_or_default();
     let player_ids: Vec<u32> = players.iter().map(|p| p.entity().id()).collect();
     let player_pts: Vec<(u32, [f64; 3])> = players.iter()
@@ -7360,11 +7413,24 @@ fn pull_entities_original(
         .filter_map(|p| p.entity().position(host).map(|pp| (p.entity().id(), pp))).collect();
     // 性能：先做一次 AABB 实体查询，后面的掉落物、生物、投射物与头部命中检查全部复用这份列表。
     // 旧实现每 tick 调两次 level.item_entities（每次内部都全维度 all_entities）再调一次 all_entities。
-    let ents: Vec<EntityRef> = level.entities_in(
-        host,
-        [pos[0] - search_r, (pos[1] - search_y - 60.0).max(-64.0), pos[2] - search_r],
-        [pos[0] + search_r, (pos[1] + search_y + 60.0).min(320.0), pos[2] + search_r],
-    ).unwrap_or_default();
+    let beam_geoms:Vec<_>=head_rays(id,stage).into_iter().enumerate().filter_map(|(i,h)|h.map(|h|(i,h.beam))).collect();
+    let beam_scale=if stage<=8{0.7}else{3.0};
+    let lo=[pos[0]-search_r,(pos[1]-search_y-60.).max(-64.),pos[2]-search_r];
+    let hi=[pos[0]+search_r,(pos[1]+search_y+60.).min(320.),pos[2]+search_r];
+    let mut ents=level.entities_in(host,lo,hi).unwrap_or_default();
+    let mut seen:std::collections::HashSet<_>=ents.iter().map(|e|e.id()).collect();
+    let margin=if stage>=9{17.0}else{7.0};
+    for (_,beam) in &beam_geoms{
+        let end=beam.endpoint();
+        let lower=std::array::from_fn(|i|beam.origin[i].min(end[i])-margin);
+        let upper=std::array::from_fn(|i|beam.origin[i].max(end[i])+margin);
+        if (0..3).all(|i|lower[i]>=lo[i]&&upper[i]<=hi[i]){continue}
+        for e in level.entities_in(host,lower,upper).unwrap_or_default(){
+            if !seen.contains(&e.id())&&e.position(host).is_some_and(|p|logic::tractor_contains(*beam,[p[0],p[1]+0.5,p[2]],beam_scale)){
+                seen.insert(e.id());ents.push(e);
+            }
+        }
+    }
     let mut item_counts: HashMap<u32, u32> = HashMap::new();
     let mut item_ids: HashMap<u32, String> = HashMap::new();
     for e in &ents {
@@ -7379,9 +7445,8 @@ fn pull_entities_original(
     let body_yaw=storm.rotation(host).map(|r|r[0] as f64).unwrap_or(0.0);
     let all_anchors=if phase>1{head_anchors(pos,body_yaw,stage)}else{Vec::new()};
     let (injuries,dying_now)=lock(&STORMS).get(&id).map(|s|(s.head_injury,s.dying)).unwrap_or(([0;3],false));
-    let beam_geoms:Vec<_>=head_rays(id,stage).into_iter().enumerate().filter_map(|(i,h)|h.map(|h|(i,h.beam))).collect();
     let inside_beam = |ep: [f64; 3]| -> Option<(usize,[f64;3],f64)> {
-        beam_geoms.iter().filter(|(_,b)| b.contains(ep))
+        beam_geoms.iter().filter(|(_,b)| logic::tractor_contains(*b,ep,beam_scale))
             .map(|(i,b)|(*i,b.origin,logic::distance_sq(b.origin,ep).sqrt()))
             .min_by(|a,b|a.2.total_cmp(&b.2))
     };
@@ -7399,7 +7464,7 @@ fn pull_entities_original(
             let pe = p.entity();
             let Some(pp) = pe.position(host) else { continue };
             let pid = pe.id();
-            if let Some((_,a, _)) = inside_beam([pp[0],pp[1]+0.9,pp[2]]) {
+            if let Some((_,a, _)) = inside_beam([pp[0],pp[1]+0.9,pp[2]]).filter(|(_,a,_)|level.clip(host,*a,[pp[0],pp[1]+0.9,pp[2]],ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border)) {
                 let v = logic::pull_velocity([pp[0],pp[1]+0.9,pp[2]],a,0.2);
                 if pe.set_velocity(host,v){tractor_sickness::pulled(host,pe,Some(*p),now);}
             }
@@ -7456,7 +7521,7 @@ fn pull_entities_original(
         let dx = op[0] - pos[0];
         let dy = op[1] - pos[1];
         let dz = op[2] - pos[2];
-        if dx * dx + dz * dz > search_r * search_r || dy.abs() > search_y + 60.0 { continue; }
+        if (dx*dx+dz*dz>search_r*search_r||dy.abs()>search_y+60.)&&inside_beam([op[0],op[1]+0.5,op[2]]).is_none(){continue}
         let Some(kind)=other.kind(host).map(|k|k.id(host)) else{continue};
         if kind=="minecraft:block_display"||logic::storm_ignores_mob(&kind,phase){continue;}
         if other.tags(host).map(|t| t.iter().any(|x| x == "wither_storm" || x == FRAGMENT_MARK || x == "ws_core" || x == "ws_minion" || x == "ws_infected" || x == "ws_flaming_skull" || x == "ws_cluster")).unwrap_or(false) { continue; }
@@ -7521,6 +7586,7 @@ fn pull_entities_original(
 
         // 2. 牵引光束内的生物。
         let Some((slot,anchor, head_dist)) = inside_beam(ep3) else { continue };
+        if !level.clip(host,anchor,ep3,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border){continue}
         let pullable_nonliving = name.contains("船") || name.to_lowercase().contains("boat")
             || name.contains("矿车") || name.to_lowercase().contains("minecart");
         if living.is_none() && !pullable_nonliving { continue; } // 原版 TRACTOR_BEAM_PULLABLE：船/矿车 0.4
@@ -7531,6 +7597,7 @@ fn pull_entities_original(
             let _ = other.set_velocity(host, [d[0]/dl*sp, d[1]/dl*sp, d[2]/dl*sp]);
             continue;
         }
+        if contacts.len()<64&&storm_targetable(host,other,id,phase){contacts.push(other);}
         if head_dist < 20.0 {
             // 进入距头 20 格：加入 tracked，以 0.5 拉向吸收点，进入吸收盒后 +1。
             if in_absorb(ep3) || head_dist < 4.5 {
@@ -7560,7 +7627,27 @@ fn pull_entities_original(
             if other.set_velocity(host, [d[0]/dl*sp, d[1]/dl*sp, d[2]/dl*sp]){tractor_sickness::pulled(host,other,None,now);}
         }
     }
+    if let Some(st)=lock(&STORMS).get_mut(&id){st.beam_contacts=contacts;}
     gained
+}
+
+// Reuse the last real contact list between late-stage broad scans. Revalidate
+// identity and the CURRENT scanned ray every tick, never lock a head onto it.
+fn tick_cached_mob_beam_pulls(host:&mut dyn ServerHost,level:LevelRef,storm:EntityRef,id:u32,stage:u8){
+    let Some(contacts)=lock(&STORMS).get(&id).map(|st|st.beam_contacts.clone())else{return};
+    if contacts.is_empty(){return}
+    let rays=head_rays(id,stage);let phase=STAGE_PHASE[stage.min(16)as usize];
+    let now=*lock(&TICK_COUNTER);
+    let Some(pos)=storm.position(host)else{return};
+    let absorb=[pos[0],pos[1]+34.,pos[2]];
+    for e in contacts{
+        if host.entity(e.id())!=Some(e)||e.level(host)!=Some(level)||!storm_targetable(host,e,id,phase){continue}
+        let Some(p)=e.position(host)else{continue};let p=[p[0],p[1]+0.5,p[2]];
+        let Some(ray)=rays.iter().flatten().filter(|h|logic::tractor_contains(h.beam,p,3.)).min_by(|a,b|logic::distance_sq(a.beam.origin,p).total_cmp(&logic::distance_sq(b.beam.origin,p)))else{continue};
+        if !level.clip(host,ray.beam.origin,p,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border){continue}
+        let v=logic::cached_mob_pull_velocity(p,ray.beam.origin,absorb,0.15+rnd01(e.id()as u64)*0.1);
+        if e.set_velocity(host,v){tractor_sickness::pulled(host,e,None,now);}
+    }
 }
 
 // One clock per loaded target; NBT and entity tags provide restart-safe checkpoints.
@@ -8679,7 +8766,7 @@ fn try_altar_summon(host: &mut dyn ServerHost, level: LevelRef, dimension: &str,
     setup_boss_bar(host, &bar_id, 0, &bar_players);
     lock(&STORMS).insert(
         id,
-        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
     );
     lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
     sync_stage(host, id, 0, level);
@@ -9316,7 +9403,7 @@ fn detonate_bomb(host: &mut dyn ServerHost, level: LevelRef, c: [f64; 3], formid
                         st.final_torn = false;
                         st.recovery_ticks = logic::RECOVERY_TICKS;
                         st.shake=st.shake.max(45);
-                        st.last_target_pos = None; st.head_rays=[None;3]; st.head_ray_stage=255; st.head_roar=[0;3]; st.head_bite=[0;3];
+                        st.last_target_pos = None; st.head_rays=[None;3]; st.beam_contacts.clear(); st.head_ray_stage=255; st.head_roar=[0;3]; st.head_bite=[0;3];
                         st.target_id = None;
                         st.vx = 0.0; st.vy = 0.0; st.vz = 0.0;
                         Some(st.consumed)
@@ -9603,33 +9690,24 @@ fn tick_fragments(host: &mut dyn ServerHost, now: u64) {
         let next = std::array::from_fn(|i| pos[i]+d[i]);
         let cell = next.map(|v| v.floor() as i32);
         if level.is_loaded(host,cell) && ent.teleport_to(host,next,None) { pos = next; }
-        let players = level.online_players(host).unwrap_or_default();
-        let target = players.iter().filter(|p| !p.is_creative(host).unwrap_or(true) && !p.is_spectator(host).unwrap_or(true))
-            .filter_map(|p| p.entity().position(host)).filter(|p| logic::in_range(pos,*p,128.0))
-            .min_by(|a,b| logic::distance_sq(pos,*a).total_cmp(&logic::distance_sq(pos,*b)));
-        let mut yaw = ent.rotation(host).map(|r| r[0]).unwrap_or(0.0);
-        let mut pitch = 0.0f32;
-        let mut endpoint = None;
-        let mut bite = false;
-        if let Some(p) = target {
-            yaw = (-(p[0]-pos[0])).atan2(p[2]-pos[2]).to_degrees() as f32;
-            let horizontal = ((p[0]-pos[0]).powi(2)+(p[2]-pos[2]).powi(2)).sqrt().max(0.01);
-            pitch = (-(p[1]+1.0-pos[1])).atan2(horizontal).to_degrees() as f32;
-            let _ = ent.set_rotation(host,yaw,0.0);
-            let target = [p[0],p[1]+1.0,p[2]];
-            let anchor = head_anchors(pos,yaw as f64,FRAGMENT_STAGE)[0];
-            (endpoint,bite) = fragment_beam(host,level,ent,anchor,target,now);
-            if (now/2 + identity.role as u64*20) % 50 == 0 && logic::in_range(pos,p,72.0) {
-                let owner = ent.uuid(host);
-                let nbt = storm_skull_nbt(owner, anchor, target, 0.9, false, false);
-                let _ = host.summon(level.dimension_id(), "minecraft:wither_skull", anchor, nbt);
-                play_sound(host, level, "wither_storm:wither_storm_shoot", anchor, 2.0, 1.1);
+        let dir=logic::scan_head_direction(id,now,identity.role as usize+1);
+        let yaw=(-dir[0]).atan2(dir[2]).to_degrees() as f32;
+        let pitch=(-dir[1]).atan2(dir[0].hypot(dir[2])).to_degrees() as f32;
+        let _=ent.set_rotation(host,yaw,0.0);
+        let anchor=head_anchors(pos,yaw as f64,FRAGMENT_STAGE)[0];
+        let target=std::array::from_fn(|i|anchor[i]+dir[i]*FRAGMENT_BEAM_LEN);
+        let (endpoint,mut bite)=fragment_beam(host,level,ent,anchor,target,now);
+        if (now/2+identity.role as u64*20)%50==0 {
+            if let Some(aim)=storm_attack_target(host,level,id,6,anchor,72.) {
+                let owner=ent.uuid(host);let nbt=storm_skull_nbt(owner,anchor,aim,0.9,false,false);
+                let _=host.summon(level.dimension_id(),"minecraft:wither_skull",anchor,nbt);
+                play_sound(host,level,"wither_storm:wither_storm_shoot",anchor,2.0,1.1);
             }
         }
         // Per-fragment display ownership ensures absorbed blocks never evolve the main entity.
         bite |= tick_clusters(host,level,pos,id,FRAGMENT_STAGE,yaw as f64,now,2)>0;
         if bite { play_sound(host,level,"wither_storm:wither_storm_bite",pos,1.6,0.95); }
-        if now % 10 == 0 || bite { sync_fragment(host,level,id,pitch,endpoint,bite); }
+        if now % 2 == 0 || bite { sync_fragment(host,level,id,pitch,endpoint,bite); }
     }
 }
 
@@ -9755,7 +9833,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             vy: 0.0,
             vz: 0.0,
             target_id: None,
-            last_target_pos: None, head_rays: [None;3], head_ray_stage: 255,
+            last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255,
             stationary_ticks: 0, hole_open, hole_timer, hole_need,
             shot_cd: 20,
             head_injury: [0; 3],
