@@ -12,6 +12,7 @@ mod ambience;
 mod sickened;
 mod emergency;
 mod tractor_sickness;
+mod symbiont_reward;
 mod models;
 mod structures;
 mod symbiont_model;
@@ -2964,7 +2965,7 @@ fn has_command_block_tool_in_inventory(host: &mut dyn ServerHost, players: &[Pla
         let Some(slots) = p.inventory_slots(host) else { continue };
         for (_, stack) in slots {
             let n = stack.item().id(host);
-            if n.contains("command_block_") || n.ends_with(":eye_of_the_storm") || n.ends_with(":formidi_blade") {
+            if symbiont_reward::command_tool(&n) {
                 return true;
             }
         }
@@ -5212,6 +5213,9 @@ impl Hooks for WitherStormMod {
         for (id, fuse) in bombs {
             if let Some(ent) = host.entity(id) { save_bomb_fuse(host, ent, fuse.remaining); }
         }
+        let reward_tick=*lock(&TICK_COUNTER);
+        symbiont_reward::flush(host,reward_tick);
+        symbiont_reward::clear();
         let sym:Vec<_>=lock(&SYMBIONTS).drain().collect();
         for (id,st) in sym {if let Some(e)=host.entity(id){sym_save_checkpoint(host,e,&st);}}
         let cores:Vec<_>=lock(&CORE_FIGHTS).drain().collect();
@@ -5905,8 +5909,7 @@ impl Hooks for WitherStormMod {
             let allowed = event.source.causing > 0 && lock(&HELD_ITEMS)
                 .get(&(event.source.causing as u32))
                 .map(|n| {
-                    n.starts_with("wither_storm:") && (n.contains("command_block_") && !n.ends_with("_book")
-                        || n.ends_with(":eye_of_the_storm") || n.ends_with(":formidi_blade"))
+                    symbiont_reward::command_tool(n)
                 })
                 .unwrap_or(false);
             if !allowed {
@@ -5953,8 +5956,11 @@ impl Hooks for WitherStormMod {
     }
     fn living_damage_post(&self,_host:&mut dyn LevelRandomHost,event:&mut LivingDamagePostEvent<'_>){
         sickened::hit(event);
+        symbiont_reward::hit(event);
     }
     fn living_death_post(&self,host:&mut dyn ServerHost,event:&mut LivingDeathPostEvent<'_>){
+        let reward_tick=*lock(&TICK_COUNTER);
+        symbiont_reward::finish(host,event,reward_tick);
         sickened::finish(host,event);
     }
 
@@ -5962,6 +5968,8 @@ impl Hooks for WitherStormMod {
         // CWSM hunchback phases cannot be defeated by an ordinary lethal hit:
         // rescue and evolve before ANY normal victory, loot or retirement path.
         if emergency::intercept(host,event){return Flow::Cancel;}
+        let reward_tick=*lock(&TICK_COUNTER);
+        symbiont_reward::capture(host,event,reward_tick);
         if let Some(e)=host.entity(event.entity){tractor_sickness::forget(host,e);}
         // A dying player retains the infection, but the lost max-health is reset.
         if let Some(player) = host.players().server_players().iter().find(|p| p.entity().id()==event.entity).copied() {
@@ -6155,6 +6163,7 @@ impl Hooks for WitherStormMod {
         if now % 4 == 0 && !lock(&STORMS).is_empty() { refresh_held_items(host); }
         flush_defender_damage(host);
         sickened::flush(host,now);
+        symbiont_reward::flush(host,now);
         emergency::tick(host,now);
         if now%20==0{prune_defender_parts(host);}
         process_altar_cleanup(host);
@@ -7074,6 +7083,7 @@ impl Hooks for WitherStormMod {
         }
         if now % 20 == 0 { tick_bowels_players(host, now); }
         tick_symbionts(host, now);
+        symbiont_reward::snapshot(host);
         ambience::sync(host,now);
     }
 }

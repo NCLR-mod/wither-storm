@@ -1,3 +1,9 @@
+## 1.64.44-preview — 凋零共生体贡献奖励
+
+- 对照原作者 [3.3 更新记录](https://github.com/nonamecrackers2/cwsm-update-info/blob/main/1.19.4-3.3-changelog.md)：击败真正的凋零共生体 Boss 后，参与战斗的玩家获得命令方块之书。使用原生伤害 Post 的真实生命伤害，以本体和攻击者的 UUID、维度验证，排除吸收、无伤、创意/旁观、管理/虚空伤害；有界记录，按玩家 UUID 累积写入本体持久标签，重复标签取最高值。单人有有效伤害即可；多人至少造成 Boss 最大生命值 10% 的有效伤害（原公开说明没有公布精确数值，此为 NCLR 适配阈值）。
+- 死亡前收集最后一次实际命中，只有原生死亡 Post 确认才发放，取消死亡不发。腹腔半血非 Boss 共生体不发；仅实际同维度在线存活玩家领取。走原生 give_stack：优先背包，装不下时原生生成仅本人拾取的物品，不重复发放。命令方块之书可制作已有超级 TNT，进而制作最终炸弹；书不再误触腹腔开洞计时，真正的模组命令方块工具仍正常启用。
+- 103 项 native 测试和正式 WASM 校验，保持所有 919 项资源、风暴光柱扫描、非玩家攻击和原版碎屑环不变；单人/多人实机掉落和满背包拾取仍需验收。
+
 ## 1.64.41-preview - Original passive absorption spirals
 
 - Original author 1.19.4-3.5 / 1.20.1-4.2 changelog: loose items and small slimes follow an inward tornado curve. Keep the live pull-speed cap and reduce tangent near the collection point; no extra scans, particles or permanent state. Only actual registry slime/magma cube with size-one live dimensions uses passive suction; larger slimes still use normal beams, not a custom display-name test. Curve constants are NCLR adaptation, not claimed source-exact.
