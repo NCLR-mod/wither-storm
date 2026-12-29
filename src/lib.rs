@@ -127,6 +127,7 @@ struct ClientStorm {
     heads: Option<[Option<ClientHead>;3]>,
     /// H2: independent mouth masks in canonical main/left/right slot order.
     mouth_masks: Option<(u8,u8)>,
+    head_flash: [u8;3],
     collapse_tick: u64,
     last_sync: u64,
 }
@@ -869,6 +870,8 @@ fn draw_giant_head(
     anim: &HeadAnim,
     anim_offset: f32,
     mirror_sign: f32,
+    tint: u32,
+    eye_lit: bool,
 ) {
     // jawHinge = lerp(mouthAnimO, mouthAnim, partial) * 0.3（此处 mouth 已是逐帧平滑值）
     let jaw_hinge = anim.mouth * 0.3;
@@ -895,19 +898,23 @@ fn draw_giant_head(
             PartOverride::new(idx.head_root, root_pose, true),
             PartOverride::new(idx.lower_jaw, lower_pose, true),
         ];
-        draw.kept_model(k, &parts, body_sprite(), 0xFFFFFF);
+        draw.kept_model(k, &parts, body_sprite(), tint);
         // 原版 emissive decal：同一头模型再用发光贴图全亮叠加一次。
-        draw.unlit(true);
-        draw.kept_model(k, &parts, EMISSIVE_SPRITE, 0xFFFFFF);
-        draw.unlit(false);
+        if eye_lit {
+            draw.unlit(true);
+            draw.kept_model(k, &parts, EMISSIVE_SPRITE, tint);
+            draw.unlit(false);
+        }
     } else {
         let mut head = baked_head().clone();
         if let Some(root) = head.get_child_mut("root0") { root.load_pose(root_pose); }
         if let Some(lower) = head.get_child_mut("root2") { lower.load_pose(lower_pose); }
-        draw.model_part(&head, body_sprite(), 0xFFFFFF);
-        draw.unlit(true);
-        draw.model_part(&head, EMISSIVE_SPRITE, 0xFFFFFF);
-        draw.unlit(false);
+        draw.model_part(&head, body_sprite(), tint);
+        if eye_lit {
+            draw.unlit(true);
+            draw.model_part(&head, EMISSIVE_SPRITE, tint);
+            draw.unlit(false);
+        }
     }
     draw.pop();
 }
@@ -1074,7 +1081,8 @@ fn step_head_anim(id: u32, state: &ClientStorm, tick: f32) -> [HeadAnim; 3] {
         }
         // 原版 jawBrokenAnimation：死亡/拆解时下颚垂落。
         let injured = state.injured & (1 << i) != 0;
-        if injured {
+        let struck = state.head_flash[i] > 0;
+        if injured || struck {
             // Only the struck head recoils. Keep the source roll phase running
             // rather than resetting it to 2 each frame (which wrapped to zero).
             h.yaw += ((tick * 0.9 + i as f32).sin() * 0.18 - h.yaw * 0.2) * dt;
@@ -1087,8 +1095,8 @@ fn step_head_anim(id: u32, state: &ClientStorm, tick: f32) -> [HeadAnim; 3] {
             h.broken = h.broken.max(0.0);
         }
         // 原版 headShakeAnim：受击/濒死时头部快速甩动（getRollAngle）。
-        if injured || body_shaking {
-            h.shake = (h.shake + if injured { 0.10 } else { 0.04 } * dt * (1.0 + i as f32 * 0.08)).rem_euclid(2.0);
+        if injured || struck || body_shaking {
+            h.shake = (h.shake + (if injured || struck { 0.10 } else { 0.04 }) * dt * (1.0 + i as f32 * 0.08)).rem_euclid(2.0);
         } else {
             h.shake = (h.shake - 0.08 * dt).max(0.0);
         }
@@ -1391,14 +1399,19 @@ fn head_model_pos(stage: u8, slot: usize) -> [f32; 3] {
 }
 fn head_model_scale(stage: u8) -> f32 { if stage <= 3 { 1. } else if stage <= 8 { 0.7 } else { 3. } }
 
-fn draw_stage(draw: &mut dyn BlockEntityDrawContext, stage: u8, tick: f32, heads: &[HeadAnim; 3], anim_offset: [f32; 3], mirror: [f32; 3]) {
+fn head_render_state(flash:u8, injured:bool) -> (u32,bool) {
+    let g = 255u32 - u32::from(flash.min(8))*19;
+    (0xFF0000 | (g<<8) | g, !injured)
+}
+fn draw_stage(draw: &mut dyn BlockEntityDrawContext, stage: u8, tick: f32, heads: &[HeadAnim; 3], anim_offset: [f32; 3], mirror: [f32; 3], flash: [u8;3], injured:u8) {
     let stage = stage.min(STAGE_COUNT - 1);
 
     if stage <= 8 {
         // 原版 AbstractWitherStormModel.render 顺序：heads → tentacles → renderExtra(base) → scaleMass(mass)。
         // 4-5：GrowingHunchback / Hunchback2_1 单头（scale 0.7）；6-8：Hunchback3_x 单头。
         if stage >= 4 {
-            draw_giant_head(draw, tick, [0.0, 0.0, 0.0], 0.7, &heads[0], anim_offset[0], mirror[0]);
+            let (tint,lit)=head_render_state(flash[0],injured&1!=0);
+            draw_giant_head(draw, tick, [0.0, 0.0, 0.0], 0.7, &heads[0], anim_offset[0], mirror[0], tint, lit);
         }
         if let Some(tc) = tentacles_for(stage) {
             draw_tentacles(draw, tick * 1.5, tc);
@@ -1433,7 +1446,8 @@ fn draw_stage(draw: &mut dyn BlockEntityDrawContext, stage: u8, tick: f32, heads
         // Preserve source draw order: right, main, left. Slot IDs match server masks.
         for k in [2usize, 0, 1] {
             if k >= active_head_slots(stage) { continue; }
-            draw_giant_head(draw, tick, head_model_pos(stage, k), head_model_scale(stage), &heads[k], anim_offset[k], mirror[k]);
+            let (tint,lit)=head_render_state(flash[k],injured&(1<<k)!=0);
+            draw_giant_head(draw, tick, head_model_pos(stage, k), head_model_scale(stage), &heads[k], anim_offset[k], mirror[k], tint, lit);
         }
         if let Some(tc) = tentacles_for(stage) {
             draw_tentacles(draw, tick * 1.5, tc);
@@ -1923,7 +1937,7 @@ impl EntityRenderer for StormRenderer {
         if state.flags & 64 != 0 {
             draw_vortex(draw, tick * 1.6, state.stage >= 9, 0xFFFFFF, if state.stage >= 9 { 24 } else { 14 });
         }
-        draw_stage(draw, state.stage, tick, &heads, anim_offset, mirror);
+        draw_stage(draw, state.stage, tick, &heads, anim_offset, mirror, state.head_flash, state.injured);
         draw.pop();
         Ok(())
     }
@@ -2177,7 +2191,7 @@ fn sync_stage(host: &mut dyn ServerHost, id: u32, stage: u8, level: LevelRef) {
 }
 
 fn sync_state(host: &mut dyn ServerHost, id: u32, stage: u8, yaw: f32, pitch: f32, level: LevelRef) {
-    let (hurt, flags, injured, shake, target, collapse_tick, rays, mouths) = {
+    let (hurt, flags, injured, shake, target, collapse_tick, rays, mouths, flashes) = {
         let map = lock(&STORMS);
         match map.get(&id) {
             Some(st) => {
@@ -2191,10 +2205,12 @@ fn sync_state(host: &mut dyn ServerHost, id: u32, stage: u8, yaw: f32, pitch: f3
                 if st.eat_anim > 0 { flags |= 32; } // 吞噬方块动画
                 if st.evolve_anim > 0 { flags |= 64; } // 进化过场动画
                 let mut inj = 0u8;
-                for i in 0..3 { if st.head_injury[i] > 0 { inj |= 1 << i; } }
-                (st.hurt, flags, inj, st.shake, st.last_target_pos, st.death_ticks.min(logic::COLLAPSE_TICKS), if st.head_ray_stage==stage {st.head_rays} else {[None;3]},mouths)
+                for i in 0..active_head_slots(stage) { if st.head_injury[i] > 0 { inj |= 1 << i; } }
+                let rays:[Option<HeadRay>;3]=std::array::from_fn(|i| if st.head_ray_stage==stage && head_beam_active(stage,i,st.head_injury[i],st.dying) {st.head_rays[i]} else {None});
+                let flashes:[u8;3]=std::array::from_fn(|i| if i<active_head_slots(stage) && !st.dying {head_hit_flash(st.head_atk_cd[i])} else {0});
+                (st.hurt, flags, inj, st.shake, st.last_target_pos, st.death_ticks.min(logic::COLLAPSE_TICKS), rays,mouths,flashes)
             }
-            None => (0u8, 0u8, 0u8, 0u8, None, 0, [None;3],(0,0)),
+            None => (0u8, 0u8, 0u8, 0u8, None, 0, [None;3],(0,0),[0;3]),
         }
     };
     if let Some(token) = lock(&SYNC_TOKEN).clone() {
@@ -2203,7 +2219,7 @@ fn sync_state(host: &mut dyn ServerHost, id: u32, stage: u8, yaw: f32, pitch: f3
             None => format!("{id},{stage},{yaw:.3},{pitch:.3},{hurt},{flags},{injured},{shake},0,0,0,0,{collapse_tick}"),
         };
         if STAGE_PHASE[stage.min(16) as usize] > 1 {
-            msg.push_str(",H2");
+            msg.push_str(",H3");
             for ray in rays {
                 if let Some(h)=ray {
                     use std::fmt::Write as _;
@@ -2211,7 +2227,7 @@ fn sync_state(host: &mut dyn ServerHost, id: u32, stage: u8, yaw: f32, pitch: f3
                 } else { msg.push_str(",0,0,0,0,0,0,-1"); }
             }
             use std::fmt::Write as _;
-            let _=write!(&mut msg,",{},{}",mouths.0,mouths.1);
+            let _=write!(&mut msg,",{},{},{},{},{}",mouths.0,mouths.1,flashes[0],flashes[1],flashes[2]);
         }
         if let Some(players) = level.online_players(host) {
             for p in players {
@@ -4642,7 +4658,7 @@ impl ItemPart for StormCore {
         setup_boss_bar(host, &bar_id, 0, &[player_ref]);
         lock(&STORMS).insert(
             id,
-            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
         );
         lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
         if burst {
@@ -4667,7 +4683,7 @@ impl ItemPart for StormCore {
 
 fn parse_head_slots(parts:&[&str])->Result<Option<[Option<ClientHead>;3]>,String> {
     if parts.len()<=13 {return Ok(None)}
-    if !matches!((parts.len(),parts[13]),(35,"H1")|(37,"H2")) {return Err("invalid head payload".into())}
+    if !matches!((parts.len(),parts[13]),(35,"H1")|(37,"H2")|(40,"H3")) {return Err("invalid head payload".into())}
     let mut result=[None;3];
     for (i,h) in result.iter_mut().enumerate() {
         let a=&parts[14+i*7..21+i*7];
@@ -4686,23 +4702,37 @@ fn parse_head_slots(parts:&[&str])->Result<Option<[Option<ClientHead>;3]>,String
     Ok(Some(result))
 }
 fn parse_mouth_masks(parts:&[&str])->Result<Option<(u8,u8)>,String>{
-    if parts.get(13)!=Some(&"H2"){return Ok(None)}
-    if parts.len()!=37{return Err("invalid mouth payload".into())}
+    match parts.get(13) {
+        Some(&"H2") if parts.len()==37=>{},
+        Some(&"H3") if parts.len()==40=>{},
+        Some(&"H2")|Some(&"H3")=>return Err("invalid mouth payload".into()),
+        _=>return Ok(None),
+    }
     let parse=|s:&str|s.parse::<u8>().ok().filter(|v|*v<=7).ok_or_else(||"invalid mouth mask".to_string());
     Ok(Some((parse(parts[35])?,parse(parts[36])?)))
+}
+fn parse_head_flash(parts:&[&str])->Result<[u8;3],String>{
+    if parts.get(13)!=Some(&"H3"){return Ok([0;3])}
+    if parts.len()!=40{return Err("invalid flash payload".into())}
+    let mut result=[0;3];
+    for (i,n) in result.iter_mut().enumerate(){
+        *n=parts[37+i].parse::<u8>().ok().filter(|v|*v<=8).ok_or_else(||"invalid flash tick".to_string())?;
+    }
+    Ok(result)
 }
 fn handle_sync(msg: String, _context: &mut dyn IPayloadContext) -> Result<(), String> {
     if msg.len()>1024 {return Err("oversized storm state".into())}
     let parts: Vec<&str> = msg.split(',').collect();
     let heads=parse_head_slots(&parts)?;
     let mouth_masks=parse_mouth_masks(&parts)?;
+    let flash=parse_head_flash(&parts)?;
     if parts.len() >= 2 {
         if let (Ok(id), Ok(stage)) = (parts[0].parse::<u32>(), parts[1].parse::<u8>()) {
             let mut map = lock(&CLIENT_STORMS);
             let entry = map.entry(id).or_default();
             let new_stage=stage.min(STAGE_COUNT-1);
-            if parts.len()>2 {entry.heads=heads;entry.mouth_masks=mouth_masks;}
-            else if entry.stage!=new_stage {entry.heads=(STAGE_PHASE[new_stage as usize]>1).then_some([None;3]);entry.mouth_masks=None;entry.target=None;}
+            if parts.len()>2 {entry.heads=heads;entry.mouth_masks=mouth_masks;entry.head_flash=flash;}
+            else if entry.stage!=new_stage {entry.heads=(STAGE_PHASE[new_stage as usize]>1).then_some([None;3]);entry.mouth_masks=None;entry.head_flash=[0;3];entry.target=None;}
             entry.stage=new_stage;
             entry.last_sync = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
             entry.collapse_tick = parts.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(logic::COLLAPSE_TICKS);
@@ -5380,7 +5410,7 @@ impl Hooks for WitherStormMod {
         let now=CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
         let storm_states:Vec<_>={
             let mut map=lock(&CLIENT_STORMS);
-            for st in map.values_mut(){st.hurt=st.hurt.saturating_sub(1);}
+            for st in map.values_mut(){st.hurt=st.hurt.saturating_sub(1);for f in &mut st.head_flash {*f=f.saturating_sub(1);}}
             map.iter().map(|(&id,s)|(id,s.stage,s.flags,s.last_sync)).collect()
         };
         // No world-camera call at the title screen or during an idle world.
@@ -6448,7 +6478,7 @@ impl Hooks for WitherStormMod {
                 }
             }
 
-            let (stage, age, changed, bar_id, took_hit, roar_started, head_roar_ready) = {
+            let (stage, age, changed, bar_id, took_hit, roar_started, head_roar_ready, healed) = {
                 let mut map = lock(&STORMS);
                 let Some(st) = map.get_mut(&id) else { continue };
                 st.age += 1;
@@ -6481,8 +6511,15 @@ impl Hooks for WitherStormMod {
                     roar_started = true;
                 }
                 let mut head_roar_ready = [false; 3];
+                let mut healed = [false;3];
                 for i in 0..3 {
-                    st.head_injury[i] = st.head_injury[i].saturating_sub(1);
+                    let old_injury=st.head_injury[i];
+                    st.head_injury[i] = old_injury.saturating_sub(1);
+                    if old_injury==1 {
+                        st.head_hits[i]=0;
+                        healed[i]=head_beam_active(st.stage,i,0,st.dying);
+                        st.head_need[i]=if healed[i] {head_hit_requirement(STAGE_PHASE[st.stage.min(16) as usize],rnd64(st.age.wrapping_mul(31) ^ (id as u64)<<12 ^ i as u64))} else {0};
+                    }
                     st.head_atk_cd[i] = st.head_atk_cd[i].saturating_sub(1);
                     if !head_beam_active(st.stage,i,st.head_injury[i],st.dying){continue}
                     st.head_roar_cd[i] = st.head_roar_cd[i].saturating_sub(1);
@@ -6492,12 +6529,17 @@ impl Hooks for WitherStormMod {
                         head_roar_ready[i] = true;
                     }
                 }
-                (st.stage, st.age, changed, st.bar_id.clone(), took_hit, roar_started, head_roar_ready)
+                (st.stage, st.age, changed, st.bar_id.clone(), took_hit, roar_started, head_roar_ready, healed)
             };
 
             if let (Some(level),Some(pos))=(level,pos) {
                 let yaw=ent.rotation(host).map(|r|r[0] as f64).unwrap_or(0.0);
-                refresh_head_rays(host,level,id,pos,yaw,stage,age);
+                refresh_head_rays(host,level,id,pos,yaw,stage,if healed.iter().any(|v|*v){age & !1}else{age});
+                if healed.iter().any(|v|*v) {
+                    for (i,apex) in head_anchors(pos,yaw,stage).into_iter().enumerate(){
+                        if healed[i] {play_sound(host,level,"wither_storm:wither_storm_tractor_beam_activate",apex,4.0,1.0);}
+                    }
+                }
             }
             // 原版 phase>3 且 witherStormInvulnerability=true：每 20 tick 治疗 10 点。
             if stage >= 9 && age % 20 == 0 {
@@ -6518,7 +6560,7 @@ impl Hooks for WitherStormMod {
                 }
             }
 
-            if took_hit {
+            if took_hit || healed.iter().any(|v|*v) {
                 if let Some(level) = level {
                     sync_state(host, id, stage, look_yaw, look_pitch, level);
                 }
@@ -7186,6 +7228,13 @@ fn spawn_flaming_skull(
 /// 原版 CheckForHeadHit + WitherStormHead.checkAndCountAttack：
 /// 每个头需要 1-2 次（phase<=3）或 3-5 次（phase>3）命中，受伤 180/720 tick，期间光束熄灭，
 /// 并立刻吐出一枚蓝色火焰凋灵头颅。
+fn head_hit_requirement(phase:u8,seed:u64)->u8 {
+    if phase>3 {3+(seed%3) as u8} else {1+(seed%2) as u8}
+}
+fn valid_head_requirement(phase:u8,need:u8)->bool {
+    if phase>3 {(3..=5).contains(&need)} else {(1..=2).contains(&need)}
+}
+fn head_hit_flash(cd:u16)->u8 {cd.saturating_sub(4).min(8) as u8}
 fn injure_head_hit(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -7199,29 +7248,32 @@ fn injure_head_hit(
     let phase = STAGE_PHASE[stage.min(16) as usize];
     // 牵引光束已激活的阶段（phase>1，即 stage>=4）都可以用箭/三叉戟/雪球等击中头部使其受伤熄火，
     // 给前期被烈焰头颅压制的玩家提供反制手段。
-    if phase <= 1 { return; }
+    if phase <= 1 || head_idx>=active_head_slots(stage) { return; }
     let mut injured_now = false;
-    {
+    let (look_yaw,look_pitch) = {
         let mut map = lock(&STORMS);
         let Some(st) = map.get_mut(&storm_id) else { return };
         if st.head_injury[head_idx] > 0 || st.head_atk_cd[head_idx] > 0 || st.dying { return; }
-        if st.head_need[head_idx] == 0 {
+        if !valid_head_requirement(phase,st.head_need[head_idx]) {
             let r = rnd64(st.age ^ (storm_id as u64) << 8 ^ head_idx as u64);
-            st.head_need[head_idx] = if phase > 3 { 3 + (r % 3) as u8 } else { 1 + (r % 2) as u8 };
+            st.head_need[head_idx] = head_hit_requirement(phase,r);
+            st.head_hits[head_idx]=0;
         }
         st.head_hits[head_idx] = st.head_hits[head_idx].saturating_add(1);
         st.head_atk_cd[head_idx] = 12;
         st.head_roar[head_idx] = st.head_roar[head_idx].max(20);
         if st.head_hits[head_idx] >= st.head_need[head_idx] {
             st.head_hits[head_idx] = 0;
-            let r = rnd64(st.age.wrapping_mul(31) ^ (storm_id as u64) << 12 ^ head_idx as u64);
-            st.head_need[head_idx] = if phase > 3 { 3 + (r % 3) as u8 } else { 1 + (r % 2) as u8 };
+            // Reroll on recovery, using current phase.
+            st.head_need[head_idx] = 0;
             st.head_injury[head_idx] = if phase > 3 { 720 } else { 180 };
             st.shake = 10;
             st.head_roar[head_idx] = st.head_roar[head_idx].max(40);
             injured_now = true;
         }
-    }
+        (st.look_yaw,st.look_pitch)
+    };
+    sync_state(host,storm_id,stage,look_yaw,look_pitch,level);
     if injured_now {
         let _=spawn_flaming_skull(host, level, dim, storm_id, apex, target, true);
         play_sound(host, level, "wither_storm:wither_storm_hurt", apex, 4.0, 0.8);
@@ -8627,7 +8679,7 @@ fn try_altar_summon(host: &mut dyn ServerHost, level: LevelRef, dimension: &str,
     setup_boss_bar(host, &bar_id, 0, &bar_players);
     lock(&STORMS).insert(
         id,
-        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [2, 3, 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
     );
     lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
     sync_stage(host, id, 0, level);
@@ -9708,7 +9760,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             shot_cd: 20,
             head_injury: [0; 3],
             head_hits: [0; 3],
-            head_need: [2, 3, 3],
+            head_need: [0; 3],
             head_atk_cd: [0; 3],
             head_roar_cd: [260, 360, 440],
             pickup_cd: [0; 3],
@@ -9747,6 +9799,37 @@ mod head_slot_tests {
         assert!(h[1].shake>0. && h[1].roll().abs()>0.0001);
         assert_eq!(h[0].shake,0.); assert_eq!(h[2].shake,0.);
         lock(&STORM_ANIM).remove(&id);
+    }
+    #[test]
+    fn head_flash_and_injury_are_independent() {
+        let id=u32::MAX-24;
+        let state=ClientStorm{stage:9,head_flash:[0,0,8],..Default::default()};
+        let _=step_head_anim(id,&state,0.);
+        let h=step_head_anim(id,&state,1.);
+        assert_eq!(h[0].shake,0.); assert_eq!(h[1].shake,0.); assert!(h[2].shake>0.);
+        assert_eq!(head_render_state(0,false),(0xFFFFFF,true));
+        assert_eq!(head_render_state(8,false),(0xFF6767,true));
+        assert_eq!(head_render_state(0,true),(0xFFFFFF,false));
+        assert_eq!([head_hit_flash(12),head_hit_flash(8),head_hit_flash(4),head_hit_flash(0)],[8,4,0,0]);
+        lock(&STORM_ANIM).remove(&id);
+    }
+    #[test]
+    fn head_requirements_vary_and_early_threshold_is_invalid_after_growth() {
+        let mut early=std::collections::BTreeSet::new(); let mut late=std::collections::BTreeSet::new();
+        for seed in 0..12 {early.insert(head_hit_requirement(3,seed));late.insert(head_hit_requirement(4,seed));}
+        assert_eq!(early.into_iter().collect::<Vec<_>>(),vec![1,2]); assert_eq!(late.into_iter().collect::<Vec<_>>(),vec![3,4,5]);
+        assert!(!valid_head_requirement(4,2)); assert!(!valid_head_requirement(3,3)); assert!(!valid_head_requirement(4,0));
+        assert!(!head_beam_active(13,1,0,false)); assert!(!head_beam_active(9,0,0,true)); assert!(head_beam_active(9,0,0,false));
+    }
+    #[test]
+    fn h3_flash_payload_is_bounded_and_legacy_compatible() {
+        let base="1,9,0,0,0,0,0,0,0,0,0,0,0";
+        let slots="0,0,0,0,0,0,-1,0,0,0,0,0,0,-1,0,0,0,0,0,0,-1";
+        let legacy=format!("{base},H2,{slots},2,4");
+        let p=legacy.split(',').collect::<Vec<_>>(); assert_eq!(parse_head_flash(&p).unwrap(),[0;3]);
+        let h3=format!("{base},H3,{slots},2,4,0,8,5");
+        let p=h3.split(',').collect::<Vec<_>>(); assert_eq!(parse_head_flash(&p).unwrap(),[0,8,5]); assert_eq!(parse_mouth_masks(&p).unwrap(),Some((2,4))); assert!(parse_head_slots(&p).is_ok());
+        let bad=format!("{base},H3,{slots},2,4,0,9,5"); assert!(parse_head_flash(&bad.split(',').collect::<Vec<_>>()).is_err());
     }
     #[test]
     fn mouth_actions_are_independent_of_beam_presence_and_legacy_fallback() {

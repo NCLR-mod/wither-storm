@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.41-preview"
-description = "凋零风暴 1.64.41-preview：原版物品与小史莱姆旋涡吸收，保留完整特效与机制。"
+version = "1.64.42-preview"
+description = "凋零风暴 1.64.42-preview：独立头部受击闪红、摇头与牵引光束恢复，保留完整特效。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "c8ca1976e8eaeb952c1b0c23801f262e0d2fa31171a7af04d89de04f6998830eaf9f59a64cb6d7cc42dab3cd4b70c88641f42ac2c399d6f7b5596a14dc0dd734"
+sha512 = "2f18147dc7d6c6636d3c1cd6c8c27f6cc5e46c7c5b0b57ec46111962e3386e157e31883bfa6897b4ce9d7cfc23830cb69791827c759b2ef247028e9949112564"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
