@@ -10,6 +10,7 @@
 mod logic;
 mod ambience;
 mod sickened;
+mod emergency;
 mod models;
 mod structures;
 mod symbiont_model;
@@ -5144,6 +5145,7 @@ impl Hooks for WitherStormMod {
     fn server_stopping(&self, host: &mut dyn ServerHost, _event: &mut ServerStoppingEvent) {
         ambience::server_reset();
         sickened::reset();
+        emergency::reset();
         let states:Vec<_>=lock(&STORMS).iter().map(|(id,st)|(*id,st.consumed,st.recovery_ticks,st.hole_open,st.hole_timer,st.hole_need,st.dying||st.lethal_pending,st.death_ticks)).collect();
         for (id,consumed,recovery,open,elapsed,need,dying,death_tick) in states {
             if let Some(ent) = host.entity(id) {
@@ -5571,6 +5573,13 @@ impl Hooks for WitherStormMod {
                 };
                 let new = stage_i.clamp(0, (STAGE_COUNT - 1) as i32) as u8;
                 if let Some((id, old, bar_id, _old_consumed)) = target {
+                    if let Some(ent)=host.entity(id){
+                        if ent.tags(host).is_some_and(|v|v.iter().any(|t|t==emergency::MARKER))&&!ent.remove_tag(host,emergency::MARKER){
+                            let _=host.commands().feedback(Text::literal("无法清除危机进化存档标记，阶段未改变"));
+                            return Flow::Cancel;
+                        }
+                    }
+                    emergency::forget(id);
                     let new_consumed = STAGE_REQ[new as usize];
                     if let Some(st) = lock(&STORMS).get_mut(&id) {
                         st.stage = new;
@@ -5890,6 +5899,9 @@ impl Hooks for WitherStormMod {
     }
 
     fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
+        // CWSM hunchback phases cannot be defeated by an ordinary lethal hit:
+        // rescue and evolve before ANY normal victory, loot or retirement path.
+        if emergency::intercept(host,event){return Flow::Cancel;}
         // A dying player retains the infection, but the lost max-health is reset.
         if let Some(player) = host.players().server_players().iter().find(|p| p.entity().id()==event.entity).copied() {
             if let Some(mut state)=read_player_sickness(host,player) {
@@ -6013,6 +6025,7 @@ impl Hooks for WitherStormMod {
         let id = event.entity;
         let removed = { lock(&STORMS).remove(&id) };
         let Some(st) = removed else { return Flow::Continue };
+        emergency::forget(id);
         // Administrative removal should clean active visuals immediately.
         // Released death-sequence groups already have their own short lifetime.
         clear_fragment_clusters(host,id);
@@ -6081,6 +6094,7 @@ impl Hooks for WitherStormMod {
         if now % 4 == 0 && !lock(&STORMS).is_empty() { refresh_held_items(host); }
         flush_defender_damage(host);
         sickened::flush(host,now);
+        emergency::tick(host,now);
         if now%20==0{prune_defender_parts(host);}
         process_altar_cleanup(host);
         if now%5==0 {bowels_update_holds(host);}
@@ -9599,7 +9613,9 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             .filter_map(|t| t.strip_prefix("ws_c_").and_then(|s| s.parse::<u64>().ok()))
             .max()
             .unwrap_or(STAGE_REQ[stage as usize]);
-        let hp = host.living(ent).and_then(|l| l.health(host)).unwrap_or(BASE_HEALTH);
+        let emergency_marked=!core_defeated&&recovery_ticks==0&&tags.iter().any(|t|t==emergency::MARKER);
+        let (stage,consumed,emergency_repair)=emergency::recovered_progress(stage,consumed,emergency_marked);
+        let hp = if emergency_repair{max_health_for(stage)}else{host.living(ent).and_then(|l| l.health(host)).unwrap_or(BASE_HEALTH)};
         // 旧存档里的风暴本体是 minecraft:wither：迁移为新版自定义实体 ID，
         // 保留阶段/吞噬量/血量/位置，之后不再借用原版凋灵实体类型。
         let mut id = id;
@@ -9707,6 +9723,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             if let Some(owner)=ent.uuid(host){record_victory(host,owner,logic::VictoryStatus::CoreDestroyed);}
         }
         set_stage_tag(host, ent, stage, stage);
+        if emergency_marked{emergency::adopted(host,ent,stage,consumed,emergency_repair);}
         sync_state(host, id, stage, 0.0, 0.0, level);
     }
 }

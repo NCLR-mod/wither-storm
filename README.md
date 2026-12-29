@@ -1,4 +1,6 @@
-# 凋零风暴（wither_storm）v1.32.0-preview — 小屋持久化 / 干燥选址 / 模型修复版
+# 凋零风暴（wither_storm）— NCLR 移植
+
+当前版本：1.64.39-preview。最新已实现机制、实际构建与未实机验证范围见 [CHANGELOG.md](CHANGELOG.md)。下方为历史 v1.32 及之前的变更记录。
 
 基于 Cracker's Wither Storm Mod 1.20.1-4.2.1 反编译源码与资源进行的 NCLR/Horizon（1.21+）移植。
 

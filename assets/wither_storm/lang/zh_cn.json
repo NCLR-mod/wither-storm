@@ -175,5 +175,7 @@
   "wither_storm.subtitle.mob_infected": "生物被感染",
   "wither_storm.subtitle.mob_cured": "生物被治愈",
   "entity.wither_storm.wither_storm": "凋零风暴",
-  "entity.wither_storm.withered_symbiont": "凋零共生体"
+  "entity.wither_storm.withered_symbiont": "凋零共生体",
+  "advancements.wither_storm.a_nasty_surprise.title": "糟糕的惊喜",
+  "advancements.wither_storm.a_nasty_surprise.description": "用近战或投射武器耗尽早期凋零风暴的生命，却触发了第四阶段进化"
 }

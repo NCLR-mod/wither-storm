@@ -175,5 +175,7 @@
   "advancements.wither_storm.bowels.title": "Belly of the Beast",
   "advancements.wither_storm.bowels.description": "Be swallowed into the bowels dimension",
   "entity.wither_storm.wither_storm": "Wither Storm",
-  "entity.wither_storm.withered_symbiont": "Withered Symbiont"
+  "entity.wither_storm.withered_symbiont": "Withered Symbiont",
+  "advancements.wither_storm.a_nasty_surprise.title": "A Nasty Surprise",
+  "advancements.wither_storm.a_nasty_surprise.description": "Deplete an early Wither Storm’s health with melee or a projectile, triggering phase four"
 }

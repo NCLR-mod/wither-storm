@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.38-preview"
-description = "凋零风暴 1.64.38-preview：患病生物主动攻击、凋零伤害、传播与击杀回血，保留完整风暴特效。"
+version = "1.64.39-preview"
+description = "凋零风暴 1.64.39-preview：幼年风暴致命伤害危机进化至第四阶段、隐藏挑战，保留完整特效。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "44c2984cb795426c19c8de60c75240aca78cd0951af325bcdecae23cea710153876b59ea4dfcfa67c1f16da359e50bfa3a5ebd1e264a866a7cc0faa7c81d91c9"
+sha512 = "9694d69033304c506c360e4904998aff0c1bddf19bf86c4a039ea0f92163cec930df56fc71a7d8e789e6c6197a8bb2c312f7acd198ea545179099bf5123b5045"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

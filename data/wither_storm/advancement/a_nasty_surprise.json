@@ -1,0 +1,15 @@
+{
+  "parent": "wither_storm:root",
+  "display": {
+    "icon": {"id": "wither_storm:storm_core"},
+    "title": {"translate": "advancements.wither_storm.a_nasty_surprise.title"},
+    "description": {"translate": "advancements.wither_storm.a_nasty_surprise.description"},
+    "frame": "challenge",
+    "show_toast": true,
+    "announce_to_chat": true,
+    "hidden": true
+  },
+  "criteria": {
+    "emergency_evolution": {"trigger": "minecraft:impossible"}
+  }
+}
