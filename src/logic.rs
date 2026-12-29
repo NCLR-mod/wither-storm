@@ -680,6 +680,12 @@ impl Sickness {
         self.pulse=self.pulse.saturating_add(dt);
         if self.pulse>=360 { self.pulse-=360; self.loss=self.loss.saturating_add(1).min(1024); }
     }
+    pub fn infect_from_pickups(&mut self, player:bool)->bool {
+        let required=if player{600}else{420};
+        if self.immunity>0||self.active()||self.exposure>=required{return false}
+        self.exposure=required;
+        true
+    }
     pub fn cure(&mut self) { *self=Self::new(self.base); self.immunity=100; }
     pub fn target_health(self) -> f64 { (self.base-self.loss as f64).max(1.0) }
     pub fn lethal(self) -> bool { self.active() && self.loss as f64>=self.base }

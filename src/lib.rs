@@ -11,6 +11,7 @@ mod logic;
 mod ambience;
 mod sickened;
 mod emergency;
+mod tractor_sickness;
 mod models;
 mod structures;
 mod symbiont_model;
@@ -5145,6 +5146,7 @@ impl Hooks for WitherStormMod {
     fn server_stopping(&self, host: &mut dyn ServerHost, _event: &mut ServerStoppingEvent) {
         ambience::server_reset();
         sickened::reset();
+        tractor_sickness::reset();
         emergency::reset();
         let states:Vec<_>=lock(&STORMS).iter().map(|(id,st)|(*id,st.consumed,st.recovery_ticks,st.hole_open,st.hole_timer,st.hole_need,st.dying||st.lethal_pending,st.death_ticks)).collect();
         for (id,consumed,recovery,open,elapsed,need,dying,death_tick) in states {
@@ -5902,6 +5904,7 @@ impl Hooks for WitherStormMod {
         // CWSM hunchback phases cannot be defeated by an ordinary lethal hit:
         // rescue and evolve before ANY normal victory, loot or retirement path.
         if emergency::intercept(host,event){return Flow::Cancel;}
+        if let Some(e)=host.entity(event.entity){tractor_sickness::forget(host,e);}
         // A dying player retains the infection, but the lost max-health is reset.
         if let Some(player) = host.players().server_players().iter().find(|p| p.entity().id()==event.entity).copied() {
             if let Some(mut state)=read_player_sickness(host,player) {
@@ -6030,7 +6033,7 @@ impl Hooks for WitherStormMod {
         // Released death-sequence groups already have their own short lifetime.
         clear_fragment_clusters(host,id);
         flight_release(host,id);
-        if lock(&STORMS).is_empty() { cure_loaded_sickness(host); }
+        if lock(&STORMS).is_empty() { tractor_sickness::reset(); cure_loaded_sickness(host); }
         if let Some(ent) = host.entity(id) {
             if let Some(group) = ent.uuid(host) { record_victory(host,group,logic::VictoryStatus::Retired);retire_loaded_fragments(host, group);bowels_release_owner(host,group); }
         }
@@ -6128,6 +6131,7 @@ impl Hooks for WitherStormMod {
         }
         if now % 20 == 0 {
             flight_prune(host);
+            if now%100==0{tractor_sickness::prune(now);}
             tick_sickness(host, now);
         }
         process_blasts(host);
@@ -7280,6 +7284,7 @@ fn pull_entities_original(
     stage: u8,
     age: u64,
 ) -> u64 {
+    let now=*lock(&TICK_COUNTER);
     let phase = STAGE_PHASE[stage.min(16) as usize];
     let giant = stage >= 9;
     let center_y = pos[1] + if giant { 34.0 } else { 6.0 };
@@ -7344,7 +7349,7 @@ fn pull_entities_original(
             let pid = pe.id();
             if let Some((_,a, _)) = inside_beam([pp[0],pp[1]+0.9,pp[2]]) {
                 let v = logic::pull_velocity([pp[0],pp[1]+0.9,pp[2]],a,0.2);
-                let _ = pe.set_velocity(host,v);
+                if pe.set_velocity(host,v){tractor_sickness::pulled(host,pe,Some(*p),now);}
             }
             let mut chomped = None;
             for (slot,beam) in &beam_geoms {
@@ -7493,7 +7498,7 @@ fn pull_entities_original(
                 if dl >= 320.0 {
                     let _ = other.teleport_to(host, absorption, None);
                 } else {
-                    let _ = other.set_velocity(host, [d[0]/dl*0.5, d[1]/dl*0.5, d[2]/dl*0.5]);
+                    if other.set_velocity(host, [d[0]/dl*0.5, d[1]/dl*0.5, d[2]/dl*0.5]){tractor_sickness::pulled(host,other,None,now);}
                 }
             }
         } else {
@@ -7502,7 +7507,7 @@ fn pull_entities_original(
             let d = [anchor[0]-op[0], anchor[1]-op[1]-0.5, anchor[2]-op[2]];
             let dl = (d[0]*d[0]+d[1]*d[1]+d[2]*d[2]).sqrt().max(0.001);
             let sp = speed * dl.clamp(0.1, 1.0);
-            let _ = other.set_velocity(host, [d[0]/dl*sp, d[1]/dl*sp, d[2]/dl*sp]);
+            if other.set_velocity(host, [d[0]/dl*sp, d[1]/dl*sp, d[2]/dl*sp]){tractor_sickness::pulled(host,other,None,now);}
         }
     }
     gained
@@ -7548,6 +7553,7 @@ fn cure_player_sickness(host:&mut dyn ServerHost,p:PlayerRef)->bool{
     let mut state=read_player_sickness(host,p).unwrap_or_else(||logic::Sickness::new(sickness_base(host,l)));
     state.cure();
     if !save_player_sickness(host,p,state){return false}
+    tractor_sickness::forget(host,p.entity());
     let _=l.set_attribute_base(host,"minecraft:max_health",state.base);
     if let Some(token)=lock(&SICKNESS_TOKEN).clone(){let _=token.send(host,p,&"0".to_string());}
     true
@@ -7557,6 +7563,7 @@ fn cure_mob_sickness(host:&mut dyn ServerHost,e:EntityRef,tags:&[String]){
     let base=tags.iter().find_map(|t|t.strip_prefix("ws_mx_")?.parse::<f64>().ok()).unwrap_or_else(||sickness_base(host,l));
     let mut state=mob_sickness(tags).unwrap_or_else(||logic::Sickness::new(base)); state.cure();
     if !save_mob_sickness(host,e,tags,state){return}
+    tractor_sickness::forget(host,e);
     let _=l.set_attribute_base(host,"minecraft:max_health",state.base);
     for t in tags.iter().filter(|t|t.starts_with("ws_mx_")||matches!(t.as_str(),"ws_infected"|SICKENED_TAG)){let _=e.remove_tag(host,t);}
     if let Some(mob)=host.mob(e){let _=mob.set_target(host,None);}

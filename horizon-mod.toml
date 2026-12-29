@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.39-preview"
-description = "凋零风暴 1.64.39-preview：幼年风暴致命伤害危机进化至第四阶段、隐藏挑战，保留完整特效。"
+version = "1.64.40-preview"
+description = "凋零风暴 1.64.40-preview：六次独立牵引接触感染，保留完整特效。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "9694d69033304c506c360e4904998aff0c1bddf19bf86c4a039ea0f92163cec930df56fc71a7d8e789e6c6197a8bb2c312f7acd198ea545179099bf5123b5045"
+sha512 = "47077bed3cf91c1a76195d78d6997836d751e841d905d1223bffbc982bac0e6fef386eeeb4d6f4115bff5cf4d94b18c5ef4ba34e49091e67406697a093c7c946"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

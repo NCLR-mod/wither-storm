@@ -265,3 +265,7 @@ bash build.sh
 ## 授权提示
 
 原模组 `mods.toml` 标注 `All rights reserved`（作者 nonamecrackers2 / Nazaru）。本工程仅作本地个人研究验证，公开分发模型/贴图/音效等原资源前需获得原作者许可。
+
+## 1.64.40-preview — repeated tractor pickup infection
+
+CWSM documents infection after six distinct tractor-beam pickups in a brief period (https://crackerswitherstormmod.wiki.gg/wiki/Wither_Sickness). NCLR counts successful root-storm native pulls only, deduplicates continuous contact and overlapping heads/roots by victim UUID, and starts the existing persistent latent sickness after six episodes. The 60-second rolling window and 12-tick separation are port adaptations; exact upstream values are not documented here. Fragment beams and failed velocity writes do not count. Dimension changes, death, cures and server shutdown clear recent history; existing proximity infection and full visual assets are unchanged. Device playtest remains required.
