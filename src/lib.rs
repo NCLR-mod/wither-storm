@@ -1579,7 +1579,7 @@ fn submit_world_tractor_beams(host: &dyn ClientHost, view: &WorldRenderView, dra
         let single = stage <= 8;
         let only_main = single || stage == 13;
         let count = if only_main { 1 } else { 3 };
-        let scale: f64 = if single { if stage <= 3 { 1.0 } else { 0.7 } } else { 3.0 };
+        let scale: f64 = head_model_scale(stage) as f64;
         let cam_dist = ((camera[0]-pos[0]).powi(2) + (camera[1]-pos[1]).powi(2) + (camera[2]-pos[2]).powi(2)).sqrt();
         // 原版 getDistanceLerp：clamp((distance - 200 * renderDistance) * 0.005, 0, 1)，
         // 以常见 12 区块视距折算，光束末端 alpha = 0.5 * (1 - distLerp)。
@@ -1600,26 +1600,16 @@ fn submit_world_tractor_beams(host: &dyn ClientHost, view: &WorldRenderView, dra
             if !vl.is_finite() || vl < 1e-4 { continue; }
             let dir = [v[0]/vl, v[1]/vl, v[2]/vl];
             // 恢复原版比例。分体仍沿其服务端实际截断的吸引射线绘制。
-            let (max_len, start_half, end_half) = logic::tractor_visual_profile(scale, if flags & FRAGMENT_SYNC != 0 { Some(vl.min(FRAGMENT_BEAM_LEN)) } else { None });
-            let (max_len,end_half)=logic::truncate_visual_beam(max_len,start_half,end_half,cutoff);
+            let fragment=flags & FRAGMENT_SYNC != 0;
+            let (full_len, start_half, end_half) = logic::tractor_visual_profile(scale, fragment.then_some(FRAGMENT_BEAM_LEN));
+            // Old fragment packets contain a clipped endpoint only; new
+            // packets retain the full target and separately carry its cut.
+            let cutoff=if fragment&&heads.is_none(){Some(vl.min(FRAGMENT_BEAM_LEN))}else{cutoff};
+            let (max_len,end_half)=logic::truncate_visual_beam(full_len,start_half,end_half,cutoff);
             if max_len < 0.01 { continue; }
             let eye_factor = logic::tractor_view_opacity(camera, anchor, dir, max_len, start_half, end_half);
-            let start = [anchor[0]+dir[0]*0.5, anchor[1]+dir[1]*0.5, anchor[2]+dir[2]*0.5];
-            let up_ref = if dir[1].abs() > 0.95 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-            let mut side = [
-                dir[1]*up_ref[2] - dir[2]*up_ref[1],
-                dir[2]*up_ref[0] - dir[0]*up_ref[2],
-                dir[0]*up_ref[1] - dir[1]*up_ref[0],
-            ];
-            let sl = (side[0]*side[0] + side[1]*side[1] + side[2]*side[2]).sqrt().max(1e-6);
-            side = [side[0]/sl, side[1]/sl, side[2]/sl];
-            let up2 = [
-                side[1]*dir[2] - side[2]*dir[1],
-                side[2]*dir[0] - side[0]*dir[2],
-                side[0]*dir[1] - side[1]*dir[0],
-            ];
-            let ul = (up2[0]*up2[0] + up2[1]*up2[1] + up2[2]*up2[2]).sqrt().max(1e-6);
-            let up2 = [up2[0]/ul, up2[1]/ul, up2[2]/ul];
+            let start:[f64;3] = std::array::from_fn(|i|anchor[i]+dir[i]*logic::TRACTOR_START);
+            let Some((side,up2))=logic::tractor_axes(dir)else{continue};
             let segments = 16usize;
             for seg in 0..segments {
                 let t0 = seg as f64 / segments as f64;
@@ -2071,7 +2061,7 @@ struct ServerStorm {
     target_id: Option<u32>,
     last_target_pos: Option<[f64; 3]>,
     head_rays: [Option<HeadRay>;3],
-    beam_contacts: Vec<EntityRef>,
+    beam_contacts: Vec<(EntityRef,u128)>,
     head_ray_stage: u8,
     stationary_ticks: u32,
     /// 原版 phase7 的腹腔洞口：持命令方块工具 6~10 分钟后打开（或 consumed 达最终阈值自动撕开）。
@@ -4962,6 +4952,9 @@ impl ItemPart for StormCore {
 fn parse_head_slots(parts:&[&str])->Result<Option<[Option<ClientHead>;3]>,String> {
     if parts.len()<=13 {return Ok(None)}
     if !matches!((parts.len(),parts[13]),(35,"H1")|(37,"H2")|(40,"H3")) {return Err("invalid head payload".into())}
+    let stage=parts.get(1).and_then(|s|s.parse::<u8>().ok()).filter(|v|*v<STAGE_COUNT).ok_or("invalid beam stage")?;
+    let fragment=parts.get(5).and_then(|s|s.parse::<u8>().ok()).is_some_and(|f|f&FRAGMENT_SYNC!=0);
+    let (max_cutoff,_,_)=logic::tractor_visual_profile(head_model_scale(stage)as f64,fragment.then_some(FRAGMENT_BEAM_LEN));
     let mut result=[None;3];
     for (i,h) in result.iter_mut().enumerate() {
         let a=&parts[14+i*7..21+i*7];
@@ -4972,7 +4965,7 @@ fn parse_head_slots(parts:&[&str])->Result<Option<[Option<ClientHead>;3]>,String
             *n=a[j+1].parse::<f32>().map_err(|_|"invalid head number")?;
             if !n.is_finite(){return Err("nonfinite head payload".into())}
         }
-        if v[..3].iter().any(|x|x.abs()>30_001_000.0) || v[3].abs()>180.01 || v[4].abs()>90.01 || (v[5]!=-1.0 && !(0.0..=200.001).contains(&v[5])) {
+        if v[..3].iter().any(|x|x.abs()>30_001_000.0) || v[3].abs()>180.01 || v[4].abs()>90.01 || (v[5]!=-1.0 && !(0.0..=(max_cutoff as f32+0.001)).contains(&v[5])) {
             return Err("head data outside limits".into())
         }
         *h=Some(ClientHead{target:[v[0],v[1],v[2]],yaw:v[3],pitch:v[4],cutoff:(v[5]>=0.0).then_some(v[5])});
@@ -6833,7 +6826,6 @@ impl Hooks for WitherStormMod {
 
             if let (Some(level),Some(pos))=(level,pos) {
                 let yaw=ent.rotation(host).map(|r|r[0] as f64).unwrap_or(0.0);
-                refresh_head_rays(host,level,id,pos,yaw,stage,if healed.iter().any(|v|*v){age & !1}else{age});
                 if healed.iter().any(|v|*v) {
                     for (i,apex) in head_anchors(pos,yaw,stage).into_iter().enumerate(){
                         if healed[i] {play_sound(host,level,"wither_storm:wither_storm_tractor_beam_activate",apex,4.0,1.0);}
@@ -7136,6 +7128,11 @@ impl Hooks for WitherStormMod {
                     if let Some(st)=lock(&STORMS).get_mut(&id) {
                         st.vx=nvx;st.vy=nvy;st.vz=nvz;st.target_id=target_id_now;
                     }
+                    // Refresh from the actual post-move head, not last tick's
+                    // position. Scanning remains independent of attack target.
+                    let pos=ent.position(host).unwrap_or([nx,ny,nz]);
+                    let yaw=ent.rotation(host).map(|r|r[0]as f64).unwrap_or(body_yaw_deg);
+                    refresh_head_rays(host,level,id,pos,yaw,stage,if healed.iter().any(|v|*v){age & !1}else{age});
                     // 原版头部远程攻击：
                     // phase<=1（stage 0-3）主头无牵引光束，每 40~60 tick 向目标发射普通凋灵头颅；
                     // phase>3（stage 9+）各头部锚点每 60 tick 齐射凋灵头颅。
@@ -7408,7 +7405,7 @@ fn refresh_head_rays(host:&mut dyn ServerHost,level:LevelRef,id:u32,pos:[f64;3],
     let mut rays=[None;3];
     if !dying && STAGE_PHASE[stage.min(16) as usize]>1 {
         let anchors=head_anchors(pos,yaw,stage);
-        let scale=if stage<=8{0.7}else{3.0};
+        let scale=head_model_scale(stage)as f64;
         let (len,_,_)=logic::tractor_visual_profile(scale,None);
         for (i,a) in anchors.into_iter().enumerate(){
             if !head_beam_active(stage,i,injury[i],dying){continue}
@@ -7687,12 +7684,12 @@ fn pull_entities_original(
     // 性能：先做一次 AABB 实体查询，后面的掉落物、生物、投射物与头部命中检查全部复用这份列表。
     // 旧实现每 tick 调两次 level.item_entities（每次内部都全维度 all_entities）再调一次 all_entities。
     let beam_geoms:Vec<_>=head_rays(id,stage).into_iter().enumerate().filter_map(|(i,h)|h.map(|h|(i,h.beam))).collect();
-    let beam_scale=if stage<=8{0.7}else{3.0};
+    let beam_scale=head_model_scale(stage)as f64;
     let lo=[pos[0]-search_r,(pos[1]-search_y-60.).max(-64.),pos[2]-search_r];
     let hi=[pos[0]+search_r,(pos[1]+search_y+60.).min(320.),pos[2]+search_r];
     let mut ents=level.entities_in(host,lo,hi).unwrap_or_default();
     let mut seen:std::collections::HashSet<_>=ents.iter().map(|e|e.id()).collect();
-    let margin=if stage>=9{17.0}else{7.0};
+    let margin=logic::tractor_query_margin(beam_scale);
     for (_,beam) in &beam_geoms{
         let end=beam.endpoint();
         let lower=std::array::from_fn(|i|beam.origin[i].min(end[i])-margin);
@@ -7870,7 +7867,7 @@ fn pull_entities_original(
             let _ = other.set_velocity(host, [d[0]/dl*sp, d[1]/dl*sp, d[2]/dl*sp]);
             continue;
         }
-        if contacts.len()<64&&storm_targetable(host,other,id,phase){contacts.push(other);}
+        if contacts.len()<64&&storm_targetable(host,other,id,phase){if let Some(uuid)=other.uuid(host){contacts.push((other,uuid));}}
         if head_dist < 20.0 {
             // 进入距头 20 格：加入 tracked，以 0.5 拉向吸收点，进入吸收盒后 +1。
             if in_absorb(ep3) || head_dist < 4.5 {
@@ -7913,10 +7910,10 @@ fn tick_cached_mob_beam_pulls(host:&mut dyn ServerHost,level:LevelRef,storm:Enti
     let now=*lock(&TICK_COUNTER);
     let Some(pos)=storm.position(host)else{return};
     let absorb=[pos[0],pos[1]+34.,pos[2]];
-    for e in contacts{
-        if host.entity(e.id())!=Some(e)||e.level(host)!=Some(level)||!storm_targetable(host,e,id,phase){continue}
+    for (e,uuid) in contacts{
+        if host.entity(e.id())!=Some(e)||e.uuid(host)!=Some(uuid)||e.level(host)!=Some(level)||!storm_targetable(host,e,id,phase){continue}
         let Some(p)=e.position(host)else{continue};let p=[p[0],p[1]+0.5,p[2]];
-        let Some(ray)=rays.iter().flatten().filter(|h|logic::tractor_contains(h.beam,p,3.)).min_by(|a,b|logic::distance_sq(a.beam.origin,p).total_cmp(&logic::distance_sq(b.beam.origin,p)))else{continue};
+        let Some(ray)=rays.iter().flatten().filter(|h|logic::tractor_contains(h.beam,p,head_model_scale(stage)as f64)).min_by(|a,b|logic::distance_sq(a.beam.origin,p).total_cmp(&logic::distance_sq(b.beam.origin,p)))else{continue};
         if !level.clip(host,ray.beam.origin,p,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border){continue}
         let v=logic::cached_mob_pull_velocity(p,ray.beam.origin,absorb,0.15+rnd01(e.id()as u64)*0.1);
         if e.set_velocity(host,v){tractor_sickness::pulled(host,e,None,now);}
@@ -9820,11 +9817,15 @@ fn clear_fragment_clusters(host: &mut dyn ServerHost, id: u32) {
     for (cid,c) in entries{let _=retire_cluster(host,cid,c);}
 }
 
-fn sync_fragment(host: &mut dyn ServerHost, level: LevelRef, id: u32, pitch: f32, target: Option<[f64;3]>, bite: bool) {
+fn fragment_sync_message(id:u32,pitch:f32,ray:Option<HeadRay>,bite:bool)->String{
     let flags = FRAGMENT_SYNC | if bite { 8 } else { 0 };
-    let msg = if let Some(t) = target {
-        format!("{id},{FRAGMENT_STAGE},0,{pitch:.3},0,{flags},0,0,{:.2},{:.2},{:.2},1",t[0],t[1],t[2])
-    } else { format!("{id},{FRAGMENT_STAGE},0,0,0,{flags},0,0,0,0,0,0") };
+    if let Some(h) = ray {
+        let t=h.beam.endpoint();
+        format!("{id},{FRAGMENT_STAGE},0,{pitch:.3},0,{flags},0,0,{:.2},{:.2},{:.2},1,0,H1,1,{:.2},{:.2},{:.2},{:.3},{:.3},{:.3},0,0,0,0,0,0,-1,0,0,0,0,0,0,-1",t[0],t[1],t[2],h.target[0],h.target[1],h.target[2],h.yaw,h.pitch,h.cutoff.unwrap_or(-1.))
+    } else { format!("{id},{FRAGMENT_STAGE},0,0,0,{flags},0,0,0,0,0,0") }
+}
+fn sync_fragment(host: &mut dyn ServerHost, level: LevelRef, id: u32, pitch: f32, ray: Option<HeadRay>, bite: bool) {
+    let msg=fragment_sync_message(id,pitch,ray,bite);
     if let Some(token) = lock(&SYNC_TOKEN).clone() {
         for p in level.online_players(host).unwrap_or_default() { let _ = token.send(host,p,&msg); }
     }
@@ -9838,20 +9839,24 @@ fn sync_fragment_collapse(host:&mut dyn ServerHost,level:LevelRef,id:u32,ticks:u
     }
 }
 
-fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef, anchor: [f64;3], target: [f64;3], now: u64) -> (Option<[f64;3]>, bool) {
+fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef, anchor: [f64;3], target: [f64;3], now: u64) -> (Option<HeadRay>, bool) {
     let Some(mut beam) = logic::Beam::toward(anchor,target,FRAGMENT_BEAM_LEN) else { return (None,false) };
     let Some(hit) = level.clip(host,anchor,beam.endpoint(),ClipBlock::Collider,ClipFluid::None) else { return (None,false) };
-    if !hit.miss || hit.world_border { beam.truncate(hit.location); }
+    let clipped=!hit.miss||hit.world_border;
+    if clipped { beam.truncate(hit.location); }
     let end = beam.endpoint();
+    let scale=head_model_scale(FRAGMENT_STAGE)as f64;
     let mut bite = false;
     let players = level.online_players(host).unwrap_or_default();
     let player_ids: Vec<_> = players.iter().map(|p| p.entity().id()).collect();
     for p in players {
         if p.is_creative(host).unwrap_or(true) || p.is_spectator(host).unwrap_or(true) { continue; }
         let e = p.entity();
+        if e.is_alive(host)!=Some(true){continue}
         let Some(pos) = e.position(host) else { continue };
         let pp = [pos[0],pos[1]+0.9,pos[2]];
-        if !beam.contains(pp) { continue; }
+        if !logic::tractor_contains_with_length(beam,pp,scale,FRAGMENT_BEAM_LEN)||
+            !level.clip(host,anchor,pp,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border){continue}
         let _ = e.set_velocity(host,logic::pull_velocity(pp,anchor,0.2));
         if logic::in_range(pp,anchor,2.5) && now % 10 == 0 {
             let _ = e.hurt(host,"minecraft:mob_attack",3.5,Some(fragment),Some(fragment));
@@ -9859,15 +9864,17 @@ fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef
         }
     }
     // A bounded beam volume rather than scanning the entire dimension.
-    let lower = std::array::from_fn(|i| anchor[i].min(end[i])-6.0);
-    let upper = std::array::from_fn(|i| anchor[i].max(end[i])+6.0);
+    let margin=logic::tractor_query_margin(scale);
+    let lower = std::array::from_fn(|i| anchor[i].min(end[i])-margin);
+    let upper = std::array::from_fn(|i| anchor[i].max(end[i])+margin);
     for e in level.entities_in(host,lower,upper).unwrap_or_default().into_iter().take(48) {
         if e.id()==fragment.id() || player_ids.contains(&e.id()) { continue; }
         if e.kind(host).is_none_or(|k|logic::storm_ignores_mob(&k.id(host),6)){continue;}
         if e.tags(host).map(|t| t.iter().any(|x| matches!(x.as_str(),"wither_storm" | "ws_core" | "ws_minion" | "ws_symbiont" | "ws_cluster" | BOMB_TAG | "ws_infected"))).unwrap_or(true) { continue; }
         let Some(pos) = e.position(host) else { continue };
         let pp = [pos[0],pos[1]+0.5,pos[2]];
-        if !beam.contains(pp) { continue; }
+        if !logic::tractor_contains_with_length(beam,pp,scale,FRAGMENT_BEAM_LEN)||
+            !level.clip(host,anchor,pp,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border){continue}
         if let Some(item) = host.item_entity(e).and_then(|i| i.stack(host)) {
             let name = item.item().id(host);
             // Progression items and explosives are never consumed by fragments.
@@ -9902,7 +9909,9 @@ fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef
             }
         }
     }
-    (Some(end),bite)
+    let body_yaw=fragment.rotation(host).map(|r|r[0]as f64).unwrap_or(0.);
+    let (yaw,pitch)=logic::head_angles(beam.dir,body_yaw);
+    (Some(HeadRay{target,beam,solid:(!hit.miss&&!hit.world_border).then_some(hit.block),cutoff:clipped.then_some(beam.length),yaw,pitch}),bite)
 }
 
 fn tick_fragments(host: &mut dyn ServerHost, now: u64) {
@@ -10243,11 +10252,31 @@ fn head_packet_preserves_independence_and_rejects_invalid(){
     assert!(h[1].is_none());
     assert_eq!(h[2].unwrap().cutoff,Some(12.5));
     assert!(parse_head_slots(&msg.replace("12.5","NaN").split(',').collect::<Vec<_>>()).is_err());
-    assert!(parse_head_slots(&msg.replace("12.5","220").split(',').collect::<Vec<_>>()).is_err());
+    assert_eq!(parse_head_slots(&msg.replace("12.5","220").split(',').collect::<Vec<_>>()).unwrap().unwrap()[2].unwrap().cutoff,Some(220.));
+    assert!(parse_head_slots(&msg.replace("12.5","270.1").split(',').collect::<Vec<_>>()).is_err());
+    assert!(parse_head_slots(&msg.replace("1,9,","1,8,").replace("12.5","64").split(',').collect::<Vec<_>>()).is_err());
     assert!(parse_head_slots(&msg.replace(",H1",",H2").split(',').collect::<Vec<_>>()).is_err());
     assert!(parse_head_slots(&msg[..msg.len()-4].split(',').collect::<Vec<_>>()).is_err());
 }
 
+#[test]
+fn fragment_packet_preserves_full_beam_and_obstacle_cut(){
+    let target=[0.,64.,63.];let origin=[0.,64.,0.];
+    let mut beam=logic::Beam::toward(origin,target,FRAGMENT_BEAM_LEN).unwrap();
+    beam.truncate([0.,64.,21.]);
+    let ray=HeadRay{target,beam,solid:Some([0,64,21]),cutoff:Some(21.),yaw:0.,pitch:0.};
+    let msg=fragment_sync_message(42,0.,Some(ray),true);
+    let parts=msg.split(',').collect::<Vec<_>>();
+    assert_eq!(parts.len(),35);
+    assert_eq!(parts[10],"21.00"); // legacy endpoint stays clipped
+    let slots=parse_head_slots(&parts).unwrap().unwrap();
+    assert_eq!(slots[0].unwrap().target,[0.,64.,63.]);
+    assert_eq!(slots[0].unwrap().cutoff,Some(21.));
+    assert!(slots[1].is_none()&&slots[2].is_none());
+    assert!(parse_head_slots(&msg.replace("21.000","63.1").split(',').collect::<Vec<_>>()).is_err());
+    let absent=fragment_sync_message(42,0.,None,false);
+    assert!(parse_head_slots(&absent.split(',').collect::<Vec<_>>()).unwrap().is_none());
+}
 #[test]
 fn h2_mouth_packet_with_no_beam_and_legacy_h1(){
     let base="1,9,0,0,0,0,0,0,0,0,0,0,0";

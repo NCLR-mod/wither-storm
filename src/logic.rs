@@ -1537,15 +1537,34 @@ pub fn scan_head_direction(id:u32,age:u64,slot:usize)->[f64;3]{
     let down=(32.+blend(29)*38.).to_radians();
     [-yaw.sin()*down.cos(),-down.sin(),yaw.cos()*down.cos()]
 }
-pub fn tractor_contains(beam:Beam,p:[f64;3],scale:f64)->bool{
-    if beam.contains(p){return true}
+// Both the four-sided rendered beam and gameplay use this exact basis.
+// A circular fallback previously admitted entities outside its painted
+// near end, and missed the real square corners of the distant beam.
+pub const TRACTOR_START:f64=0.5;
+pub fn tractor_axes(dir:[f64;3])->Option<([f64;3],[f64;3])>{
+    if !dir.iter().all(|v|v.is_finite())||dir.iter().map(|v|v*v).sum::<f64>()<1e-8{return None}
+    let up=if dir[1].abs()>0.95{[1.,0.,0.]}else{[0.,1.,0.]};
+    let cross=|a:[f64;3],b:[f64;3]|[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+    let norm=|a:[f64;3]|{let n=a.iter().map(|v|v*v).sum::<f64>().sqrt();(n.is_finite()&&n>1e-8).then(||a.map(|v|v/n))};
+    let side=norm(cross(dir,up))?;let up2=norm(cross(side,dir))?;
+    Some((side,up2))
+}
+pub fn tractor_query_margin(scale:f64)->f64{5.*scale*std::f64::consts::SQRT_2+1.}
+pub fn tractor_contains_with_length(beam:Beam,p:[f64;3],scale:f64,length:f64)->bool{
+    let Some((side,up))=tractor_axes(beam.dir)else{return false};
+    let (_,start,end)=tractor_visual_profile(scale,Some(length));
+    let (span,cut_end)=truncate_visual_beam(length,start,end,Some(beam.length));
+    if span<=0.||!p.iter().all(|v|v.is_finite()){return false}
     let delta=std::array::from_fn::<_,3,_>(|i|p[i]-beam.origin[i]);
-    let along=delta.iter().zip(beam.dir).map(|(a,b)|a*b).sum::<f64>();
-    if !along.is_finite()||along<0.||along>beam.length{return false}
-    let (full,start,end)=tractor_visual_profile(scale,None);
-    let radius=start+(end-start)*(along/full.max(1e-6)).clamp(0.,1.);
-    let radial=delta.iter().zip(beam.dir).map(|(a,b)|(a-b*along).powi(2)).sum::<f64>();
-    radial<=radius*radius
+    let dot=|axis:[f64;3]|delta.iter().zip(axis).map(|(a,b)|a*b).sum::<f64>();
+    let along=dot(beam.dir)-TRACTOR_START;
+    if !along.is_finite()||along<0.||along>span{return false}
+    let half=start+(cut_end-start)*along/span;
+    dot(side).abs()<=half&&dot(up).abs()<=half
+}
+pub fn tractor_contains(beam:Beam,p:[f64;3],scale:f64)->bool{
+    let (full,_,_)=tractor_visual_profile(scale,None);
+    tractor_contains_with_length(beam,p,scale,full)
 }
 pub fn head_angles(dir:[f64;3],body_yaw:f64)->(f32,f32){
     let y=((-dir[0]).atan2(dir[2]).to_degrees()-body_yaw+180.0).rem_euclid(360.0)-180.0;
@@ -1553,9 +1572,9 @@ pub fn head_angles(dir:[f64;3],body_yaw:f64)->(f32,f32){
 }
 pub fn short_angle(a:f32)->f32{(a+std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)-std::f32::consts::PI}
 pub fn truncate_visual_beam(length:f64,start:f64,end:f64,cutoff:Option<f64>)->(f64,f64){
-    let Some(c)=cutoff else{return(length,end)};
-    let l=(c-0.5).clamp(0.0,length);
-    (l,start+(end-start)*(l/length.max(1e-6)))
+    let full=(length-TRACTOR_START).max(0.);
+    let l=(cutoff.unwrap_or(length)-TRACTOR_START).clamp(0.,full);
+    (l,start+(end-start)*(l/full.max(1e-6)).clamp(0.,1.))
 }
 #[test]
 fn independent_head_aim_and_taper(){
@@ -1566,14 +1585,14 @@ fn independent_head_aim_and_taper(){
     assert_eq!(nearest_head_target([0.0,0.0,0.0],&p,1.0),None);
     assert!((short_angle(358_f32.to_radians())-(-2_f32).to_radians()).abs()<1e-5);
     let (y,p)=head_angles([0.0,1.0,1.0],90.0);assert!((y+90.0).abs()<1e-5&&(p-45.0).abs()<1e-5);
-    assert_eq!(truncate_visual_beam(90.0,0.1,5.0,None),(90.0,5.0));
+    assert_eq!(truncate_visual_beam(90.0,0.1,5.0,None),(89.5,5.0));
     let (l,w)=truncate_visual_beam(90.0,0.1,5.0,Some(45.5));
-    assert_eq!(l,45.0);assert!((w-2.55).abs()<1e-8);
+    assert_eq!(l,45.0);assert!((w-(0.1+4.9*45./89.5)).abs()<1e-8);
 }
 
 #[test]fn scan_is_continuous_independent_and_downward(){
  let mut max_angle: f64=0.;
- for t in 0..1600{
+ for t in 0..7200{
   let a=scan_head_direction(42,t,0);let b=scan_head_direction(42,t+1,0);
   let dot=a.iter().zip(b).map(|(x,y)|x*y).sum::<f64>().clamp(-1.,1.);
   max_angle=max_angle.max(dot.acos().to_degrees());
@@ -1682,4 +1701,27 @@ pub fn sym_pulse_velocity(center:[f64;3],at:[f64;3],radius:f64,release:bool)->Op
     assert_eq!(sym_pulse_velocity([0.;3],[-8.,0.,0.],10.,true),Some([-1.2,0.4,0.]));
     assert!(sym_pulse_velocity([0.;3],[0.,6.,0.],6.,false).is_none());
     assert!(sym_pulse_velocity([0.;3],[f64::NAN,0.,0.],6.,false).is_none());
+}
+
+#[test]fn square_tractor_contact_matches_visible_span_and_never_expands_when_clipped(){
+ let ray=Beam::toward([0.;3],[0.,0.,1.],270.).unwrap();
+ assert!(tractor_contains(ray,[14.,14.,269.],3.)); // true visible corner
+ assert!(!tractor_contains(ray,[16.,0.,269.],3.));
+ assert!(!tractor_contains(ray,[1.5,0.,1.],3.)); // old invisible near cone
+ assert!(!tractor_contains(ray,[0.,0.,0.25],3.));
+ assert!(tractor_contains(ray,[0.,0.,270.],3.));
+ assert!(!tractor_contains(ray,[0.,0.,270.01],3.));
+ let mut clipped=ray;clipped.truncate([0.,0.,230.]);
+ let (span,end)=truncate_visual_beam(270.,0.3,15.,Some(230.));
+ assert_eq!(span,229.5);assert!(end<15.&&end>12.);
+ assert!(tractor_contains(clipped,[end-0.01,end-0.01,230.],3.));
+ assert!(!tractor_contains(clipped,[end+0.01,0.,230.],3.));
+ assert!(!tractor_contains(clipped,[0.,0.,230.01],3.));
+ let mut fragment=Beam::toward([0.;3],[0.,0.,1.],63.).unwrap();
+ fragment.truncate([0.,0.,21.]);
+ assert!(tractor_contains_with_length(fragment,[1.,1.,20.],0.7,63.));
+ assert!(!tractor_contains_with_length(fragment,[3.,0.,20.],0.7,63.));
+ assert!(!tractor_contains_with_length(fragment,[0.,0.,21.1],0.7,63.));
+ assert!(tractor_query_margin(3.)>15.*std::f64::consts::SQRT_2);
+ let d=[0.,-1.,0.];let (s,u)=tractor_axes(d).unwrap();assert!(s.iter().all(|v|v.is_finite())&&u.iter().all(|v|v.is_finite()));
 }
