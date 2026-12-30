@@ -1,3 +1,8 @@
+## 1.64.45-preview — Natural vegetation intake
+
+- Original author's [3.5 update](https://github.com/nonamecrackers2/cwsm-update-info/blob/main/1.19.4-3.5-changelog.md) describes vegetation being targeted more often without contributing to consumed mass. Actual vanilla short/tall grass, ferns, flowers and leaves now have priority over ordinary terrain in the existing loaded target search; the direct cell above a collider hit catches flowers that the collider ray skipped. Beam selection permits at most two extra existing candidates after a normal eligible target, preserving bounded budgets, independent ray and fragment behavior. Only known vanilla vegetation names are classified (not grass blocks, soil, logs, potted flowers or unknown mod IDs). Priority is an adaptation, not an upstream exact chance.
+- Track real removed blocks independently of growth credit. Both immediate and queued/mixed cluster removal retain the actual visual voxels, particles, bite/animation and the existing progress multiplier for ordinary terrain. Vegetation contributes zero growth even after scaling; failed deletions contribute neither. Fragment visual cluster behavior remains separate from parent progression. No resource, registry ID, saved format or effect density changes. Mobile visual and progression testing still needed.
+
 ## 1.64.44-preview — 凋零共生体贡献奖励
 
 - 对照原作者 [3.3 更新记录](https://github.com/nonamecrackers2/cwsm-update-info/blob/main/1.19.4-3.3-changelog.md)：击败真正的凋零共生体 Boss 后，参与战斗的玩家获得命令方块之书。使用原生伤害 Post 的真实生命伤害，以本体和攻击者的 UUID、维度验证，排除吸收、无伤、创意/旁观、管理/虚空伤害；有界记录，按玩家 UUID 累积写入本体持久标签，重复标签取最高值。单人有有效伤害即可；多人至少造成 Boss 最大生命值 10% 的有效伤害（原公开说明没有公布精确数值，此为 NCLR 适配阈值）。

@@ -2402,6 +2402,16 @@ fn less_favorable_hunch(name: &str) -> bool {
         || n.contains("stone") || n.contains("gravel") || n.contains("sand") || n.contains("terracotta")
 }
 
+// Collider rays hit terrain underneath non-solid grass and flowers. Probe only
+// the adjacent loaded cell; this does not extend the beam or scan unloaded land.
+fn natural_above(host:&mut dyn ServerHost,level:LevelRef,surface:[i32;3])->Option<[i32;3]>{
+    let p=[surface[0],surface[1].checked_add(1)?,surface[2]];
+    if p[1]<=-63||p[1]>=319||!level.is_loaded(host,p){return None}
+    let key=level.block(host,p)?;
+    let name=key.id(host);
+    if logic::natural_vegetation(&name)&&!cluster_blacklisted(&name,false)&&is_exposed(host,level,p){Some(p)}else{None}
+}
+
 fn eat_cluster_at(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -2413,7 +2423,7 @@ fn eat_cluster_at(
     search: i32,
     radius: f64,
     small: bool,
-) -> (u64, f64, [f64; 3], Option<(String, BlockState)>) {
+) -> (logic::TerrainIntake, f64, [f64; 3], Option<(String, BlockState)>) {
     let _ = small;
     let base_x = pos[0].floor() as i32;
     let base_z = pos[2].floor() as i32;
@@ -2446,8 +2456,12 @@ fn eat_cluster_at(
         if sname.ends_with("air") || sname == "minecraft:water" { continue; }
         let mut cy = surf_y;
         let mut cname = sname;
-        // 原版 radius<=1 时随机向下 0..10 格，取到空气/水/黑名单方块则回退到表面方块。
-        if radius <= 1.0 {
+        if let Some(p)=natural_above(host,level,[cx,surf_y,cz]){
+            if let Some(k)=level.block(host,p){cy=p[1];cname=k.id(host);}
+        }
+        // Prefer actual natural foliage over burying the sample beneath it.
+        // Ordinary material retains the existing random-depth search.
+        if radius <= 1.0 && !logic::natural_vegetation(&cname) {
             let depth = ((rnd01(seed ^ 0xa53c) * 11.0) as i32).clamp(0, 10);
             let ry = (surf_y - depth).max(-64);
             if ry != surf_y {
@@ -2475,7 +2489,7 @@ fn eat_cluster_at(
             continue;
         }
         if !is_exposed(host, level, [cx, cy, cz]) { continue; }
-        let mut removed: u64 = 0;
+        let mut intake = logic::TerrainIntake::default();
         let mut samples: Vec<([i32; 3], String, BlockState)> = Vec::new();
         if radius <= 1.0 {
             let bp = [cx, cy, cz];
@@ -2484,23 +2498,23 @@ fn eat_cluster_at(
                 if !cluster_blacklisted(&n, small) {
                     let st = level.block_state(host, bp);
                     if level.remove_block(host, bp, true) {
-                        removed = 1;
+                        intake.record(true,logic::natural_vegetation(&n));
                         if let Some(st) = st { samples.push((bp, n, st)); }
                     }
                 }
             }
         }
-        if removed > 0 {
+        if intake.removed > 0 {
             for (bp, _name, st) in samples.iter().take(if radius > 2.0 { 6 } else { 2 }) {
                 send_block_particles(host, level, [bp[0] as f64 + 0.5, bp[1] as f64 + 0.5, bp[2] as f64 + 0.5], *st, if radius > 2.0 { 8 } else { 4 });
             }
             let horizontal = ((rx * rx + rz * rz) as f64).sqrt();
             let center = samples.first().map(|(bp, _, _)| [bp[0] as f64 + 0.5, bp[1] as f64 + 0.5, bp[2] as f64 + 0.5]).unwrap_or([0.0; 3]);
             let sample = samples.first().map(|(_, n, st)| (n.clone(), *st));
-            return (removed, horizontal, center, sample);
+            return (intake, horizontal, center, sample);
         }
     }
-    (0, 0.0, [0.0; 3], None)
+    (logic::TerrainIntake::default(), 0.0, [0.0; 3], None)
 }
 
 
@@ -2651,11 +2665,11 @@ fn queue_large_cluster(
 }
 
 /// 每 tick 以固定预算处理分片方块删除任务（默认 160 格），完成后再生成展示簇实体。
-fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, id: u32, _age: u64, phase: u8) -> u64 {
+fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, id: u32, _age: u64, phase: u8) -> logic::TerrainIntake {
     // 后期进度倍率已提高，物理删块数相应下降：phase4-5 每 tick 8 块、phase6 每 tick 5 块、phase7 每 tick 4 块，
     // 保持进化速度不变的同时把区块重建/方块更新压力降 50%~75%。
     let mut budget = logic::block_job_budget(phase);
-    let mut removed_now = 0u64;
+    let mut intake = logic::TerrainIntake::default();
     loop {
         let mut finished: Option<BlockJob> = None;
         {
@@ -2675,7 +2689,7 @@ fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, id: u32, _age: u6
                 let st = level.block_state(host,bp);
                 if level.remove_block(host, bp, true) {
                     job.removed += 1;
-                    removed_now += 1;
+                    intake.record(true,logic::natural_vegetation(&name));
                     if job.first_name.is_none() {
                         job.first_name = Some(name.clone());
                         job.first_state = st;
@@ -2708,7 +2722,7 @@ fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, id: u32, _age: u6
         }
         if budget == 0 { break; }
     }
-    removed_now
+    intake
 }
 
 fn spawn_cluster(
@@ -2722,9 +2736,9 @@ fn spawn_cluster(
     search: i32,
     radius: f64,
     small: bool,
-) -> u64 {
-    let (count, _dist, center, sample) = eat_cluster_at(host, level, pos, id, age, seq, phase, search, radius, small);
-    if count > 0 {
+) -> logic::TerrainIntake {
+    let (intake, _dist, center, sample) = eat_cluster_at(host, level, pos, id, age, seq, phase, search, radius, small);
+    if intake.removed > 0 {
         // 原版 BlockClusterEntity.populateWithRadius 在生成簇的当 tick 就真实删除地形方块；
         // block_display 只是视觉飞行（有数量上限），绝不能因为展示簇满了就停止吸收地面方块。
         if lock(&CLUSTERS).len() < MAX_CLUSTER_DISPLAYS {
@@ -2732,9 +2746,8 @@ fn spawn_cluster(
                 let _ = spawn_cluster_display(host, level, center, id, 0, name, -1,&[(center.map(|x|x.floor()as i32),*state)]);
             }
         }
-        return count;
     }
-    0
+    intake
 }
 
 /// Move each active cluster by its own loaded flight time. Ground clusters
@@ -2840,9 +2853,11 @@ fn beam_pickup_original(
         if !level.is_loaded(host,base)||level.block(host,base).map(|k|k.id(host).ends_with("air")).unwrap_or(true){next_cds[hi]=pickup_cd_for(phase,false,rnd);continue}
         // 命中点附近采样：phase<=3 偏移 ±1；phase>3 偏移 ±2.25（单位球内随机取整）。
         let scatter = if phase <= 3 { 1.0 } else { 2.25 };
-        let mut chosen: Option<[i32; 3]> = None;
+        let mut chosen=natural_above(host,level,base);
+        let mut fallback:Option<([i32;3],u64)>=None;
         let mut visited = Vec::with_capacity(10);
         for attempt in 0..10u64 {
+            if chosen.is_some()||fallback.is_some_and(|(_,first)|attempt>first+2){break}
             let s1 = rnd01(rnd ^ attempt.wrapping_mul(0x9e3779b97f4a7c15));
             let s2 = rnd01(rnd.rotate_left(17) ^ attempt.wrapping_mul(0xbf58476d1ce4e5b9));
             let s3 = rnd01(rnd.rotate_left(33) ^ attempt.wrapping_mul(0x94d049bb133111eb));
@@ -2871,9 +2886,12 @@ fn beam_pickup_original(
                         || n.contains("vine") || n.contains("torch") })
                     .unwrap_or(false)
             });
-            if exposed { chosen = Some(cand); break; }
+            if exposed{
+                if logic::natural_vegetation(&name){chosen=Some(cand);break}
+                if fallback.is_none(){fallback=Some((cand,attempt));}
+            }
         }
-        let Some(center) = chosen else { next_cds[hi] = pickup_cd_for(phase, true, rnd); continue; };
+        let Some(center) = chosen.or_else(||fallback.map(|(p,_)|p)) else { next_cds[hi] = pickup_cd_for(phase, true, rnd); continue; };
         let r1 = rnd01(rnd.rotate_left(7));
         let radius = if phase <= 3 { 0.0 } else {
             match phase {
@@ -2919,7 +2937,7 @@ fn tick_cluster_sources(
     phase: u8,
     consumed: u64,
     age: u64,
-) -> (u64, u64) {
+) -> (u64, logic::TerrainIntake) {
     let mut ready = 0u64;
     {
         let mut map = lock(&PENDING_CONSUMED);
@@ -2931,7 +2949,7 @@ fn tick_cluster_sources(
             *list = keep;
         }
     }
-    let mut removed_now = 0u64;
+    let mut intake = logic::TerrainIntake::default();
     if phase <= 3 {
         // 原版 HunchbackClusterSource：interval=max(1,60-round(consumed*0.00375))，
         // 多簇 phase1=3/2=9/3=18，半径 1.0，仅排除 WITHER_STORM_BLOCK_BLACKLIST（不能套 small 黑名单）。
@@ -2944,20 +2962,20 @@ fn tick_cluster_sources(
         if slot < multi.min(interval) {
             let wave = age / interval;
             let _ = per_slot;
-            removed_now += spawn_cluster(host, level, pos, id, age, wave * multi + slot, phase, search, 1.0, false);
+            intake.add(spawn_cluster(host, level, pos, id, age, wave * multi + slot, phase, search, 1.0, false));
         } else if interval < multi {
             // interval==1 时 slot 恒为 0，上面只生 1 个；保持每 tick 1 个即可。
         }
         // 原版 SmallClusterSource：phase<=3 每 64 tick 生成 1 个半径 1 的小簇，使用 SMALL_CLUSTER_BLACKLIST。
         if age % 64 == 32 {
             let search = (12.0 + (consumed as f64 * 0.00445).round()).min(48.0) as i32;
-            removed_now += spawn_cluster(host, level, pos, id, age, 100, phase, search, 1.0, true);
+            intake.add(spawn_cluster(host, level, pos, id, age, 100, phase, search, 1.0, true));
         }
     } else {
         // 高阶段按用户要求：关闭风暴周围 360° 的 Default/Small 随机地面簇吸块，
         // 所有地面方块只通过头部紫色牵引光束（beam_pickup_original）沿射线吸走。
     }
-    (ready, removed_now)
+    (ready, intake)
 }
 
 fn has_command_block_tool_in_inventory(host: &mut dyn ServerHost, players: &[PlayerRef]) -> bool {
@@ -6965,11 +6983,12 @@ impl Hooks for WitherStormMod {
                             beam_pickup_original(host, level, id, pos, body_yaw_now, stage, age, inj, dying_now)
                         } else { 0 };
                         let _ = beam_taken; // 光束挖掉的方块已由返回的簇实体/延迟队列计入，不重复加
-                        let (ready, removed_now) = tick_cluster_sources(host, level, pos, id, phase_now, cur_consumed, age);
-                        let job_removed = tick_block_jobs(host, level, id, age, phase_now);
-                        // 删块即计入进度（block_display 仅视觉），避免飞行/上限导致永远卡在某一阶段。
-                        gained += ready + removed_now + job_removed + tick_clusters(host, level, pos, id, stage, body_yaw_now, age,1);
-                        if removed_now + job_removed > 0 {
+                        let (ready,mut intake) = tick_cluster_sources(host, level, pos, id, phase_now, cur_consumed, age);
+                        intake.add(tick_block_jobs(host, level, id, age, phase_now));
+                        // Actual removal drives animation; only solid non-vegetation mass
+                        // advances the original consumption count, without double credit.
+                        gained += ready + intake.growth + tick_clusters(host, level, pos, id, stage, body_yaw_now, age,1);
+                        if intake.removed > 0 {
                             if let Some(st) = lock(&STORMS).get_mut(&id) { st.eat_anim = 26; }
                         }
                         // 移动端进化节奏：真实方块删除保持 1:1，吞噬进度按倍率折算。
@@ -9620,7 +9639,7 @@ fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef
     }
     // Small bounded block cluster at the ray impact, independent of the main storm's progression.
     if now % 20 == 0 && !hit.miss && !hit.world_border && lock(&CLUSTERS).len() < MAX_CLUSTER_DISPLAYS {
-        let bp = hit.block;
+        let bp = natural_above(host,level,hit.block).unwrap_or(hit.block);
         if bp[1] > -63 && bp[1] < 319 && level.is_loaded(host,bp) {
             if let Some(key) = level.block(host,bp) {
                 let name = key.id(host).to_string();

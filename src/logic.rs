@@ -1416,3 +1416,47 @@ pub fn cached_mob_pull_velocity(p:[f64;3],head:[f64;3],absorb:[f64;3],speed:f64)
     let p=[0.,10.,0.];let v=cached_mob_pull_velocity(p,head,absorb,0.2);assert!((v[1]-0.2).abs()<1e-9);
     let near=[0.,45.,0.];let v=cached_mob_pull_velocity(near,head,absorb,0.2);assert!(v[0]>0.&&v[1]>0.);assert!((distance_sq(v,[0.;3]).sqrt()-0.5).abs()<1e-9);
 }
+
+// The original CWSM 3.5 natural vegetation adds no consumed mass. Keep
+// physical removals separate from growth, even for a mixed block cluster.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct TerrainIntake {pub removed:u64,pub growth:u64}
+impl TerrainIntake {
+    pub fn record(&mut self,success:bool,natural:bool){
+        if success{
+            self.removed=self.removed.saturating_add(1);
+            if !natural{self.growth=self.growth.saturating_add(1);}
+        }
+    }
+    pub fn add(&mut self,other:Self){
+        self.removed=self.removed.saturating_add(other.removed);
+        self.growth=self.growth.saturating_add(other.growth);
+    }
+}
+/// Exact vanilla examples from the 3.5 mechanics. Grass blocks/soil, logs
+/// and decorative lookalikes are intentionally not vegetation.
+pub fn natural_vegetation(name:&str)->bool{
+    let Some(n)=name.strip_prefix("minecraft:")else{return false};
+    n.ends_with("_leaves")||matches!(n,
+        "grass"|"short_grass"|"tall_grass"|"fern"|"large_fern"|
+        "dandelion"|"poppy"|"blue_orchid"|"allium"|"azure_bluet"|
+        "red_tulip"|"orange_tulip"|"white_tulip"|"pink_tulip"|
+        "oxeye_daisy"|"cornflower"|"lily_of_the_valley"|"wither_rose"|
+        "sunflower"|"lilac"|"rose_bush"|"peony"|"torchflower"|
+        "pink_petals"|"flowering_azalea"|"azalea"|"spore_blossom"|
+        "short_dry_grass"|"tall_dry_grass"|"wildflowers"|"cactus_flower")
+}
+#[test]fn original_natural_intake_keeps_visuals_without_growth(){
+    let mut c=TerrainIntake::default();
+    c.record(false,false);c.record(false,true);assert_eq!(c,TerrainIntake::default());
+    for n in ["minecraft:short_grass","minecraft:poppy","minecraft:oak_leaves","minecraft:rose_bush"]{
+        assert!(natural_vegetation(n));c.record(true,natural_vegetation(n));
+    }
+    assert_eq!(c,TerrainIntake{removed:4,growth:0});
+    let mut other=TerrainIntake::default();
+    for n in ["minecraft:grass_block","minecraft:dirt_path","minecraft:oak_log","minecraft:potted_poppy","test:stone_leaves"]{
+        assert!(!natural_vegetation(n));other.record(true,natural_vegetation(n));
+    }
+    c.add(other);assert_eq!(c,TerrainIntake{removed:9,growth:5});
+    assert_eq!(c.growth.saturating_mul(300),1500);
+}

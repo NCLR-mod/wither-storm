@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.44-preview"
-description = "凋零风暴 1.64.44-preview：共生体真实贡献奖励，恢复命令方块之书生存获取；保留完整光束与碎屑环。"
+version = "1.64.45-preview"
+description = "凋零风暴 1.64.45-preview：原版自然植被优先吸取、零成长质量结算；保留完整光束与碎屑环。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "70e37fbafe80d12e21e27a3d11d1eb59bc4f628621fb8ce85bedfdcdffc47cf6bb319648dbbcfca0054372478cb7a932eb7242380ba68575dafbd4604ddac717"
+sha512 = "3919de5fe2c254ebdaecbab70c94d5b3acc6521da829bc6cfcb17ae97658d5b827e49b576344cf3e721520f1dde6a0ed54a7921a78e90187b78407b295e1ee30"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
