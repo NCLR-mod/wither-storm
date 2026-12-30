@@ -3161,6 +3161,55 @@ fn sym_player_eligible(host:&mut dyn ServerHost,p:PlayerRef,level:LevelRef)->boo
 
 static SYMBIONTS: LazyLock<Mutex<HashMap<u32, SymbiontState>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static SUM_NEXT_CHECK: LazyLock<Mutex<HashMap<u32, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Clone)]
+struct SymBullet{uuid:u128,owner:u128,target:u128,dimension:String,expires:u64}
+static SYM_BULLETS:LazyLock<Mutex<HashMap<u32,SymBullet>>>=LazyLock::new(||Mutex::new(HashMap::new()));
+fn uuid_array(u:u128)->Tag{Tag::IntArray(vec![(u>>96)as i32,(u>>64)as i32,(u>>32)as i32,u as i32])}
+fn sym_bullet_seed(sid:u32)->u64{rnd64(u64::from(sid).wrapping_mul(0x9e3779b97f4a7c15))}
+fn sym_bullet_visual(host:&mut dyn ServerHost,l:LevelRef,pos:[f64;3],sid:u32,second:bool,age:u16){
+ for (p,_,_,_) in logic::sym_shulker_ring(pos,second,age,sym_bullet_seed(sid)){
+  if l.is_loaded(host,p.map(|v|v.floor()as i32)){send_particles(host,l,0,p,[0.08,0.08,0.08],0.02,2);}
+ }
+}
+fn sym_shulker_launch(host:&mut dyn ServerHost,l:LevelRef,boss:EntityRef,tid:u32,pos:[f64;3],second:bool,now:u64){
+ let (Some(owner),Some(target))=(boss.uuid(host),host.entity(tid).and_then(|e|e.uuid(host)))else{return};
+ if !l.online_players(host).unwrap_or_default().into_iter().any(|p|p.entity().id()==tid&&p.entity().uuid(host)==Some(target)&&sym_player_eligible(host,p,l)){return}
+ let dim=l.dimension_id().to_string();
+ let allowed={let bullets=lock(&SYM_BULLETS);64usize.saturating_sub(bullets.len()).min(12usize.saturating_sub(bullets.values().filter(|b|b.owner==owner).count()))};
+ for (p,v,dir,steps) in logic::sym_shulker_ring(pos,second,80,sym_bullet_seed(boss.id())).into_iter().take(allowed){
+  let bp=p.map(|x|x.floor()as i32);
+  if !l.is_loaded(host,bp)||!l.block(host,bp).is_some_and(|b|logic::repair_can_fill(&b.id(host))){continue}
+  let box6=[p[0]-0.16,p[1]-0.16,p[2]-0.16,p[0]+0.16,p[1]+0.16,p[2]+0.16];
+  if l.has_collisions(host,box6)!=Some(false){continue}
+  let mut nbt=Compound::new();
+  nbt.insert("Owner".into(),uuid_array(owner));
+  nbt.insert("Target".into(),uuid_array(target));
+  nbt.insert("Dir".into(),Tag::Byte(dir));nbt.insert("Steps".into(),Tag::Int(steps));
+  for (key,n) in [("TXD",v[0]),("TYD",v[1]),("TZD",v[2])]{nbt.insert(key.into(),Tag::Double(n.to_bits()));}
+  nbt.insert("Motion".into(),Tag::List(v.map(|x|Tag::Double(x.to_bits())).to_vec()));
+  nbt.insert("HasBeenShot".into(),Tag::Byte(1));
+  nbt.insert("Tags".into(),Tag::List(vec![Tag::String("ws_symbiont_proj".into()),Tag::String("ws_symbiont_bullet".into())]));
+  let Some(id)=host.summon(&dim,"minecraft:shulker_bullet",p,nbt)else{continue};
+  let Some(e)=host.entity(id)else{continue};
+  let Some(uuid)=e.uuid(host)else{let _=e.discard(host);continue};
+  if !host.projectile(e).is_some_and(|v|v.set_owner(host,Some(boss))){let _=e.discard(host);continue}
+  lock(&SYM_BULLETS).insert(id,SymBullet{uuid,owner,target,dimension:dim.clone(),expires:now.saturating_add(300)});
+ }
+ play_sound(host,l,"minecraft:entity.shulker.shoot",[pos[0],pos[1]+2.2,pos[2]],2.,0.85);
+}
+fn sym_bullet_cleanup(host:&mut dyn ServerHost,now:u64){
+ if now%10!=0{return}
+ let tracked:Vec<_>=lock(&SYM_BULLETS).iter().map(|(&id,b)|(id,b.clone())).collect();
+ for (id,b) in tracked{
+  let Some(e)=host.entity(id)else{lock(&SYM_BULLETS).remove(&id);continue};
+  if e.uuid(host)!=Some(b.uuid)||!e.kind(host).is_some_and(|k|k.id(host)=="minecraft:shulker_bullet"){lock(&SYM_BULLETS).remove(&id);continue}
+  let Some(l)=e.level(host)else{continue};
+  let eligible=l.dimension_id()==b.dimension.as_str()&&l.online_players(host).unwrap_or_default().into_iter().any(|p|p.entity().uuid(host)==Some(b.target)&&sym_player_eligible(host,p,l));
+  if now>=b.expires||!eligible {
+   if e.discard(host){lock(&SYM_BULLETS).remove(&id);}
+  }
+ }
+}
 
 fn sym_nearest_player(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], max_dist: f64) -> Option<(u32, [f64; 3])> {
     let dim = level.dimension_id().to_string();
@@ -3329,14 +3378,8 @@ fn cast_symbiont_spell(
             }
         }
         SPELL_SHULKER => {
-            if let Some(t) = host.entity(tid) {
-                let _ = t.hurt(host, "minecraft:magic", 6.0, Some(boss), Some(boss));
-                if let Some(k) = host.effect_key("minecraft:slowness") {
-                    let _ = host.living(t).map(|l| l.add_effect(host, &ActiveEffect::new(k, 100, 1, false, true, true)));
-                }
-            }
-            send_particles(host, level, 0, taim, [0.5, 0.6, 0.5], 0.25, 16);
-            play_sound(host, level, "minecraft:entity.shulker_bullet.hit", taim, 1.5, 1.0);
+            // Native Target/Owner UUID and flight step state; no remote damage.
+            sym_shulker_launch(host,level,boss,tid,bpos,second,now);
         }
         SPELL_ARROWS => {
             let seed=rnd64(now^u64::from(sid).rotate_left(19)^u64::from(tid));
@@ -3580,6 +3623,9 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
         if st.spell_cd > 0 { st.spell_cd -= 1; }
         if st.casting != 0 {
             if st.cast_left > 0 { st.cast_left -= 1; }
+            if st.casting==SPELL_SHULKER&&st.cast_left>0&&st.cast_left%4==0&&st.target_id.is_some(){
+                sym_bullet_visual(host,level,pos,sid,logic::sym_second_phase(st.non_boss,hp,max_hp),80u16.saturating_sub(st.cast_left));
+            }
             // PulseSpell 的保护期：施法期间持续推开 6 格内实体。
             if st.casting == SPELL_PULSE && st.cast_left > 0 && now % 2 == 0 {
                 let players: Vec<(u32, [f64; 3])> = level.online_players(host).unwrap_or_default().iter().filter_map(|p| {
@@ -3786,6 +3832,7 @@ fn tick_symbiont_summon_manager(host: &mut dyn ServerHost, now: u64) {
 }
 
 fn tick_symbionts(host: &mut dyn ServerHost, now: u64) {
+    sym_bullet_cleanup(host,now);
     // 没有共生体时每 tick 只做一次轻量空判断；周期任务（召唤检查/孤儿血条/接管扫描）都在 20 的倍数执行。
     if now % 20 != 0 && lock(&SYMBIONTS).is_empty() { return; }
     if now % 200 == 0 && (lock(&SYMBIONTS).is_empty() || now % 600 == 0) {

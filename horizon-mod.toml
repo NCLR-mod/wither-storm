@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.48-preview"
-description = "凋零风暴 1.64.48-preview；共生体连续落地震地与第二阶段火焰冲击。"
+version = "1.64.49-preview"
+description = "凋零风暴 1.64.49-preview；共生体潜影弹旋转蓄力及原生追踪。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "03cdce5f192fcedf3da3dce9415ccbfbfabb155eb7ee96bb8e861c55f055cdc5adc673d2e91d504ce7a8a43f3fd68756b29fd622889e40f6059dae39961d40a4"
+sha512 = "8796e81b609e8d94a91e7341c8b0ebeb32499c2bb9b0d5424f2eb05497630175fda34c6a90d8e6f7d6c44656d78220afe1c8ae5d6483f58e4e8f407734d05039"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

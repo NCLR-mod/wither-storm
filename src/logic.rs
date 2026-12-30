@@ -135,6 +135,36 @@ pub fn sym_arrow_pattern(boss:[f64;3],target:[f64;3],second:bool,seed:u64)->Vec<
   (from,aim,1.3+sym_unit(k.wrapping_add(6))*0.7)
  }).collect()
 }
+/// The published 3.5 changelog describes a spiral and extra phase-two bullets,
+/// but not exact counts. This bounded ring is a visible charge and launch
+/// formation; subsequent collision and homing are the native bullet's own.
+pub fn sym_shulker_ring(boss:[f64;3],second:bool,age:u16,seed:u64)->Vec<([f64;3],[f64;3],i8,i32)>{
+ if boss.iter().any(|x|!x.is_finite()){return Vec::new()}
+ let n=if second{6}else{4};let t=(age.min(80) as f64)/80.;
+ let rotation=sym_unit(seed)*std::f64::consts::TAU+t*2.*std::f64::consts::TAU;
+ let radius=1.35+t*1.05;
+ (0..n).map(|i|{
+  let a=rotation+i as f64*std::f64::consts::TAU/n as f64;
+  let p=[boss[0]+radius*a.cos(),boss[1]+1.7+0.8*t+0.35*(a*2.).sin(),boss[2]+radius*a.sin()];
+  let delta=[-a.sin()*0.15,0.025,a.cos()*0.15];
+  // Direction 2=N,3=S,4=W,5=E. Native bullet turns toward UUID target.
+  let dir=if delta[0].abs()>delta[2].abs(){if delta[0]>0.{5}else{4}}else if delta[2]>0.{3}else{2};
+  (p,delta,dir,10+(i%2)*10)
+ }).collect()
+}
+#[test]fn sym_shulker_native_launch_formation(){
+ let a=sym_shulker_ring([0.,64.,0.],false,0,9);
+ let b=sym_shulker_ring([0.,64.,0.],true,80,9);
+ assert_eq!((a.len(),b.len()),(4,6));
+ assert_ne!(a,sym_shulker_ring([0.,64.,0.],false,20,9));
+ for (p,v,d,s) in b{
+  assert!(p.iter().chain(v.iter()).all(|x|x.is_finite()));
+  assert!((p[0].hypot(p[2])-2.4).abs()<1e-9);
+  assert!((v[0].hypot(v[2])-0.15).abs()<1e-9);
+  assert!((2..=5).contains(&d)&&matches!(s,10|20));
+ }
+ assert!(sym_shulker_ring([f64::NAN,0.,0.],true,80,9).is_empty());
+}
 pub fn sym_owner_tag(uuid: u128) -> String { format!("ws_sym_owner_{uuid:032x}") }
 /// Existing boss carrier uses 100 HP split into four successful hits.
 pub fn core_wave_for_health(hp: f32) -> u8 {
