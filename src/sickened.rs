@@ -50,15 +50,41 @@ fn ordinary_target(host: &dyn Host, e: EntityRef) -> bool {
         e.kind(host).is_some_and(|k| allowed_kind(&k.id(host)))
 }
 
+// Original CWSM 3.5: ordinary withers do not intentionally target sickened mobs.
+fn ordinary_wither(kind: &str, tags: &[String]) -> bool {
+    kind == "minecraft:wither" && !special(tags)
+}
+
+fn blocks_target(kind: &str, source: &[String], target: &[String]) -> bool {
+    (sickened(source) && (sickened(target) || special(target))) ||
+        (ordinary_wither(kind, source) && sickened(target))
+}
+
 pub(crate) fn change_target(host: &dyn Host, event: &mut LivingChangeTargetEvent<'_>) -> Flow {
-    let Some(tags) = event.mob.entity().tags(host) else { return Flow::Continue };
-    if !sickened(&tags) { return Flow::Continue }
-    if let Some(new) = *event.new_target {
-        if new.entity().tags(host).is_some_and(|t| sickened(&t) || special(&t)) {
-            *event.new_target = None;
-        }
+    let Some(new) = *event.new_target else { return Flow::Continue };
+    let a = event.mob.entity();
+    let Some(tags) = a.tags(host) else { return Flow::Continue };
+    // Most mobs do not need another target tag read. Preserve the earlier
+    // sickened-faction rule even if the source kind is temporarily unavailable.
+    let kind = if sickened(&tags) { String::new() }
+        else { a.kind(host).map(|k| k.id(host)).unwrap_or_default() };
+    if !sickened(&tags) && !ordinary_wither(&kind, &tags) { return Flow::Continue }
+    if new.entity().tags(host).is_some_and(|t| blocks_target(&kind, &tags, &t)) {
+        *event.new_target = None;
     }
     Flow::Continue
+}
+
+// A wither may already have a target when that entity becomes sickened.
+// Recheck its real main target during the existing five-second sickness scan;
+// no additional entity scan and no modification to the storm or side heads.
+pub(crate) fn clear_obsolete_wither_target(host: &mut dyn ServerHost, entity: EntityRef, kind: &str, tags: &[String]) {
+    if !ordinary_wither(kind, tags) { return }
+    let Some(mob) = host.mob(entity) else { return };
+    let Some(target) = mob.target(host) else { return };
+    if target.entity().tags(host).is_some_and(|t| blocks_target(kind, tags, &t)) {
+        let _ = mob.set_target(host, None);
+    }
 }
 
 // Existing player priority is kept. When no player is in range, query only a
@@ -209,6 +235,21 @@ pub(crate) fn reset() { lock(&PENDING).clear();lock(&TARGETS).clear();lock(&HITS
 mod tests {
     use super::*;
     fn tags(vals:&[&str])->Vec<String>{vals.iter().map(|v|v.to_string()).collect()}
+    #[test] fn ordinary_wither_rejects_only_sickened_main_targets() {
+        let clean=tags(&[]);
+        let infected=tags(&[SICKENED_TAG]);
+        assert!(blocks_target("minecraft:wither",&clean,&infected));
+        assert!(!blocks_target("minecraft:wither",&clean,&clean));
+        // Mere exposure is not a converted sickened mob.
+        assert!(!blocks_target("minecraft:wither",&clean,&tags(&["ws_infected"])));
+        assert!(!blocks_target("minecraft:wither",&tags(&["wither_storm"]),&infected));
+        assert!(!blocks_target("minecraft:wither",&tags(&[FRAGMENT_MARK]),&infected));
+        assert!(!blocks_target("minecraft:wither",&tags(&["ws_symbiont"]),&infected));
+        assert!(!blocks_target("minecraft:zombie",&clean,&infected));
+        assert!(blocks_target("minecraft:zombie",&infected,&infected));
+        assert!(blocks_target("minecraft:zombie",&infected,&tags(&["ws_core_mob"])));
+        assert!(!blocks_target("minecraft:zombie",&infected,&clean));
+    }
     #[test] fn faction_excludes_scripted_and_ordinary() {
         assert!(field(&tags(&[SICKENED_TAG])));
         assert!(!field(&tags(&[SICKENED_TAG,"ws_core_mob"])));

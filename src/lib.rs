@@ -7780,6 +7780,8 @@ fn tick_sickness(host:&mut dyn ServerHost,now:u64){
         for e in entities{
             if player_ids.contains(&e.id())||!e.is_alive(host).unwrap_or(false){continue}
             let (Some(l),Some(pos),Some(kind),Some(tags))=(host.living(e),e.position(host),e.kind(host),e.tags(host))else{continue};
+            let kind_id=kind.id(host);
+            sickened::clear_obsolete_wither_target(host,e,&kind_id,&tags);
             if tags.iter().any(|t|t==SICKENED_TAG){
                 if let Some(glow)=host.effect_key("minecraft:glowing"){let _=l.add_effect(host,&ActiveEffect::new(glow,120,0,false,false,false));}
                 if let Some(mob)=host.mob(e){
@@ -7797,7 +7799,7 @@ fn tick_sickness(host:&mut dyn ServerHost,now:u64){
                 }
                 continue
             }
-            if logic::sickness_immune(&kind.id(host))||core_guard_slot(&tags).is_some()||defense_slot(&tags).is_some()||defense_part(&tags).is_some()||tags.iter().any(|t|matches!(t.as_str(),"ws_core"|"ws_minion"|"ws_symbiont"|"wither_storm")){continue}
+            if logic::sickness_immune(&kind_id)||core_guard_slot(&tags).is_some()||defense_slot(&tags).is_some()||defense_part(&tags).is_some()||tags.iter().any(|t|matches!(t.as_str(),"ws_core"|"ws_minion"|"ws_symbiont"|"wither_storm")){continue}
             let previous=mob_sickness(&tags);
             let inside=near(level.dimension_id(),pos);
             let legacy=tags.iter().any(|t|t=="ws_infected");

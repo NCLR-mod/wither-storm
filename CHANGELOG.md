@@ -1,3 +1,8 @@
+## 1.64.46-preview — 普通凋灵与患病生物
+
+- 依据原作者 [3.5 更新记录](https://github.com/nonamecrackers2/cwsm-update-info/blob/main/1.19.4-3.5-changelog.md)，普通凋灵主目标选择排除实际已转化的患病生物。原生目标变更时清除新目标；原有五秒疾病扫描中复查已选中的生物，感染后放弃该主目标。不新增全世界扫描、持久标签、资源或注册 ID。
+- 保护正常目标和原先患病阵营规则；不改变风暴本体、分体及共生体的攻击行为。引擎侧头独立索敌不经过现有目标变更钩子，暂不声称侧头或间接爆炸伤害免疫已还原。真实游戏战斗仍需验收。
+
 ## 1.64.45-preview — Natural vegetation intake
 
 - Original author's [3.5 update](https://github.com/nonamecrackers2/cwsm-update-info/blob/main/1.19.4-3.5-changelog.md) describes vegetation being targeted more often without contributing to consumed mass. Actual vanilla short/tall grass, ferns, flowers and leaves now have priority over ordinary terrain in the existing loaded target search; the direct cell above a collider hit catches flowers that the collider ray skipped. Beam selection permits at most two extra existing candidates after a normal eligible target, preserving bounded budgets, independent ray and fragment behavior. Only known vanilla vegetation names are classified (not grass blocks, soil, logs, potted flowers or unknown mod IDs). Priority is an adaptation, not an upstream exact chance.
