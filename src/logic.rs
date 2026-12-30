@@ -1604,13 +1604,16 @@ fn independent_head_aim_and_taper(){
  assert!(tractor_contains(ray,[8.,0.,170.],3.));assert!(!tractor_contains(ray,[8.,0.,190.],3.));
 }
 
-pub fn cached_mob_pull_velocity(p:[f64;3],head:[f64;3],absorb:[f64;3],speed:f64)->[f64;3]{
-    if distance_sq(p,head)<20.*20.{pull_velocity(p,absorb,0.5)}else{pull_velocity(p,head,speed.clamp(0.15,0.25))}
+// Both main and fragment tractor-beam actor loops must come from actual
+// online PlayerRefs. Unknown mode/death cannot accidentally admit a target.
+pub fn beam_player_eligible(creative:Option<bool>,spectator:Option<bool>,alive:Option<bool>)->bool{
+    creative==Some(false)&&spectator==Some(false)&&alive==Some(true)
 }
-#[test]fn cached_live_mob_approach_keeps_native_speed_and_switches_near_head(){
-    let head=[0.,50.,0.];let absorb=[2.,50.,0.];
-    let p=[0.,10.,0.];let v=cached_mob_pull_velocity(p,head,absorb,0.2);assert!((v[1]-0.2).abs()<1e-9);
-    let near=[0.,45.,0.];let v=cached_mob_pull_velocity(near,head,absorb,0.2);assert!(v[0]>0.&&v[1]>0.);assert!((distance_sq(v,[0.;3]).sqrt()-0.5).abs()<1e-9);
+#[test]fn tractor_beam_player_eligibility_rejects_invalid_modes(){
+    assert!(beam_player_eligible(Some(false),Some(false),Some(true)));
+    for c in [Some(true),None]{assert!(!beam_player_eligible(c,Some(false),Some(true)));}
+    for s in [Some(true),None]{assert!(!beam_player_eligible(Some(false),s,Some(true)));}
+    for a in [Some(false),None]{assert!(!beam_player_eligible(Some(false),Some(false),a));}
 }
 
 // The original CWSM 3.5 natural vegetation adds no consumed mass. Keep

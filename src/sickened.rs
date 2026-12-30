@@ -97,8 +97,8 @@ pub(crate) fn refresh_environment(host: &mut dyn ServerHost, e: EntityRef, kind:
 }
 pub(crate) fn refresh_spawned_environment(host: &mut dyn ServerHost, e: EntityRef) {
     let Some(kind) = e.kind(host).map(|k| k.id(host)) else { return };
-    if vulnerable_variant(&kind).is_none() { return; }
-    if let Some(tags) = e.tags(host) { refresh_environment(host, e, &kind, &tags); }
+    if vulnerable_variant(&kind).is_none()&&!sprint_animal(&kind) { return; }
+    if let Some(tags) = e.tags(host) { refresh_environment(host, e, &kind, &tags); refresh_animal_speed(host,e,&kind,&tags); }
 }
 pub(crate) fn clear_environment(host: &mut dyn ServerHost, e: EntityRef) {
     let holder = Holder::Entity(e.id());
@@ -113,6 +113,118 @@ pub(crate) fn environment_blocks(host: &mut dyn LevelRandomHost, id: i32, kind: 
     // get_existing never manufactures a default on a clean, unloaded or reused holder.
     ENVIRONMENT.get_existing(host, Holder::Entity(id as u32)).ok().flatten()
         .is_some_and(|p| p.uuid != 0 && p.variant == variant)
+}
+
+// CWSM 3.5: sickened wolves and parrots move slightly faster, and
+// sickened animals sprint after targets. No exact multiplier is published;
+// 10% species speed and vanilla-style 30% pursuit speed are adaptations.
+// Use real native transient modifiers, never overwrite the original base,
+// never stack boosts, and never allocate a new whole-level entity scan.
+const ANIMAL_SPEED_ID: &str = "wither_storm:sickened_animal_speed";
+const PURSUIT_SPEED_ID: &str = "wither_storm:sickened_pursuit_speed";
+const PURSUIT_LIMIT: usize = 128;
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct Pursuit { uuid:u128, target:u32, target_uuid:u128, dim:String }
+static PURSUITS:LazyLock<Mutex<HashMap<u32,Pursuit>>>=LazyLock::new(||Mutex::new(HashMap::new()));
+fn sprint_animal(kind:&str)->bool {
+    matches!(kind,"minecraft:cow"|"minecraft:mooshroom"|"minecraft:pig"|
+        "minecraft:chicken"|"minecraft:cat"|"minecraft:wolf"|"minecraft:parrot"|"minecraft:bee")
+}
+fn species_speed(kind:&str,tags:&[String])->Option<f64>{
+    (sickened(tags)&&matches!(kind,"minecraft:wolf"|"minecraft:parrot")).then_some(0.1)
+}
+fn sprint_distance(a:[f64;3],b:[f64;3])->bool{
+    !logic::in_range(a,b,2.5)&&logic::in_range(a,b,32.)
+}
+fn speed_modifier(host:&mut dyn ServerHost,l:LivingRef,attr:&str,id:&str,amount:Option<f64>){
+    let Ok(id)=Identifier::parse(id) else{return};
+    let Some(modifiers)=l.attribute_modifiers(host,attr)else{return};
+    let existing=modifiers.iter().find(|v|v.id==id);
+    match amount {
+        Some(amount) if !existing.is_some_and(|v|v.amount==amount&&v.operation==AttributeOperation::AddMultipliedTotal)=>{
+            let _=l.replace_attribute_modifier(host,attr,AttributeModifier::new(id,amount,AttributeOperation::AddMultipliedTotal),ModifierLifetime::Transient);
+        }
+        None if existing.is_some()=>{let _=l.remove_attribute_modifier(host,attr,&id);}
+        _=>{}
+    }
+}
+fn animal_modifier(host:&mut dyn ServerHost,e:EntityRef,kind:&str,id:&str,amount:Option<f64>){
+    let Some(l)=host.living(e)else{return};
+    speed_modifier(host,l,"minecraft:movement_speed",id,amount);
+    if matches!(kind,"minecraft:parrot"|"minecraft:bee"){
+        speed_modifier(host,l,"minecraft:flying_speed",id,amount);
+    }
+}
+pub(crate) fn refresh_animal_speed(host:&mut dyn ServerHost,e:EntityRef,kind:&str,tags:&[String]){
+    if matches!(kind,"minecraft:wolf"|"minecraft:parrot"){
+        animal_modifier(host,e,kind,ANIMAL_SPEED_ID,species_speed(kind,tags));
+    }
+    if sprint_animal(kind)&&!field(tags){clear_pursuit(host,e,kind);}
+}
+fn clear_pursuit(host:&mut dyn ServerHost,e:EntityRef,kind:&str){
+    lock(&PURSUITS).remove(&e.id());
+    animal_modifier(host,e,kind,PURSUIT_SPEED_ID,None);
+}
+pub(crate) fn cure_animal_speed(host:&mut dyn ServerHost,e:EntityRef){
+    let Some(kind)=e.kind(host).map(|k|k.id(host)).filter(|k|sprint_animal(k))else{return};
+    clear_pursuit(host,e,&kind);
+    animal_modifier(host,e,&kind,ANIMAL_SPEED_ID,None);
+}
+fn pursuit_valid(host:&mut dyn ServerHost,e:EntityRef,target:EntityRef,p:&Pursuit)->bool{
+    if e.uuid(host)!=Some(p.uuid)||target.uuid(host)!=Some(p.target_uuid)||
+        e.is_alive(host)!=Some(true)||target.is_alive(host)!=Some(true)||
+        !e.level(host).is_some_and(|l|l.dimension_id()==p.dim)||e.level(host)!=target.level(host)||
+        !e.tags(host).is_some_and(|t|field(&t))||!ordinary_target(host,target)||
+        !host.mob(e).and_then(|m|m.target(host)).is_some_and(|t|t.entity()==target) {return false}
+    if host.players().server_players().iter().any(|pl|pl.entity()==target&&
+        (pl.is_creative(host).unwrap_or(true)||pl.is_spectator(host).unwrap_or(true))){return false}
+    e.position(host).zip(target.position(host)).is_some_and(|(a,b)|sprint_distance(a,b))
+}
+pub(crate) fn refresh_pursuit(host:&mut dyn ServerHost,e:EntityRef,kind:&str,target:Option<EntityRef>){
+    if !sprint_animal(kind){return}
+    let entry=target.and_then(|t|Some(Pursuit{uuid:e.uuid(host)?,target:t.id(),
+        target_uuid:t.uuid(host)?,dim:e.level(host)?.dimension_id().to_string()}))
+        .filter(|p|target.is_some_and(|t|pursuit_valid(host,e,t,p)));
+    let had=lock(&PURSUITS).contains_key(&e.id());
+    if let Some(p)=entry{
+        let accepted={let mut m=lock(&PURSUITS);if m.len()<PURSUIT_LIMIT||m.contains_key(&e.id()){
+            m.insert(e.id(),p);true
+        }else{false}};
+        if accepted{animal_modifier(host,e,kind,PURSUIT_SPEED_ID,Some(0.3));}
+    }else if had{clear_pursuit(host,e,kind);}
+}
+fn flush_pursuits(host:&mut dyn ServerHost,now:u64){
+    if now%10!=0{return}
+    let batch:Vec<_>=lock(&PURSUITS).iter().map(|(&id,p)|(id,p.clone())).collect();
+    for (id,p) in batch{
+        let Some(e)=host.entity(id).filter(|e|e.uuid(host)==Some(p.uuid))else{
+            lock(&PURSUITS).remove(&id);continue
+        };
+        let Some(kind)=e.kind(host).map(|k|k.id(host)).filter(|k|sprint_animal(k))else{
+            lock(&PURSUITS).remove(&id);continue
+        };
+        if host.entity(p.target).is_some_and(|t|pursuit_valid(host,e,t,&p)){
+            animal_modifier(host,e,&kind,PURSUIT_SPEED_ID,Some(0.3));
+        }else{clear_pursuit(host,e,&kind);}
+    }
+}
+#[test]fn original_sickened_animal_speed_is_scoped(){
+    let tags=vec![SICKENED_TAG.to_string()];
+    assert_eq!(species_speed("minecraft:wolf",&tags),Some(0.1));
+    assert_eq!(species_speed("minecraft:parrot",&tags),Some(0.1));
+    assert_eq!(species_speed("minecraft:wolf",&[]),None);
+    assert_eq!(species_speed("minecraft:bee",&tags),None);
+    assert_eq!(species_speed("minecraft:parrot",&["ws_infected".into()]),None);
+    for k in ["minecraft:pig","minecraft:cat","minecraft:bee","minecraft:chicken","minecraft:wolf","minecraft:parrot"]{
+        assert!(sprint_animal(k));
+    }
+    for k in ["minecraft:player","minecraft:zombie","minecraft:villager","minecraft:iron_golem","minecraft:phantom"]{
+        assert!(!sprint_animal(k));
+    }
+    assert!(!sprint_distance([0.;3],[2.5,0.,0.]));
+    assert!(sprint_distance([0.;3],[3.,0.,0.]));
+    assert!(sprint_distance([0.;3],[32.,0.,0.]));
+    assert!(!sprint_distance([0.;3],[33.,0.,0.]));
 }
 
 fn allowed_kind(kind: &str) -> bool {
@@ -218,6 +330,7 @@ pub(crate) fn hit(event:&LivingDamagePostEvent<'_>) {
 pub(crate) fn flush(host:&mut dyn ServerHost,now:u64) {
     flush_arrows(host,now);
     flush_alerts(host,now);
+    flush_pursuits(host,now);
     let hits=std::mem::take(&mut *lock(&HITS));
     for (id,t,arrow) in hits {
         if now>t.expires {continue}
@@ -314,7 +427,7 @@ pub(crate) fn finish(host: &mut dyn ServerHost, event: &LivingDeathPostEvent<'_>
         play_sound(host,level,"wither_storm:mob_infected",c.pos,1.2,0.9);
     }
 }
-pub(crate) fn reset() { lock(&PENDING).clear();lock(&TARGETS).clear();lock(&HITS).clear();lock(&ARROWS).clear();lock(&ARROW_CONTACTS).clear();lock(&ARROW_HITS).clear();lock(&ALERTS).clear(); }
+pub(crate) fn reset() { lock(&PENDING).clear();lock(&TARGETS).clear();lock(&HITS).clear();lock(&ARROWS).clear();lock(&ARROW_CONTACTS).clear();lock(&ARROW_HITS).clear();lock(&ALERTS).clear();lock(&PURSUITS).clear(); }
 
 #[cfg(test)]
 mod tests {
@@ -615,6 +728,7 @@ fn flush_alerts(host:&mut dyn ServerHost,now:u64){
             let _=m.set_target(host,Some(tl));
             if m.target(host)!=Some(tl){continue}
             track(host,peer,Some(target),now);
+            refresh_pursuit(host,peer,&a.kind,Some(target));
             if !logic::in_range(pos,tp,2.5){let _=m.move_to(host,tp,1.0);}
             recruited+=1;
         }

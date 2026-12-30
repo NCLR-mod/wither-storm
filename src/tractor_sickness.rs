@@ -31,12 +31,10 @@ pub(crate) fn forget(host:&mut dyn ServerHost,e:EntityRef){if let Some(uuid)=e.u
 pub(crate) fn prune(now:u64){lock(&CONTACTS).retain(|_,h|h.retained(now));}
 // Called ONLY after the existing real root beam's native velocity write succeeds.
 // Multiple heads and roots share a victim UUID; continuous pulls are one pickup.
-pub(crate) fn pulled(host:&mut dyn ServerHost,e:EntityRef,player:Option<PlayerRef>,now:u64){
-    if !e.is_alive(host).unwrap_or(false){return}
+pub(crate) fn pulled(host:&mut dyn ServerHost,p:PlayerRef,now:u64){
+    let e=p.entity();
+    if !logic::beam_player_eligible(p.is_creative(host),p.is_spectator(host),e.is_alive(host)){return}
     let (Some(uuid),Some(level),Some(l))=(e.uuid(host),e.level(host),host.living(e))else{return};
-    if let Some(p)=player{
-        if p.is_creative(host).unwrap_or(true)||p.is_spectator(host).unwrap_or(true){return}
-    }
     let mut contacts=lock(&CONTACTS);
     if !contacts.contains_key(&uuid)&&contacts.len()>=MAX_TRACKED{return}
     let reached=contacts.entry(uuid).or_default().observe(level.dimension_id(),now);
@@ -44,20 +42,8 @@ pub(crate) fn pulled(host:&mut dyn ServerHost,e:EntityRef,player:Option<PlayerRe
     if !reached{return}
     // On the sixth pickup, use the same persistent, latent infection state as
     // proximity exposure. No instant HP loss, never overwrite active disease.
-    let changed=if let Some(p)=player{
-        let mut state=read_player_sickness(host,p).unwrap_or_else(||logic::Sickness::new(sickness_base(host,l)));
-        if state.infect_from_pickups(true){save_player_sickness(host,p,state)}else{true}
-    }else{
-        let (Some(kind),Some(tags))=(e.kind(host),e.tags(host))else{return};
-        if logic::sickness_immune(&kind.id(host))||core_guard_slot(&tags).is_some()||
-            defense_slot(&tags).is_some()||defense_part(&tags).is_some()||
-            tags.iter().any(|t|matches!(t.as_str(),"ws_core"|"ws_minion"|"ws_symbiont"|"wither_storm"|"ws_infected"|FRAGMENT_MARK|SICKENED_TAG)){
-            true
-        }else{
-            let mut state=mob_sickness(&tags).unwrap_or_else(||logic::Sickness::new(sickness_base(host,l)));
-            if state.infect_from_pickups(false){save_mob_sickness(host,e,&tags,state)}else{true}
-        }
-    };
+    let mut state=read_player_sickness(host,p).unwrap_or_else(||logic::Sickness::new(sickness_base(host,l)));
+    let changed=if state.infect_from_pickups(true){save_player_sickness(host,p,state)}else{true};
     if changed{lock(&CONTACTS).remove(&uuid);}
 }
 
