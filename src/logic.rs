@@ -1815,3 +1815,22 @@ pub fn support_sector(main:[i32;3],support:[i32;3],p:[f64;3])->bool{
  assert!(!support_sector(a,b,[0.,64.,10000.]));
  assert!(!support_sector(a,b,[f64::NAN,64.,0.]));
 }
+
+// Source beacon-resummoned phase 4.0 gives three minutes without player
+// attacks. Keep this independent from Formidibomb's death/recovery phase.
+pub const RESUMMON_GRACE_TICKS:u32=3600;
+pub const RESUMMON_GRACE_TAG:&str="ws_resummon_grace_";
+pub fn resummon_grace_from_tags(tags:&[String])->u32{
+ tags.iter().filter_map(|t|t.strip_prefix(RESUMMON_GRACE_TAG)?.parse::<u32>().ok())
+  .map(|v|v.min(RESUMMON_GRACE_TICKS)).min().unwrap_or(0)
+}
+pub fn resummon_grace_step(ticks:u32)->u32{ticks.min(RESUMMON_GRACE_TICKS).saturating_sub(1)}
+#[test]fn original_resummon_grace_is_independent_and_bounded(){
+ assert_eq!(resummon_grace_from_tags(&["ws_stage_9".into(),"ws_recover_120".into()]),0);
+ assert_eq!(resummon_grace_from_tags(&["ws_resummon_grace_3600".into()]),3600);
+ assert_eq!(resummon_grace_from_tags(&["ws_resummon_grace_99999".into(),"ws_resummon_grace_1700".into()]),1700);
+ assert_eq!(resummon_grace_from_tags(&["ws_resummon_grace_x".into()]),0);
+ assert_eq!(resummon_grace_step(3600),3599);
+ assert_eq!(resummon_grace_step(1),0);
+ assert_eq!(resummon_grace_step(0),0);
+}

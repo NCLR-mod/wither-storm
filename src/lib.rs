@@ -12,6 +12,7 @@ mod ambience;
 mod sickened;
 mod emergency;
 mod tractor_sickness;
+mod beacon_ritual;
 mod symbiont_reward;
 mod models;
 mod structures;
@@ -2060,6 +2061,7 @@ struct ServerStorm {
     dying: bool,
     death_ticks: u64,
     recovery_ticks: u32,
+    resummon_grace: u32,
     lethal_pending: bool,
     core_id: Option<u32>,
     /// 受击闪红剩余 tick，随状态同步给客户端。
@@ -3913,7 +3915,7 @@ fn tick_symbiont_summon_manager(host: &mut dyn ServerHost, now: u64) {
     let storm_ids: Vec<u32> = lock(&STORMS).keys().copied().collect();
     for sid in storm_ids {
         let Some((stage, consumed, dying)) = lock(&STORMS).get(&sid).map(|s| (s.stage, s.consumed, s.dying)) else { continue };
-        if stage < 13 || consumed < 351400 || dying { continue; }
+        if stage < 13 || consumed < 351400 || dying || grace_active(sid) { continue; }
         if lock(&SYMBIONTS).values().any(|s| s.storm_id == sid) { continue; }
         let due = { let mut m = lock(&SUM_NEXT_CHECK); let v = m.entry(sid).or_insert_with(|| now + 1200 + (rnd64(now ^ sid as u64) % 2400)); *v };
         if now < due { continue; }
@@ -4801,6 +4803,17 @@ fn save_recovery_tag(host: &mut dyn ServerHost, ent: EntityRef, remaining: u32) 
     }
 }
 
+fn save_resummon_grace_tag(host:&mut dyn ServerHost,ent:EntityRef,remaining:u32){
+    let tag=format!("{}{}",logic::RESUMMON_GRACE_TAG,remaining.min(logic::RESUMMON_GRACE_TICKS));
+    let Some(old)=ent.tags(host)else{return};
+    if remaining>0&&!old.iter().any(|t|t==&tag)&&!ent.add_tag(host,&tag){return}
+    for t in old{
+        if t.starts_with(logic::RESUMMON_GRACE_TAG)&&(remaining==0||t!=tag){let _=ent.remove_tag(host,&t);}
+    }
+}
+fn grace_active(id:u32)->bool{
+    lock(&STORMS).get(&id).is_some_and(|st|st.resummon_grace>0)
+}
 fn save_collapse_checkpoint(host: &mut dyn ServerHost, ent: EntityRef, ticks: u64) -> bool {
     let Some(old) = ent.tags(host) else { return false };
     // Never regress a saved collapse if a late/duplicate core callback arrives.
@@ -4955,7 +4968,7 @@ impl ItemPart for StormCore {
         setup_boss_bar(host, &bar_id, 0, &[player_ref]);
         lock(&STORMS).insert(
             id,
-            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, resummon_grace: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
         );
         lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
         if burst {
@@ -5366,6 +5379,10 @@ fn tick_withered_beacons(host:&mut dyn ServerHost,now:u64){
 }
 #[mod_api::horizon_part]
 impl BlockPart for SuperBeaconPart{
+ fn use_item_on(&self,host:&mut dyn ServerHost,event:&mut UseItemOnEvent<'_>)->Option<InteractionResult>{
+  if self.support{return None}
+  beacon_ritual::use_skulls(host,event)
+ }
  fn use_without_item(&self,host:&mut dyn ServerHost,event:&mut UseWithoutItemEvent<'_>)->Option<InteractionResult>{
   let pos=event.click.pos;
   let Some(p)=host.player(event.click.player)else{return Some(InteractionResult::Success)};
@@ -5497,15 +5514,17 @@ impl Hooks for WitherStormMod {
 
     fn server_stopping(&self, host: &mut dyn ServerHost, _event: &mut ServerStoppingEvent) {
         ambience::server_reset();
+        beacon_ritual::clear(host);
         lock(&BEACON_NODES).clear();
         sickened::reset();
         tractor_sickness::reset();
         emergency::reset();
-        let states:Vec<_>=lock(&STORMS).iter().map(|(id,st)|(*id,st.consumed,st.recovery_ticks,st.hole_open,st.hole_timer,st.hole_need,st.dying||st.lethal_pending,st.death_ticks)).collect();
-        for (id,consumed,recovery,open,elapsed,need,dying,death_tick) in states {
+        let states:Vec<_>=lock(&STORMS).iter().map(|(id,st)|(*id,st.consumed,st.recovery_ticks,st.resummon_grace,st.hole_open,st.hole_timer,st.hole_need,st.dying||st.lethal_pending,st.death_ticks)).collect();
+        for (id,consumed,recovery,grace,open,elapsed,need,dying,death_tick) in states {
             if let Some(ent) = host.entity(id) {
                 save_consumed_tag(host, ent, consumed);
                 save_recovery_tag(host, ent, recovery);
+                save_resummon_grace_tag(host,ent,grace);
                 if open||need>0{save_hole(host,ent,open,elapsed,need);}
                 if dying { let _ = save_collapse_checkpoint(host,ent,death_tick.min(logic::COLLAPSE_TICKS)); }
             }
@@ -6497,6 +6516,7 @@ impl Hooks for WitherStormMod {
             }
         }
         tick_withered_beacons(host,now);
+        beacon_ritual::tick(host,now);
         // 读档后立即认领已有风暴并下发真实阶段：玩家首次出现的那一 tick 立刻认领
         // （避免开场按默认 stage=0 先画成第一形态），之后每 20 tick 兜底。
         let has_player = host.players().server_players().first().is_some();
@@ -6806,7 +6826,8 @@ impl Hooks for WitherStormMod {
             let mut look_yaw = 0.0f32;
             let mut look_pitch = 0.0f32;
             let mut target_pt: Option<[f64; 3]> = None;
-            if let (Some(level), Some(pos)) = (level, pos) {
+            let resummon_grace=grace_active(id);
+            if !resummon_grace && let (Some(level), Some(pos)) = (level, pos) {
                 if let Some(players) = level.online_players(host) {
                     let body_yaw = ent.rotation(host).map(|r| r[0]).unwrap_or(0.0);
                     let head_y = pos[1] + if stage_at(host, id) >= 9 { 38.0 } else { 6.0 };
@@ -7106,7 +7127,7 @@ impl Hooks for WitherStormMod {
                     let big = phase_now > 3;
                     let body_yaw_deg = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
                     let chosen = level.online_players(host).unwrap_or_default().into_iter()
-                        .filter(|p| !p.is_spectator(host).unwrap_or(true))
+                        .filter(|p| !resummon_grace&&!p.is_spectator(host).unwrap_or(true))
                         .filter_map(|p| {
                             let pp = p.entity().position(host)?;
                             let dist = logic::hypot2(pp[0]-pos[0],pp[2]-pos[2]);
@@ -7400,6 +7421,15 @@ impl Hooks for WitherStormMod {
                     }
                 }
             }
+            // Count actual loaded active storm ticks, never wall-clock or
+            // dismantled recovery. The tick with remaining=1 is protected.
+            if resummon_grace{
+                let rem={
+                    let mut states=lock(&STORMS);
+                    states.get_mut(&id).map(|st|{st.resummon_grace=logic::resummon_grace_step(st.resummon_grace);st.resummon_grace})
+                };
+                if let Some(n)=rem.filter(|n|n%100==0){save_resummon_grace_tag(host,ent,n);}
+            }
         }
         if now % 20 == 0 { tick_bowels_players(host, now); }
         tick_symbionts(host, now);
@@ -7438,6 +7468,9 @@ fn storm_targetable(host:&dyn ServerHost,e:EntityRef,storm_id:u32,phase:u8)->boo
     host.living(e).is_some_and(|l|l.health(host).is_some_and(|hp|hp.is_finite()&&hp>0.))
 }
 fn storm_attack_target(host:&mut dyn ServerHost,level:LevelRef,id:u32,phase:u8,apex:[f64;3],range:f64)->Option<[f64;3]>{
+    // Avoid player splash damage while the resummoned storm has its
+    // source three-minute protection. Mob-only tractor beams still run.
+    if grace_active(id){return None}
     let players=level.online_players(host).unwrap_or_default();
     let player_ids:std::collections::HashSet<_>=players.iter().map(|p|p.entity().id()).collect();
     let mut candidates:Vec<(u32,[f64;3],f64)>=Vec::new();
@@ -7566,6 +7599,7 @@ fn spawn_normal_skull(
     apex: [f64; 3],
     target: [f64; 3],
 ) -> bool {
+    if grace_active(storm_id){return false}
     let owner: Option<u128> = None; // API 暂未向 ServerHost 暴露实体 UUID 读取
     let nbt = storm_skull_nbt(owner, apex, target, 1.05, false, false);
     // 朝目标方向前移 2.2 格再生成，避免无 Owner 的头颅第一 tick 撞进风暴自身碰撞箱。
@@ -7587,6 +7621,7 @@ fn spawn_flaming_skull(
     target: [f64; 3],
     blue: bool,
 ) -> bool {
+    if grace_active(storm_id){return false}
     let owner: Option<u128> = None; // API 暂未向 ServerHost 暴露实体 UUID 读取
     let spd = if blue { 0.8 } else { 0.85 };
     let nbt = storm_skull_nbt(owner, apex, target, spd, blue, true);
@@ -7782,7 +7817,7 @@ fn pull_entities_original(
 
     // 玩家：原版通过牵引光束/头部目标以 0.2 拉向头部；进入头 BB（x±2, y-4..+2, z±2）
     // 会被咬合造成原版 AttackDamage=3.5 伤害，而不是被吸收盒吞噬。
-    if !beam_geoms.is_empty() {
+    if !grace_active(id)&&!beam_geoms.is_empty() {
         for p in &players {
             let pe = p.entity();
             if !logic::beam_player_eligible(p.is_creative(host),p.is_spectator(host),pe.is_alive(host)){continue}
@@ -8057,12 +8092,12 @@ fn cure_loaded_sickness(host:&mut dyn ServerHost){
     }
 }
 fn tick_sickness(host:&mut dyn ServerHost,now:u64){
-    let main_ids:Vec<_>=lock(&STORMS).iter().filter(|(_,s)|s.stage>=3&&!s.dying&&!s.lethal_pending&&s.recovery_ticks==0).map(|(&id,s)|(id,s.stage)).collect();
+    let main_ids:Vec<_>=lock(&STORMS).iter().filter(|(_,s)|s.stage>=3&&!s.dying&&!s.lethal_pending&&s.recovery_ticks==0).map(|(&id,s)|(id,s.stage,s.resummon_grace>0)).collect();
     let mut sources=Vec::new();
-    for (id,stage) in main_ids{
-        if let Some(e)=host.entity(id){if let (Some(level),Some(pos))=(e.level(host),e.position(host)){sources.push((level.dimension_id().to_string(),pos,(20.+stage as f64*2.).min(56.)));}}
+    for (id,stage,grace) in main_ids{
+        if let Some(e)=host.entity(id){if let (Some(level),Some(pos))=(e.level(host),e.position(host)){sources.push((level.dimension_id().to_string(),pos,(20.+stage as f64*2.).min(56.),grace));}}
     }
-    let near=|dim:&str,pos:[f64;3]|sources.iter().any(|(d,p,r)|d==dim&&logic::sickness_near(*p,pos,*r));
+    let near=|dim:&str,pos:[f64;3],player:bool|sources.iter().any(|(d,p,r,grace)|d==dim&&(!player||!*grace)&&logic::sickness_near(*p,pos,*r));
     let players=host.players().server_players().to_vec();
     let player_ids:Vec<_>=players.iter().map(|p|p.entity().id()).collect();
     let token=lock(&SICKNESS_TOKEN).clone();
@@ -8072,7 +8107,7 @@ fn tick_sickness(host:&mut dyn ServerHost,now:u64){
         let (Some(l),Some(level),Some(pos))=(host.living(e),e.level(host),e.position(host))else{continue};
         if !e.is_alive(host).unwrap_or(false){continue}
         let prev=read_player_sickness(host,*p);
-        let inside=near(level.dimension_id(),pos);
+        let inside=near(level.dimension_id(),pos,true);
         let mut state=prev.unwrap_or_else(||logic::Sickness::new(sickness_base(host,l)));
         state.advance(1,inside,true);
         if (prev.is_some()||state.pending()) && prev!=Some(state) && !save_player_sickness(host,*p,state){continue}
@@ -8114,7 +8149,7 @@ fn tick_sickness(host:&mut dyn ServerHost,now:u64){
             }
             if logic::sickness_immune(&kind_id)||core_guard_slot(&tags).is_some()||defense_slot(&tags).is_some()||defense_part(&tags).is_some()||tags.iter().any(|t|matches!(t.as_str(),"ws_core"|"ws_minion"|"ws_symbiont"|"wither_storm")){continue}
             let previous=mob_sickness(&tags);
-            let inside=near(level.dimension_id(),pos);
+            let inside=near(level.dimension_id(),pos,false);
             let legacy=tags.iter().any(|t|t=="ws_infected");
             if previous.is_none()&&!legacy && (!inside||new_count>=64){continue}
             if previous.is_none(){new_count+=1;}
@@ -9110,7 +9145,7 @@ fn try_altar_summon(host: &mut dyn ServerHost, level: LevelRef, dimension: &str,
     setup_boss_bar(host, &bar_id, 0, &bar_players);
     lock(&STORMS).insert(
         id,
-        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, resummon_grace: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
     );
     lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
     sync_stage(host, id, 0, level);
@@ -9818,7 +9853,7 @@ fn adopt_fragments(host: &mut dyn ServerHost) {
 }
 
 fn ensure_fragments(host: &mut dyn ServerHost) {
-    let parents: Vec<u32> = lock(&STORMS).iter().filter(|(_, st)| st.stage >= 13 && st.recovery_ticks == 0 && !st.dying && !st.lethal_pending).map(|(&id, _)| id).collect();
+    let parents: Vec<u32> = lock(&STORMS).iter().filter(|(_, st)| st.stage >= 13 && st.recovery_ticks == 0 && st.resummon_grace==0 && !st.dying && !st.lethal_pending).map(|(&id, _)| id).collect();
     for parent_id in parents {
         let Some(parent) = host.entity(parent_id) else { continue };
         let (Some(group), Some(level), Some(pos)) = (parent.uuid(host), parent.level(host), parent.position(host)) else { continue };
@@ -9994,7 +10029,7 @@ fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef
 fn tick_fragments(host: &mut dyn ServerHost, now: u64) {
     let fragments: Vec<_> = lock(&FRAGMENTS).iter().map(|(&id, &f)| (id,f)).collect();
     if fragments.is_empty() { return; }
-    let parent_ids: Vec<_> = lock(&STORMS).iter().filter(|(_, st)| st.stage >= 13 && st.recovery_ticks == 0 && !st.dying && !st.lethal_pending)
+    let parent_ids: Vec<_> = lock(&STORMS).iter().filter(|(_, st)| st.stage >= 13 && st.recovery_ticks == 0 && st.resummon_grace==0 && !st.dying && !st.lethal_pending)
         .map(|(&id, st)| (id,st.core_id.map(|_| st.core_hp))).collect();
     let mut parents = HashMap::new();
     for (id,core_hp) in parent_ids {
@@ -10094,6 +10129,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
     let Some(ents) = level.all_entities(host) else { continue };
     for ent in ents {
         let Some(tags) = ent.tags(host) else { continue };
+        if beacon_ritual::clean_orphan(host,ent,&tags){continue}
         if !tags.iter().any(|t| t == "wither_storm") || tags.iter().any(|t| t == FRAGMENT_MARK) { continue; }
         let id = ent.id();
         if lock(&STORMS).contains_key(&id) { continue; }
@@ -10182,6 +10218,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             dying: core_defeated,
             death_ticks,
             recovery_ticks,
+            resummon_grace: if stage>=9&&!core_defeated&&recovery_ticks==0{logic::resummon_grace_from_tags(&tags)}else{0},
             lethal_pending: false,
             core_id: None,
             hurt: 0,
