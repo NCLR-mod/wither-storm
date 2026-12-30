@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.49-preview"
-description = "凋零风暴 1.64.49-preview；共生体潜影弹旋转蓄力及原生追踪。"
+version = "1.64.50-preview"
+description = "凋零风暴 1.64.50-preview；共生体真实潜影弹旋转蓄力与接触破坏。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "8796e81b609e8d94a91e7341c8b0ebeb32499c2bb9b0d5424f2eb05497630175fda34c6a90d8e6f7d6c44656d78220afe1c8ae5d6483f58e4e8f407734d05039"
+sha512 = "7671c106294417fc277be5ec64bf0ee1f9ad0089a29264a792539e9e3f7a47b105a3a889de86f8b6435e790cf83ce81f0ae5e3c757327112ce9b9e9a86426ebd"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

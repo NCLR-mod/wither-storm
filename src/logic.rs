@@ -165,6 +165,47 @@ pub fn sym_shulker_ring(boss:[f64;3],second:bool,age:u16,seed:u64)->Vec<([f64;3]
  }
  assert!(sym_shulker_ring([f64::NAN,0.,0.],true,80,9).is_empty());
 }
+/// Bounded physical orbit step. Native targetless shulker bullets apply 0.04
+/// gravity each tick; compensate only while the runtime controller is active.
+pub fn sym_orbit_velocity(from:[f64;3],to:[f64;3])->Option<[f64;3]>{
+ if !from.iter().chain(to.iter()).all(|v|v.is_finite()){return None}
+ let d:[f64;3]=std::array::from_fn(|i|to[i]-from[i]);
+ let n=(d.iter().map(|x|x*x).sum::<f64>()).sqrt();
+ if n>3.0{return None}
+ let scale=if n>0.65{0.65/n}else{1.};
+ Some([d[0]*scale,d[1]*scale+0.04,d[2]*scale])
+}
+/// Native impact can be reported after the shot has already been removed.
+/// Accept only the most recent armed swept segment, never distant block hits.
+pub fn sym_orbit_contact(from:[f64;3],velocity:[f64;3],hit:[f64;3])->bool{
+ if !from.iter().chain(velocity.iter()).chain(hit.iter()).all(|v|v.is_finite()){return false}
+ let delta=[velocity[0],velocity[1]-0.04,velocity[2]];
+ let off:[f64;3]=std::array::from_fn(|i|hit[i]-from[i]);
+ let n=delta.iter().map(|x|x*x).sum::<f64>();
+ let t=if n>1e-9{(0..3).map(|i|off[i]*delta[i]).sum::<f64>()/n}else{0.};
+ if !(-0.2..=1.2).contains(&t){return false}
+ (0..3).map(|i|(off[i]-delta[i]*t.clamp(0.,1.)).powi(2)).sum::<f64>()<=0.45*0.45
+}
+pub fn sym_orbit_breakable(id:&str,hardness:Option<f32>,resistance:Option<f32>,block_entity:Option<bool>)->bool{
+ !id.starts_with("wither_storm:")&&!repair_can_fill(id)&&
+ !matches!(id,"minecraft:bedrock"|"minecraft:barrier"|"minecraft:command_block"|"minecraft:chain_command_block"|"minecraft:repeating_command_block"|"minecraft:structure_block"|"minecraft:jigsaw"|"minecraft:end_portal"|"minecraft:end_portal_frame"|"minecraft:nether_portal"|"minecraft:end_gateway"|"minecraft:water"|"minecraft:lava")&&
+ hardness.is_some_and(|v|v.is_finite()&&v>=0.)&&resistance.is_some_and(|v|v.is_finite()&&v>=0.&&v<1200.)&&block_entity==Some(false)
+}
+#[test]fn sym_real_orbit_contact_and_protection(){
+ let v=sym_orbit_velocity([0.;3],[2.,0.,0.]).unwrap();assert_eq!(v,[0.65,0.04,0.]);
+ assert!(sym_orbit_contact([0.;3],v,[0.4,0.,0.]));
+ assert!(!sym_orbit_contact([0.;3],v,[4.,0.,0.]));
+ assert!(!sym_orbit_contact([0.;3],v,[0.4,1.,0.]));
+ assert!(sym_orbit_velocity([0.;3],[4.,0.,0.]).is_none());
+ assert!(sym_orbit_velocity([f64::NAN;3],[0.;3]).is_none());
+ assert!(sym_orbit_breakable("minecraft:stone",Some(1.5),Some(6.),Some(false)));
+ for id in ["minecraft:bedrock","minecraft:command_block","minecraft:end_portal_frame","wither_storm:formidibomb","minecraft:water"]{
+  assert!(!sym_orbit_breakable(id,Some(1.),Some(1.),Some(false)));
+ }
+ assert!(!sym_orbit_breakable("minecraft:chest",Some(2.),Some(3.),Some(true)));
+ assert!(!sym_orbit_breakable("minecraft:obsidian",Some(50.),Some(1200.),Some(false)));
+ assert!(!sym_orbit_breakable("minecraft:stone",None,Some(6.),Some(false)));
+}
 pub fn sym_owner_tag(uuid: u128) -> String { format!("ws_sym_owner_{uuid:032x}") }
 /// Existing boss carrier uses 100 HP split into four successful hits.
 pub fn core_wave_for_health(hp: f32) -> u8 {

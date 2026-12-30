@@ -3164,6 +3164,88 @@ static SUM_NEXT_CHECK: LazyLock<Mutex<HashMap<u32, u64>>> = LazyLock::new(|| Mut
 #[derive(Clone)]
 struct SymBullet{uuid:u128,owner:u128,target:u128,dimension:String,expires:u64}
 static SYM_BULLETS:LazyLock<Mutex<HashMap<u32,SymBullet>>>=LazyLock::new(||Mutex::new(HashMap::new()));
+#[derive(Clone)]
+struct SymOrbit{uuid:u128,owner:u128,sid:u32,target:u128,dimension:String,index:usize,second:bool,expires:u64,armed:u64,last:[f64;3],velocity:[f64;3],breaks:u8}
+static SYM_ORBIT:LazyLock<Mutex<HashMap<u32,SymOrbit>>>=LazyLock::new(||Mutex::new(HashMap::new()));
+fn sym_orbit_entity(host:&mut dyn ServerHost,id:u32,b:&SymOrbit)->Option<EntityRef>{
+ let e=host.entity(id)?;
+ (e.uuid(host)==Some(b.uuid)&&e.kind(host).is_some_and(|k|k.id(host)=="minecraft:shulker_bullet")&&e.level(host).is_some_and(|l|l.dimension_id()==b.dimension.as_str())).then_some(e)
+}
+fn sym_orbit_remove(host:&mut dyn ServerHost,id:u32,b:&SymOrbit)->bool{
+ if let Some(e)=sym_orbit_entity(host,id,b){if !e.discard(host){return false}}
+ lock(&SYM_ORBIT).remove(&id);true
+}
+fn sym_orbit_for(owner:u128)->Vec<(u32,SymOrbit)>{
+ lock(&SYM_ORBIT).iter().filter(|(_,b)|b.owner==owner).map(|(&id,b)|(id,b.clone())).collect()
+}
+fn sym_bullet_space(host:&mut dyn ServerHost,l:LevelRef,p:[f64;3])->bool{
+ if !p.iter().all(|v|v.is_finite()){return false}
+ let bp=p.map(|x|x.floor()as i32);
+ if !l.is_loaded(host,bp)||!l.block(host,bp).is_some_and(|b|logic::repair_can_fill(&b.id(host))){return false}
+ l.has_collisions(host,[p[0]-0.16,p[1]-0.16,p[2]-0.16,p[0]+0.16,p[1]+0.16,p[2]+0.16])==Some(false)
+}
+fn sym_bullet_target(host:&mut dyn ServerHost,l:LevelRef,tid:u32)->Option<u128>{
+ l.online_players(host).unwrap_or_default().into_iter().find(|p|p.entity().id()==tid&&sym_player_eligible(host,*p,l)&&host.living(p.entity()).is_some_and(|v|v.alive(host)==Some(true))).and_then(|p|p.entity().uuid(host))
+}
+fn sym_orbit_start(host:&mut dyn ServerHost,l:LevelRef,boss:EntityRef,tid:u32,pos:[f64;3],second:bool,now:u64){
+ let (Some(owner),Some(target))=(boss.uuid(host),sym_bullet_target(host,l,tid))else{return};
+ if !sym_orbit_for(owner).is_empty(){return}
+ let dim=l.dimension_id().to_string();
+ let (total,own)={let g=lock(&SYM_BULLETS);(g.len(),g.values().filter(|b|b.owner==owner).count())};
+ let allowed=64usize.saturating_sub(total+lock(&SYM_ORBIT).len()).min(12usize.saturating_sub(own));
+ for (index,(p,_,_,_)) in logic::sym_shulker_ring(pos,second,0,sym_bullet_seed(boss.id())).into_iter().take(allowed).enumerate(){
+  if !sym_bullet_space(host,l,p){continue}
+  let mut nbt=Compound::new();
+  nbt.insert("Owner".into(),uuid_array(owner));
+  nbt.insert("HasBeenShot".into(),Tag::Byte(1));
+  // Deliberately no Target or NoGravity flag: an interrupted/reloaded orbit
+  // falls naturally, rather than creating an immortal suspended entity.
+  nbt.insert("Motion".into(),Tag::List([0.,0.04f64,0.].map(|n|Tag::Double(n.to_bits())).to_vec()));
+  nbt.insert("Tags".into(),Tag::List(vec![Tag::String("ws_symbiont_proj".into()),Tag::String("ws_symbiont_orbit".into())]));
+  let Some(id)=host.summon(&dim,"minecraft:shulker_bullet",p,nbt)else{continue};
+  let Some(e)=host.entity(id)else{continue};
+  let Some(uuid)=e.uuid(host)else{let _=e.discard(host);continue};
+  if !host.projectile(e).is_some_and(|v|v.set_owner(host,Some(boss))){let _=e.discard(host);continue}
+  lock(&SYM_ORBIT).insert(id,SymOrbit{uuid,owner,sid:boss.id(),target,dimension:dim.clone(),index,second,expires:now.saturating_add(85),armed:now,last:p,velocity:[0.,0.04,0.],breaks:0});
+ }
+}
+fn sym_orbit_step(host:&mut dyn ServerHost,l:LevelRef,boss:EntityRef,tid:Option<u32>,pos:[f64;3],age:u16,now:u64){
+ let Some(owner)=boss.uuid(host)else{return};
+ let target=tid.and_then(|id|sym_bullet_target(host,l,id));
+ for (id,mut b) in sym_orbit_for(owner){
+  let Some(e)=sym_orbit_entity(host,id,&b)else{lock(&SYM_ORBIT).remove(&id);continue};
+  if target!=Some(b.target)||b.sid!=boss.id()||b.dimension!=l.dimension_id()||now>=b.expires{sym_orbit_remove(host,id,&b);continue}
+  let ring=logic::sym_shulker_ring(pos,b.second,age,sym_bullet_seed(boss.id()));
+  let (Some((to,_,_,_)),Some(from))=(ring.get(b.index),e.position(host))else{sym_orbit_remove(host,id,&b);continue};
+  if !l.is_loaded(host,to.map(|x|x.floor()as i32)){sym_orbit_remove(host,id,&b);continue}
+  let Some(v)=logic::sym_orbit_velocity(from,*to)else{sym_orbit_remove(host,id,&b);continue};
+  if !e.set_velocity(host,v){sym_orbit_remove(host,id,&b);continue}
+  b.armed=now;b.last=from;b.velocity=v;lock(&SYM_ORBIT).insert(id,b);
+ }
+}
+fn sym_orbit_impact(host:&mut dyn ServerHost,event:&ProjectileImpactEvent<'_>)->Flow{
+ if event.cancelled||event.kind!="minecraft:shulker_bullet"{return Flow::Continue}
+ let Some(b)=lock(&SYM_ORBIT).get(&event.projectile).cloned()else{return Flow::Continue};
+ let now=*lock(&TICK_COUNTER);
+ if event.owner!=b.sid||event.dimension!=b.dimension.as_str()||now<b.armed||now.saturating_sub(b.armed)>1||now>=b.expires||!logic::sym_orbit_contact(b.last,b.velocity,event.at){return Flow::Continue}
+ let Some(boss)=host.entity(b.sid).filter(|e|e.uuid(host)==Some(b.owner)&&e.kind(host).is_some_and(|k|k.id(host)==SYMBIONT_TYPE))else{return Flow::Continue};
+ let Some(l)=boss.level(host).filter(|l|l.dimension_id()==event.dimension)else{return Flow::Continue};
+ if !lock(&SYMBIONTS).get(&b.sid).is_some_and(|s|s.casting==SPELL_SHULKER){return Flow::Continue}
+ // The native impacted projectile may already have left the live list. If
+ // present, require its UUID; if absent, only its last armed path, owner,
+ // native event kind/ID and same-dimension current cast can authorize it.
+ if let Some(e)=host.entity(event.projectile){if e.uuid(host)!=Some(b.uuid){return Flow::Continue}}
+ if event.entity==Some(b.sid){return Flow::Cancel}
+ if event.entity.is_some()||event.face.iter().map(|v|v.abs()).sum::<i32>()!=1||b.breaks>=8{return Flow::Continue}
+ if l.game_rule(host,"minecraft:mob_griefing")!=Ok(Some(GameRuleValue::Bool(true))){return Flow::Continue}
+ let p=event.block;
+ if !l.is_loaded(host,p)||!boss.position(host).is_some_and(|at|logic::in_range(at,event.at,5.0)){return Flow::Continue}
+ let Some(state)=l.block_state(host,p)else{return Flow::Continue};let id=state.block().id(host);let meta=host.block_states();
+ if !logic::sym_orbit_breakable(&id,meta.destroy_speed(state),meta.explosion_resistance(state),meta.has_block_entity(state)){return Flow::Continue}
+ if !matches!(l.destroy_block_with_entity(host,p,false,Some(boss),None,false),Ok(Some(_))){return Flow::Continue}
+ if let Some(slot)=lock(&SYM_ORBIT).get_mut(&event.projectile){if slot.uuid==b.uuid{slot.breaks=slot.breaks.saturating_add(1);}}
+ Flow::Cancel
+}
 fn uuid_array(u:u128)->Tag{Tag::IntArray(vec![(u>>96)as i32,(u>>64)as i32,(u>>32)as i32,u as i32])}
 fn sym_bullet_seed(sid:u32)->u64{rnd64(u64::from(sid).wrapping_mul(0x9e3779b97f4a7c15))}
 fn sym_bullet_visual(host:&mut dyn ServerHost,l:LevelRef,pos:[f64;3],sid:u32,second:bool,age:u16){
@@ -3171,19 +3253,20 @@ fn sym_bullet_visual(host:&mut dyn ServerHost,l:LevelRef,pos:[f64;3],sid:u32,sec
   if l.is_loaded(host,p.map(|v|v.floor()as i32)){send_particles(host,l,0,p,[0.08,0.08,0.08],0.02,2);}
  }
 }
-fn sym_shulker_launch(host:&mut dyn ServerHost,l:LevelRef,boss:EntityRef,tid:u32,pos:[f64;3],second:bool,now:u64){
- let (Some(owner),Some(target))=(boss.uuid(host),host.entity(tid).and_then(|e|e.uuid(host)))else{return};
- if !l.online_players(host).unwrap_or_default().into_iter().any(|p|p.entity().id()==tid&&p.entity().uuid(host)==Some(target)&&sym_player_eligible(host,p,l)){return}
+fn sym_shulker_launch(host:&mut dyn ServerHost,l:LevelRef,boss:EntityRef,tid:u32,pos:[f64;3],_second:bool,now:u64){
+ let Some(owner)=boss.uuid(host)else{return};
+ let target=sym_bullet_target(host,l,tid);
  let dim=l.dimension_id().to_string();
- let allowed={let bullets=lock(&SYM_BULLETS);64usize.saturating_sub(bullets.len()).min(12usize.saturating_sub(bullets.values().filter(|b|b.owner==owner).count()))};
- for (p,v,dir,steps) in logic::sym_shulker_ring(pos,second,80,sym_bullet_seed(boss.id())).into_iter().take(allowed){
-  let bp=p.map(|x|x.floor()as i32);
-  if !l.is_loaded(host,bp)||!l.block(host,bp).is_some_and(|b|logic::repair_can_fill(&b.id(host))){continue}
-  let box6=[p[0]-0.16,p[1]-0.16,p[2]-0.16,p[0]+0.16,p[1]+0.16,p[2]+0.16];
-  if l.has_collisions(host,box6)!=Some(false){continue}
+ let mut launched=0;
+ for (id,b) in sym_orbit_for(owner){
+  let Some(e)=sym_orbit_entity(host,id,&b)else{lock(&SYM_ORBIT).remove(&id);continue};
+  let Some(p)=e.position(host)else{sym_orbit_remove(host,id,&b);continue};
+  let valid=target==Some(b.target)&&b.sid==boss.id()&&b.dimension==dim&&now<b.expires&&sym_bullet_space(host,l,p);
+  if !sym_orbit_remove(host,id,&b)||!valid{continue}
+  let ring=logic::sym_shulker_ring(pos,b.second,80,sym_bullet_seed(boss.id()));
+  let Some((_,v,dir,steps))=ring.get(b.index).copied()else{continue};
   let mut nbt=Compound::new();
-  nbt.insert("Owner".into(),uuid_array(owner));
-  nbt.insert("Target".into(),uuid_array(target));
+  nbt.insert("Owner".into(),uuid_array(owner));nbt.insert("Target".into(),uuid_array(b.target));
   nbt.insert("Dir".into(),Tag::Byte(dir));nbt.insert("Steps".into(),Tag::Int(steps));
   for (key,n) in [("TXD",v[0]),("TYD",v[1]),("TZD",v[2])]{nbt.insert(key.into(),Tag::Double(n.to_bits()));}
   nbt.insert("Motion".into(),Tag::List(v.map(|x|Tag::Double(x.to_bits())).to_vec()));
@@ -3193,10 +3276,12 @@ fn sym_shulker_launch(host:&mut dyn ServerHost,l:LevelRef,boss:EntityRef,tid:u32
   let Some(e)=host.entity(id)else{continue};
   let Some(uuid)=e.uuid(host)else{let _=e.discard(host);continue};
   if !host.projectile(e).is_some_and(|v|v.set_owner(host,Some(boss))){let _=e.discard(host);continue}
-  lock(&SYM_BULLETS).insert(id,SymBullet{uuid,owner,target,dimension:dim.clone(),expires:now.saturating_add(300)});
+  lock(&SYM_BULLETS).insert(id,SymBullet{uuid,owner,target:b.target,dimension:dim.clone(),expires:now.saturating_add(300)});launched+=1;
  }
- play_sound(host,l,"minecraft:entity.shulker.shoot",[pos[0],pos[1]+2.2,pos[2]],2.,0.85);
+ // Never replace bullets destroyed during the charge, or respawn a lost cast.
+ if launched>0{play_sound(host,l,"minecraft:entity.shulker.shoot",[pos[0],pos[1]+2.2,pos[2]],2.,0.85);}
 }
+
 fn sym_bullet_cleanup(host:&mut dyn ServerHost,now:u64){
  if now%10!=0{return}
  let tracked:Vec<_>=lock(&SYM_BULLETS).iter().map(|(&id,b)|(id,b.clone())).collect();
@@ -3623,8 +3708,10 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
         if st.spell_cd > 0 { st.spell_cd -= 1; }
         if st.casting != 0 {
             if st.cast_left > 0 { st.cast_left -= 1; }
-            if st.casting==SPELL_SHULKER&&st.cast_left>0&&st.cast_left%4==0&&st.target_id.is_some(){
-                sym_bullet_visual(host,level,pos,sid,logic::sym_second_phase(st.non_boss,hp,max_hp),80u16.saturating_sub(st.cast_left));
+            if st.casting==SPELL_SHULKER&&st.cast_left>0{
+                let age=80u16.saturating_sub(st.cast_left);
+                sym_orbit_step(host,level,ent,st.target_id,pos,age,now);
+                if st.cast_left%4==0&&st.target_id.is_some(){sym_bullet_visual(host,level,pos,sid,logic::sym_second_phase(st.non_boss,hp,max_hp),age);}
             }
             // PulseSpell 的保护期：施法期间持续推开 6 格内实体。
             if st.casting == SPELL_PULSE && st.cast_left > 0 && now % 2 == 0 {
@@ -3670,6 +3757,7 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
             let spell = match r % 10 { 0 => SPELL_FANGS, 1 => SPELL_SHULKER, 2 => SPELL_ARROWS, 3 => SPELL_SMASH, 4 => SPELL_FIREBALLS, 5 => SPELL_SKULLS, 6 => SPELL_PULL, 7 => SPELL_THROW, 8 => SPELL_BOMBING, _ => SPELL_PULSE };
             st.casting = spell;
             st.cast_left = spell_time(spell);
+            if spell==SPELL_SHULKER {if let Some((tid,_))=target{sym_orbit_start(host,level,ent,tid,pos,logic::sym_second_phase(st.non_boss,hp,max_hp),now);}}
             play_sound(host, level, "wither_storm:withered_symbiont_prepare_spell", [pos[0], pos[1]+2.0, pos[2]], 2.5, 1.0);
         }
         // 六次法术后进入召唤/易伤循环
@@ -3833,6 +3921,10 @@ fn tick_symbiont_summon_manager(host: &mut dyn ServerHost, now: u64) {
 
 fn tick_symbionts(host: &mut dyn ServerHost, now: u64) {
     sym_bullet_cleanup(host,now);
+    if now%10==0{
+        let old:Vec<_>=lock(&SYM_ORBIT).iter().filter(|(_,b)|now>=b.expires).map(|(&id,b)|(id,b.clone())).collect();
+        for (id,b) in old{sym_orbit_remove(host,id,&b);}
+    }
     // 没有共生体时每 tick 只做一次轻量空判断；周期任务（召唤检查/孤儿血条/接管扫描）都在 20 的倍数执行。
     if now % 20 != 0 && lock(&SYMBIONTS).is_empty() { return; }
     if now % 200 == 0 && (lock(&SYMBIONTS).is_empty() || now % 600 == 0) {
@@ -5965,9 +6057,10 @@ impl Hooks for WitherStormMod {
     }
 
     fn hears_projectile_impacts(&self,_host:&dyn Host,event:&mut HearsProjectileImpactsEvent){
-        event.hears|=lock(&STORMS).values().any(|s|s.stage>=15&&s.hole_open&&!s.dying&&!s.lethal_pending);
+        event.hears|=!lock(&SYM_ORBIT).is_empty()||lock(&STORMS).values().any(|s|s.stage>=15&&s.hole_open&&!s.dying&&!s.lethal_pending);
     }
     fn projectile_impact(&self,host:&mut dyn ServerHost,event:&mut ProjectileImpactEvent<'_>)->Flow{
+        if event.kind=="minecraft:shulker_bullet"{return sym_orbit_impact(host,event)}
         if event.cancelled||event.kind!="minecraft:ender_pearl"||event.owner==0||event.dimension==BOWELS_DIM{return Flow::Continue}
         let Some(p)=host.players().server_players().iter().copied().find(|p|p.entity().id()==event.owner)else{return Flow::Continue};
         let e=p.entity();
