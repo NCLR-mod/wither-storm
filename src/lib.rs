@@ -3257,6 +3257,7 @@ fn spawn_symbiont(
 
 fn sym_projectile(
     host: &mut dyn ServerHost,
+    boss:EntityRef,
     dim: &str,
     kind: &str,
     from: [f64; 3],
@@ -3272,7 +3273,11 @@ fn sym_projectile(
     nbt.insert("Motion".into(), Tag::List(vec![
         Tag::Double(v[0].to_bits()), Tag::Double(v[1].to_bits()), Tag::Double(v[2].to_bits()),
     ]));
-    if kind.contains("wither_skull") && blue { nbt.insert("Dangerous".into(), Tag::Byte(1)); }
+    if kind.contains("wither_skull") && blue { nbt.insert("dangerous".into(), Tag::Byte(1)); }
+    if let Some(u)=boss.uuid(host){
+        nbt.insert("Owner".into(),Tag::IntArray(vec![(u>>96) as i32,(u>>64) as i32,(u>>32) as i32,u as i32]));
+    }
+    nbt.insert("HasBeenShot".into(),Tag::Byte(1));
     if let Some(d) = extra_damage { nbt.insert("damage".into(), Tag::Double(d.to_bits())); }
     nbt.insert("Tags".into(), Tag::List(vec![Tag::String("ws_symbiont_proj".into())]));
     let _ = host.summon(dim, kind, from, nbt);
@@ -3285,6 +3290,10 @@ fn cast_symbiont_spell(
     sid: u32,
     spell: u8,
     target_id: Option<u32>,
+    second:bool,
+    non_boss:bool,
+    storm_id:u32,
+    now:u64,
 ) {
     let Some(boss) = host.entity(sid) else { return };
     let Some(bpos) = boss.position(host) else { return };
@@ -3299,11 +3308,22 @@ fn cast_symbiont_spell(
     let flat = ((tpos[0]-bpos[0]).powi(2) + (tpos[2]-bpos[2]).powi(2)).sqrt().max(0.01);
     match spell {
         SPELL_FANGS => {
-            if let Some(t) = host.entity(tid) {
-                let _ = t.hurt(host, "minecraft:magic", 8.0, Some(boss), Some(boss));
+            // Native fangs have real warmup, visible rise and collision at
+            // bite time. A player can step away; no direct magic hit is added.
+            let seed=rnd64(now^u64::from(sid).rotate_left(27)^u64::from(tid));
+            if let Some(owner)=boss.uuid(host){
+                for (pos,delay) in logic::sym_fang_pattern(tpos,second,seed){
+                    let Some(site)=sym_ground_site(host,level,pos,1)else{continue};
+                    let mut nbt=Compound::new();
+                    nbt.insert("Warmup".into(),Tag::Int(delay));
+                    nbt.insert("Owner".into(),Tag::IntArray(vec![(owner>>96)as i32,(owner>>64)as i32,(owner>>32)as i32,owner as i32]));
+                    nbt.insert("Tags".into(),Tag::List(vec![Tag::String("ws_symbiont_proj".into())]));
+                    let _=host.summon(&dim,"minecraft:evoker_fangs",site,nbt);
+                }
+                if !non_boss&&logic::sym_fang_illager(rnd64(seed.wrapping_add(33))){
+                    sym_summon_adds(host,level,sid,storm_id,second,true,now);
+                }
             }
-            send_particles(host, level, 1, [tpos[0], tpos[1]+0.2, tpos[2]], [0.7, 0.2, 0.7], 0.15, 18);
-            play_sound(host, level, "minecraft:entity.evoker_fangs.attack", tpos, 1.5, 1.0);
         }
         SPELL_SHULKER => {
             if let Some(t) = host.entity(tid) {
@@ -3316,11 +3336,11 @@ fn cast_symbiont_spell(
             play_sound(host, level, "minecraft:entity.shulker_bullet.hit", taim, 1.5, 1.0);
         }
         SPELL_ARROWS => {
-            for i in 0..8 {
-                let a = i as f64 * std::f64::consts::TAU / 8.0;
-                let from = [bpos[0] + a.cos() * 1.6, bpos[1] + 2.2 + (i % 2) as f64 * 0.5, bpos[2] + a.sin() * 1.6];
-                let off = [tpos[0] + (i as f64 - 3.5) * 0.28, tpos[1] + 1.0, tpos[2] + ((i * 3) % 5) as f64 * 0.2 - 0.4];
-                sym_projectile(host, &dim, "minecraft:arrow", from, off, 1.65, false, Some(4.0));
+            let seed=rnd64(now^u64::from(sid).rotate_left(19)^u64::from(tid));
+            for (from,aim,speed) in logic::sym_arrow_pattern(bpos,tpos,second,seed){
+                let bp=from.map(|v|v.floor() as i32);
+                if !level.is_loaded(host,bp)||!level.block(host,bp).is_some_and(|b|logic::repair_can_fill(&b.id(host))){continue}
+                sym_projectile(host,boss,&dim,"minecraft:arrow",from,aim,speed,false,Some(4.0));
             }
             play_sound(host, level, "minecraft:entity.arrow.shoot", eye, 2.0, 1.0);
         }
@@ -3339,7 +3359,7 @@ fn cast_symbiont_spell(
             for i in 0..3 {
                 let spread = (i as f64 - 1.0) * 0.8;
                 let from = [eye[0] + spread * 0.4, eye[1] + i as f64 * 0.15, eye[2] - spread * 0.4];
-                sym_projectile(host, &dim, "minecraft:small_fireball", from, [taim[0] + spread, taim[1], taim[2] + spread * 0.6], 1.2, false, None);
+                sym_projectile(host, boss, &dim, "minecraft:small_fireball", from, [taim[0] + spread, taim[1], taim[2] + spread * 0.6], 1.2, false, None);
             }
             play_sound(host, level, "minecraft:entity.blaze.shoot", eye, 2.0, 0.9);
         }
@@ -3347,7 +3367,7 @@ fn cast_symbiont_spell(
             for i in 0..4 {
                 let spread = (i as f64 - 1.5) * 0.75;
                 let from = [eye[0] + spread * 0.6, eye[1] + (i % 2) as f64 * 0.4, eye[2]];
-                sym_projectile(host, &dim, "minecraft:wither_skull", from, [taim[0] + spread, taim[1], taim[2] + spread * 0.4], 1.25, i % 2 == 1, None);
+                sym_projectile(host, boss, &dim, "minecraft:wither_skull", from, [taim[0] + spread, taim[1], taim[2] + spread * 0.4], 1.25, i % 2 == 1, None);
             }
             play_sound(host, level, "wither_storm:wither_storm_shoot", eye, 3.0, 0.85);
         }
@@ -3382,7 +3402,7 @@ fn cast_symbiont_spell(
                 let a = i as f64 * 0.9;
                 let from = [taim[0] + a.cos() * 2.0, taim[1] + 6.0, taim[2] + a.sin() * 2.0];
                 let off = [taim[0] + a.sin() * 1.0, taim[1], taim[2] + a.cos() * 1.0];
-                sym_projectile(host, &dim, "minecraft:small_fireball", from, off, 1.0, false, None);
+                sym_projectile(host, boss, &dim, "minecraft:small_fireball", from, off, 1.0, false, None);
             }
             play_sound(host, level, "minecraft:entity.blaze.shoot", eye, 2.0, 0.7);
         }
@@ -3407,7 +3427,23 @@ fn cast_symbiont_spell(
     }
 }
 
-fn sym_summon_adds(host: &mut dyn ServerHost, level: LevelRef, sid: u32, storm_id: u32) {
+// Only use a real, loaded solid floor and empty volume around the requested
+// feet height. Do not force chunks, spawn in walls, or use the bowels-specific Y.
+fn sym_ground_site(host:&dyn ServerHost,level:LevelRef,pos:[f64;3],height:i32)->Option<[f64;3]>{
+    if !pos.iter().all(|v|v.is_finite())||!(1..=3).contains(&height){return None}
+    let [x,base,z]=pos.map(|v|v.floor()as i32);
+    for dy in [0,-1,1,-2,2,-3,3,-4,4]{
+        let y=base.saturating_add(dy);
+        let floor=[x,y.saturating_sub(1),z];
+        if !level.is_loaded(host,floor)||level.block_face_sturdy(host,floor,BlockFace::Up,SupportType::Full)!=Some(true){continue}
+        if (0..height).all(|h|{let p=[x,y.saturating_add(h),z];level.is_loaded(host,p)&&level.block(host,p).is_some_and(|b|logic::repair_can_fill(&b.id(host)))}){
+            return Some([pos[0],y as f64,pos[2]]);
+        }
+    }
+    None
+}
+
+fn sym_summon_adds(host: &mut dyn ServerHost, level: LevelRef, sid: u32, storm_id: u32, second:bool, illager_only:bool, now:u64) {
     let Some(boss) = host.entity(sid) else { return };
     let Some(pos) = boss.position(host) else { return };
     let dim = level.dimension_id().to_string();
@@ -3416,12 +3452,18 @@ fn sym_summon_adds(host: &mut dyn ServerHost, level: LevelRef, sid: u32, storm_i
     let Some(ents)=level.all_entities(host) else{return};
     let existing=ents.iter().filter(|e|e.tags(host).map(|t|t.iter().any(|x|x==&owner)).unwrap_or(false)).count();
     if existing >= 8 { return; }
-    let n = existing as u64;
-    let kind = ["minecraft:zombie", "minecraft:skeleton", "minecraft:spider"][(n as usize) % 3];
-    let a = n as f64 * 2.1 + 0.6;
-    let sp = [pos[0] + a.cos() * 4.0, pos[1], pos[2] + a.sin() * 4.0];
+    let seed=rnd64(now^u64::from(sid).rotate_left(11)^(existing as u64).wrapping_mul(0x9e3779b97f4a7c15));
+    let kind=logic::sym_add_kind(second,illager_only,seed);
+    let angle=rnd01(seed)*std::f64::consts::TAU;
+    let Some(sp)=(0..6).find_map(|i|{
+        let a=angle+i as f64*std::f64::consts::TAU/6.;
+        let site=sym_ground_site(host,level,[pos[0]+a.cos()*4.,pos[1],pos[2]+a.sin()*4.],2)?;
+        let nearby=level.entities_in(host,[site[0]-0.8,site[1],site[2]-0.8],[site[0]+0.8,site[1]+2.,site[2]+0.8])?;
+        if nearby.iter().any(|e|host.living(*e).is_some()&&e.is_alive(host)==Some(true)){return None}
+        Some(site)
+    })else{return};
     let mut nbt = Compound::new();
-    let mut tags = vec![Tag::String("ws_symbiont_add".into()),Tag::String(owner.as_str().into())];
+    let mut tags = vec![Tag::String("ws_symbiont_add".into()),Tag::String(SICKENED_TAG.into()),Tag::String(owner.as_str().into())];
     if storm_id != 0 { let pt = format!("ws_parent_{storm_id}"); tags.push(Tag::String(pt.as_str().into())); }
     nbt.insert("Tags".into(), Tag::List(tags));
     nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
@@ -3521,7 +3563,7 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
                 if st.target_id.is_none() {
                     st.spell_cd=20;
                 } else {
-                cast_symbiont_spell(host, level, sid, spell, st.target_id);
+                cast_symbiont_spell(host,level,sid,spell,st.target_id,logic::sym_second_phase(st.non_boss,hp,max_hp),st.non_boss,st.storm_id,now);
                 st.spells_used = st.spells_used.saturating_add(1).min(6);
                 // 原版 setAndCastSpell：施法后若血量已到半血以下，解除半血锁（非最终波 Boss 模式）。
                 if st.half_limit && hp <= max_hp * 0.5 {
@@ -3554,7 +3596,7 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
         let _ = ent.set_invulnerable(host, true);
         st.stage_ticks += 1;
         if st.summon_cd == 0 && st.summon_left > 0 {
-            sym_summon_adds(host, level, sid, st.storm_id);
+            sym_summon_adds(host,level,sid,st.storm_id,logic::sym_second_phase(st.non_boss,hp,max_hp),false,now);
             st.summon_left -= 1;
             st.summon_cd = 14;
         } else if st.summon_cd > 0 { st.summon_cd -= 1; }
@@ -5901,9 +5943,10 @@ impl Hooks for WitherStormMod {
         }
         // 原版凋零共生体：ATTACKING/SUMMONING 阶段完全无敌（m_6469_），只有 VULNERABLE 可受伤；
         // Boss 模式半血前受伤不会越过 50% 阈值（shouldNotGoOverHalfHealth）。
-        if let Some(sy) = lock(&SYMBIONTS).get(&id).cloned() {
+        let sym_damage={let m=lock(&SYMBIONTS);m.get(&id).cloned().map(|sy|(sy,event.source.causing>0&&m.contains_key(&(event.source.causing as u32))))};
+        if let Some((sy,friendly))=sym_damage {
             if bypass { return; }
-            if sy.stage != 2 {
+            if friendly||sy.stage != 2 {
                 event.container.set_new_damage(0.0);
                 event.container.set_post_attack_invulnerability_ticks(8);
                 return;
@@ -7133,7 +7176,7 @@ fn storm_targetable(host:&dyn ServerHost,e:EntityRef,storm_id:u32,phase:u8)->boo
     if e.id()==storm_id{return false}
     let Some(kind)=e.kind(host).map(|k|k.id(host))else{return false};
     if logic::storm_ignores_mob(&kind,phase)||kind.starts_with("wither_storm:"){return false}
-    if e.tags(host).is_none_or(|tags|tags.iter().any(|v|matches!(v.as_str(),"wither_storm"|"ws_core"|"ws_minion"|"ws_infected"|"ws_symbiont"|"ws_cluster"|FRAGMENT_MARK|BOMB_TAG))){return false}
+    if e.tags(host).is_none_or(|tags|tags.iter().any(|v|matches!(v.as_str(),"wither_storm"|"ws_core"|"ws_minion"|"ws_infected"|"ws_symbiont"|"ws_symbiont_add"|"ws_cluster"|FRAGMENT_MARK|BOMB_TAG))){return false}
     host.living(e).is_some_and(|l|l.health(host).is_some_and(|hp|hp.is_finite()&&hp>0.))
 }
 fn storm_attack_target(host:&mut dyn ServerHost,level:LevelRef,id:u32,phase:u8,apex:[f64;3],range:f64)->Option<[f64;3]>{

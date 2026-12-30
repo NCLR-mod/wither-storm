@@ -29,6 +29,48 @@ impl SymCheckpoint {
 pub fn sym_should_transition(spells_used: u8, casting: u8) -> bool {
     spells_used >= 6 && casting == 0
 }
+/// The public 3.5 changelog specifies separate weighted phase pools,
+/// but not exact values. These are bounded NCLR adaptation weights.
+pub fn sym_second_phase(non_boss:bool,hp:f32,max:f32)->bool{
+ !non_boss&&hp.is_finite()&&max.is_finite()&&max>0.&&hp>0.&&hp<=max*0.5
+}
+pub fn sym_add_kind(second:bool,illager_only:bool,roll:u64)->&'static str{
+ if illager_only{return if roll%3==0{"minecraft:vindicator"}else{"minecraft:pillager"}}
+ const EARLY:&[(&str,u64)]=&[("minecraft:zombie",5),("minecraft:skeleton",4),("minecraft:spider",2)];
+ const LATE:&[(&str,u64)]=&[("minecraft:zombie",3),("minecraft:skeleton",3),("minecraft:spider",2),("minecraft:pillager",3),("minecraft:vindicator",2)];
+ let pool=if second{LATE}else{EARLY};let total=pool.iter().map(|x|x.1).sum::<u64>();
+ let mut r=roll%total;for &(kind,weight) in pool{if r<weight{return kind}r-=weight;}
+ pool[0].0
+}
+pub fn sym_fang_illager(seed:u64)->bool{seed%4==0}
+fn sym_rand(seed:u64)->u64{
+ let mut z=seed.wrapping_add(0x9e3779b97f4a7c15);z=(z^(z>>30)).wrapping_mul(0xbf58476d1ce4e5b9);z=(z^(z>>27)).wrapping_mul(0x94d049bb133111eb);z^(z>>31)
+}
+fn sym_unit(seed:u64)->f64{(sym_rand(seed)>>11) as f64/(1u64<<53)as f64}
+/// Bounded random positions and real native warmups; central fang is
+/// telegraphed like a vanilla fang rather than damaging the target instantly.
+pub fn sym_fang_pattern(center:[f64;3],second:bool,seed:u64)->Vec<([f64;3],i32)>{
+ if center.iter().any(|x|!x.is_finite()){return Vec::new()}
+ let mut out=vec![(center,0)];
+ for i in 1..if second{7}else{5}{
+  let k=seed.wrapping_add(i*17);let angle=sym_unit(k)*std::f64::consts::TAU;let r=1.4+sym_unit(k.wrapping_add(1))*1.8;
+  let p=[center[0]+angle.cos()*r,center[1],center[2]+angle.sin()*r];
+  if out.iter().all(|(q,_)|p[0].floor()!=q[0].floor()||p[2].floor()!=q[2].floor()){
+   out.push((p,2+(sym_rand(k.wrapping_add(2))%7) as i32));
+  }
+ }
+ out
+}
+/// Chaotic arrows use bounded positions and speeds. No hidden instant damage.
+pub fn sym_arrow_pattern(boss:[f64;3],target:[f64;3],second:bool,seed:u64)->Vec<([f64;3],[f64;3],f64)>{
+ if boss.iter().chain(target.iter()).any(|v|!v.is_finite()){return Vec::new()}
+ (0..if second{12}else{8}).map(|i|{
+  let k=seed.wrapping_add(i*31);let a=sym_unit(k)*std::f64::consts::TAU;let r=1.5+sym_unit(k.wrapping_add(1))*1.5;
+  let from=[boss[0]+a.cos()*r,boss[1]+1.8+sym_unit(k.wrapping_add(2))*1.8,boss[2]+a.sin()*r];
+  let aim=[target[0]+(sym_unit(k.wrapping_add(3))-0.5)*3.2,target[1]+0.4+sym_unit(k.wrapping_add(4))*1.5,target[2]+(sym_unit(k.wrapping_add(5))-0.5)*3.2];
+  (from,aim,1.3+sym_unit(k.wrapping_add(6))*0.7)
+ }).collect()
+}
 pub fn sym_owner_tag(uuid: u128) -> String { format!("ws_sym_owner_{uuid:032x}") }
 /// Existing boss carrier uses 100 HP split into four successful hits.
 pub fn core_wave_for_health(hp: f32) -> u8 {
@@ -1459,4 +1501,24 @@ pub fn natural_vegetation(name:&str)->bool{
     }
     c.add(other);assert_eq!(c,TerrainIntake{removed:9,growth:5});
     assert_eq!(c.growth.saturating_mul(300),1500);
+}
+
+#[cfg(test)]
+mod sym_spell_47_tests{
+ use super::*;
+ #[test]fn phase_weighted_pools_and_bounded_fang_pattern(){
+  assert!(sym_second_phase(false,30.,60.));assert!(!sym_second_phase(false,31.,60.));assert!(!sym_second_phase(true,10.,30.));assert!(!sym_second_phase(false,f32::NAN,60.));
+  assert_eq!((0..11).filter(|r|sym_add_kind(false,false,*r)=="minecraft:zombie").count(),5);
+  assert!((0..11).all(|r|!matches!(sym_add_kind(false,false,r),"minecraft:pillager"|"minecraft:vindicator")));
+  assert!((0..13).any(|r|sym_add_kind(true,false,r)=="minecraft:vindicator"));
+  assert!((0..8).all(|r|matches!(sym_add_kind(false,true,r),"minecraft:pillager"|"minecraft:vindicator")));
+  assert_eq!((0..100).filter(|r|sym_fang_illager(*r)).count(),25);
+  let a=sym_fang_pattern([17.25,60.,-9.5],false,7);let b=sym_fang_pattern([17.25,60.,-9.5],true,7);assert!((1..=5).contains(&a.len()));assert!((1..=7).contains(&b.len()));assert_ne!(a,sym_fang_pattern([17.25,60.,-9.5],false,9));
+  assert!(b.iter().all(|(p,delay)|p.iter().all(|v|v.is_finite())&&(0..=8).contains(delay)&&((p[0]-17.25).powi(2)+(p[2]+9.5).powi(2))<=3.2*3.2+1e-8));
+  assert!(sym_fang_pattern([f64::NAN,0.,0.],false,0).is_empty());assert!(!sym_fang_pattern([0.;3],true,u64::MAX).is_empty());
+ }
+ #[test]fn original_chaotic_arrow_adaptation_is_bounded_and_varied(){
+  let a=sym_arrow_pattern([0.,64.,0.],[12.,64.,-2.],false,12);let b=sym_arrow_pattern([0.,64.,0.],[12.,64.,-2.],true,12);
+  assert_eq!((a.len(),b.len()),(8,12));assert_ne!(a,sym_arrow_pattern([0.,64.,0.],[12.,64.,-2.],false,13));assert!(b.iter().all(|(p,q,v)|p.iter().chain(q.iter()).all(|x|x.is_finite())&&(1.3..2.).contains(v)&&p[0].hypot(p[2])<3.001&&(q[0]-12.).abs()<=1.6&&(q[2]+2.).abs()<=1.6));
+ }
 }

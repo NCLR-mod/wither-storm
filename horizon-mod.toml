@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.46-preview"
-description = "凋零风暴 1.64.46-preview：普通凋灵主目标避开患病生物；保留风暴独立光束与完整效果。"
+version = "1.64.47-preview"
+description = "凋零风暴 1.64.47-preview：还原凋零共生体随机尖牙、混乱箭矢与分阶段患病增援。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "61d2ae1d00955ab108f65cfc3698ebc8bcb04029d139a9051c97011ef3d2f5f69e9016fef29602a2f9e4eca8f80d8456530dcd226e8fdf0d2a86734edfa57089"
+sha512 = "15d6d85f6b22eb1e7ee3ef78a839af44701e2e277044ea44d46e6afd5070ad79cc2a831e948366991cf6a7c83a6ba822347f8781ef860504803f624a94fc4895"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

@@ -30,7 +30,7 @@ static PENDING: LazyLock<Mutex<HashMap<u32, DeathCandidate>>> =
 fn special(tags: &[String]) -> bool {
     tags.iter().any(|t| matches!(t.as_str(),
         "wither_storm" | FRAGMENT_MARK | "ws_core" | "ws_core_mob" |
-        "ws_core_visual" | "ws_minion" | "ws_symbiont") ||
+        "ws_core_visual" | "ws_minion" | "ws_symbiont" | "ws_symbiont_add") ||
         t.starts_with("ws_core_guard_")) ||
         defense_slot(tags).is_some() || defense_part(tags).is_some()
 }
@@ -253,6 +253,7 @@ mod tests {
     #[test] fn faction_excludes_scripted_and_ordinary() {
         assert!(field(&tags(&[SICKENED_TAG])));
         assert!(!field(&tags(&[SICKENED_TAG,"ws_core_mob"])));
+        assert!(!field(&tags(&[SICKENED_TAG,"ws_symbiont_add"])));
         assert!(!field(&tags(&["ws_infected"])));
         assert!(special(&tags(&["ws_core_guard_0"])));
         assert!(special(&tags(&[FRAGMENT_MARK])));

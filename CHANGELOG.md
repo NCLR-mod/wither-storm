@@ -1,3 +1,9 @@
+## 1.64.47-preview — Symbiont fangs and weighted summoning
+Based on the author's [3.5 change record](https://github.com/nonamecrackers2/cwsm-update-info/blob/main/1.19.4-3.5-changelog.md) (blob a4d1c73f527fc334ac8003de0857623ed7ca4186): chaotic arrows, random fangs that can summon sickened illagers, two weighted summon pools and the same-faction symbiont damage fix.
+- Spawn real native evoker fangs on loaded, supported, clear ground near the eligible target, with native warmup, owner UUID and normal collision. Removed the prior guaranteed instant magic damage for this spell. Bounded randomized group of up to 5/7 early/late fangs, chance of one illager reinforcement (25% adaptation) for true bosses only. If no safe ground exists the spell does not create imaginary hits.
+- Randomized actual native arrow positions, aim and flight speed (8/12 arrows, actual native base damage retained); only spawn from loaded clear cells. Owner-attributed arrows/fireballs/skulls use native owner UUID; known tracked symbionts ignore damage caused by another tracked symbiont, without negating administrator/void damage. Exact original weights, counts and spread are not published: these are bounded adaptations.
+- Full boss second pool at half remaining health, varied early zombie/skeleton/spider and later illagers; spawn from supported clear ground, reject occupied sites, maintain eight existing UUID-owned adds. Special scripted sickened adds are not treated as free field infection spread and are excluded from the storm's own acquisition. No terrain changes, new assets, IDs or nonboss encounter summon wave changes. Actual device boss combat and visuals need testing.
+
 ## 1.64.46-preview — 普通凋灵与患病生物
 
 - 依据原作者 [3.5 更新记录](https://github.com/nonamecrackers2/cwsm-update-info/blob/main/1.19.4-3.5-changelog.md)，普通凋灵主目标选择排除实际已转化的患病生物。原生目标变更时清除新目标；原有五秒疾病扫描中复查已选中的生物，感染后放弃该主目标。不新增全世界扫描、持久标签、资源或注册 ID。
