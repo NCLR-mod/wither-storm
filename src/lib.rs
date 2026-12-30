@@ -6070,9 +6070,11 @@ impl Hooks for WitherStormMod {
     }
 
     fn hears_projectile_impacts(&self,_host:&dyn Host,event:&mut HearsProjectileImpactsEvent){
-        event.hears|=!lock(&SYM_ORBIT).is_empty()||lock(&STORMS).values().any(|s|s.stage>=15&&s.hole_open&&!s.dying&&!s.lethal_pending);
+        event.hears|=sickened::hears_arrows()||!lock(&SYM_ORBIT).is_empty()||lock(&STORMS).values().any(|s|s.stage>=15&&s.hole_open&&!s.dying&&!s.lethal_pending);
     }
+    fn projectile_launch(&self,host:&mut dyn ServerHost,event:&mut ProjectileLaunchEvent<'_>){sickened::arrow_launch(host,event);}
     fn projectile_impact(&self,host:&mut dyn ServerHost,event:&mut ProjectileImpactEvent<'_>)->Flow{
+        if event.kind=="minecraft:arrow"{sickened::arrow_impact(host,event);return Flow::Continue}
         if event.kind=="minecraft:shulker_bullet"{return sym_orbit_impact(host,event)}
         if event.cancelled||event.kind!="minecraft:ender_pearl"||event.owner==0||event.dimension==BOWELS_DIM{return Flow::Continue}
         let Some(p)=host.players().server_players().iter().copied().find(|p|p.entity().id()==event.owner)else{return Flow::Continue};

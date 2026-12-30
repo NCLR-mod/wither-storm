@@ -23,7 +23,7 @@ struct DeathCandidate {
 #[derive(Clone)]
 struct AttackTarget { attacker_uuid:u128, target_id:u32, target_uuid:u128, dim:String, expires:u64 }
 static TARGETS:LazyLock<Mutex<HashMap<u32,AttackTarget>>>=LazyLock::new(||Mutex::new(HashMap::new()));
-static HITS:LazyLock<Mutex<Vec<(u32,AttackTarget)>>>=LazyLock::new(||Mutex::new(Vec::new()));
+static HITS:LazyLock<Mutex<Vec<(u32,AttackTarget,bool)>>>=LazyLock::new(||Mutex::new(Vec::new()));
 static PENDING: LazyLock<Mutex<HashMap<u32, DeathCandidate>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -127,17 +127,19 @@ fn actual_hit(t:&AttackTarget, victim:u32, damage:f32, damage_type:&str, now:u64
         matches!(damage_type,"minecraft:mob_attack"|"minecraft:arrow"|"minecraft:trident"|"minecraft:sting")
 }
 pub(crate) fn hit(event:&LivingDamagePostEvent<'_>) {
+    let now=*lock(&TICK_COUNTER);
+    arrow_hit(event,now);
     let attacker=event.source.causing as u32;
     if attacker==0 {return}
-    let now=*lock(&TICK_COUNTER);
     let entry=lock(&TARGETS).get(&attacker).cloned();
     let Some(entry)=entry.filter(|t|actual_hit(t,event.entity as u32,event.container.health_damage(),event.source.damage_type,now)) else {return};
     let mut hits=lock(&HITS);
-    if hits.len()<128 && !hits.iter().any(|(id,t)|*id==attacker && t.target_uuid==entry.target_uuid) {hits.push((attacker,entry));}
+    if hits.len()<128 && !hits.iter().any(|(id,t,arrow)|*id==attacker && t.target_uuid==entry.target_uuid&&*arrow==(event.source.damage_type=="minecraft:arrow")) {hits.push((attacker,entry,event.source.damage_type=="minecraft:arrow"));}
 }
 pub(crate) fn flush(host:&mut dyn ServerHost,now:u64) {
+    flush_arrows(host,now);
     let hits=std::mem::take(&mut *lock(&HITS));
-    for (id,t) in hits {
+    for (id,t,arrow) in hits {
         if now>t.expires {continue}
         let (Some(a),Some(v))=(host.entity(id),host.entity(t.target_id))else{continue};
         if a.uuid(host)!=Some(t.attacker_uuid) || v.uuid(host)!=Some(t.target_uuid) ||
@@ -145,6 +147,8 @@ pub(crate) fn flush(host:&mut dyn ServerHost,now:u64) {
             !a.level(host).is_some_and(|l|l.dimension_id()==t.dim) ||
             !v.level(host).is_some_and(|l|l.dimension_id()==t.dim) ||
             !a.tags(host).is_some_and(|s|field(&s)) || !ordinary_target(host,v) {continue}
+        // Skeleton arrows use the per-launch 25% roll, never generic 100% wither.
+        if arrow&&a.kind(host).is_some_and(|k|k.id(host)=="minecraft:skeleton"){continue}
         if host.players().server_players().iter().any(|p|p.entity().id()==v.id() &&
             (p.is_creative(host).unwrap_or(true)||p.is_spectator(host).unwrap_or(true))) {continue}
         if let (Some(living),Some(key))=(host.living(v),host.effect_key("minecraft:wither")) {
@@ -229,7 +233,7 @@ pub(crate) fn finish(host: &mut dyn ServerHost, event: &LivingDeathPostEvent<'_>
         play_sound(host,level,"wither_storm:mob_infected",c.pos,1.2,0.9);
     }
 }
-pub(crate) fn reset() { lock(&PENDING).clear();lock(&TARGETS).clear();lock(&HITS).clear(); }
+pub(crate) fn reset() { lock(&PENDING).clear();lock(&TARGETS).clear();lock(&HITS).clear();lock(&ARROWS).clear();lock(&ARROW_CONTACTS).clear();lock(&ARROW_HITS).clear(); }
 
 #[cfg(test)]
 mod tests {
@@ -288,4 +292,113 @@ mod tests {
         assert!(!allowed_kind("minecraft:wither"));
         assert!(!can_convert("minecraft:player"));
     }
+}
+
+ // CWSM 3.5: sickened skeletons shoot wither arrows only 25% of the time.
+ // The official NCLR arrow adapter currently reads only built-in potion
+ // recipes, not custom wither effects. Roll once per real native launch,
+ // then apply the original port's wither duration only after an actual
+ // confirmed arrow impact + positive native health damage.
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct SickArrow { uuid:u128,owner:u32,owner_uuid:u128,dim:String,expires:u64,selected:bool }
+#[derive(Clone)]
+struct ArrowContact { shot:SickArrow,victim:u32,victim_uuid:u128,at_tick:u64 }
+static ARROWS:LazyLock<Mutex<HashMap<u32,SickArrow>>>=LazyLock::new(||Mutex::new(HashMap::new()));
+static ARROW_CONTACTS:LazyLock<Mutex<HashMap<u32,ArrowContact>>>=LazyLock::new(||Mutex::new(HashMap::new()));
+static ARROW_HITS:LazyLock<Mutex<Vec<ArrowContact>>>=LazyLock::new(||Mutex::new(Vec::new()));
+const ARROW_LIMIT:usize=256;
+const ARROW_TTL:u64=1200;
+fn wither_arrow_roll(roll:u32)->bool{roll==0}
+fn sickened_skeleton(kind:&str,tags:&[String])->bool{kind=="minecraft:skeleton"&&sickened(tags)}
+pub(crate) fn arrow_launch(host:&mut dyn ServerHost,event:&ProjectileLaunchEvent<'_>){
+ if event.kind!="minecraft:arrow" {return}
+ let id=event.entity;
+ let Some(e)=host.entity(id)else{return};
+ let Some(uuid)=e.uuid(host)else{return};
+ // Native bounce/reinsert can issue launch again. Never reroll that arrow.
+ if lock(&ARROWS).get(&id).is_some_and(|a|a.uuid==uuid){return}
+ lock(&ARROWS).remove(&id);lock(&ARROW_CONTACTS).remove(&id);
+ if event.player.is_some(){return}
+ let Some(owner)=host.projectile(e).and_then(|p|p.owner(host))else{return};
+ if !owner.kind(host).zip(owner.tags(host)).is_some_and(|(k,t)|sickened_skeleton(&k.id(host),&t)){return}
+ let Some(level)=owner.level(host).filter(|l|e.level(host)==Some(*l))else{return};
+ let Some(owner_uuid)=owner.uuid(host)else{return};
+ if lock(&ARROWS).len()>=ARROW_LIMIT{return}
+ let Some(roll)=level.with_random(host,|r|r.next_int_bound(4).ok()).flatten()else{return};
+ let now=*lock(&TICK_COUNTER);
+ lock(&ARROWS).insert(id,SickArrow{uuid,owner:owner.id(),owner_uuid,dim:level.dimension_id().to_string(),expires:now.saturating_add(ARROW_TTL),selected:wither_arrow_roll(roll as u32)});
+}
+pub(crate) fn hears_arrows()->bool{lock(&ARROWS).values().any(|s|s.selected)}
+fn contact_matches(shot:&SickArrow,owner:u32,dim:&str,now:u64)->bool{
+ shot.selected&&shot.owner==owner&&shot.dim==dim&&now<shot.expires
+}
+pub(crate) fn arrow_impact(host:&mut dyn ServerHost,event:&ProjectileImpactEvent<'_>){
+ if event.cancelled||event.kind!="minecraft:arrow"{return}
+ let id=event.projectile;
+ let Some(shot)=lock(&ARROWS).get(&id).cloned()else{return};
+ let now=*lock(&TICK_COUNTER);
+ if !contact_matches(&shot,event.owner,event.dimension,now)||!event.at.iter().all(|n|n.is_finite()){return}
+ let Some(owner)=host.entity(shot.owner)else{return};
+ if owner.uuid(host)!=Some(shot.owner_uuid)||!owner.level(host).is_some_and(|l|l.dimension_id()==shot.dim){return}
+ // A native impact borrows a flying projectile out of the list. When it
+ // is still resident, insist on its exact UUID, kind and owner.
+ if let Some(e)=host.entity(id){
+  if e.uuid(host)!=Some(shot.uuid)||!e.kind(host).is_some_and(|k|k.id(host)=="minecraft:arrow")||
+      host.projectile(e).and_then(|p|p.owner(host))!=Some(owner){return}
+ }
+ lock(&ARROW_CONTACTS).remove(&id);
+ let Some(v)=event.entity.and_then(|v|host.entity(v))else{return};
+ if v.id()==owner.id()||v.is_alive(host)!=Some(true)||host.living(v).is_none()||
+     !v.level(host).is_some_and(|l|l.dimension_id()==shot.dim)||!ordinary_target(host,v){return}
+ let Some(victim_uuid)=v.uuid(host)else{return};
+ let mut contacts=lock(&ARROW_CONTACTS);
+ if contacts.len()<ARROW_LIMIT{contacts.insert(id,ArrowContact{shot,victim:v.id(),victim_uuid,at_tick:now});}
+}
+fn arrow_hit_matches(c:&ArrowContact,victim:u32,owner:u32,damage:f32,kind:&str,now:u64)->bool{
+ victim==c.victim&&owner==c.shot.owner&&kind=="minecraft:arrow"&&damage.is_finite()&&damage>0.&&
+ now>=c.at_tick&&now.saturating_sub(c.at_tick)<=1&&now<c.shot.expires
+}
+fn arrow_hit(event:&LivingDamagePostEvent<'_>,now:u64){
+ if event.source.damage_type!="minecraft:arrow"||event.source.direct<=0{return}
+ let id=event.source.direct as u32;
+ let contact=lock(&ARROW_CONTACTS).get(&id).cloned();
+ let Some(c)=contact.filter(|c|arrow_hit_matches(c,event.entity as u32,event.source.causing as u32,event.container.health_damage(),event.source.damage_type,now))else{return};
+ lock(&ARROW_CONTACTS).remove(&id);
+ let mut hits=lock(&ARROW_HITS);
+ if hits.len()<ARROW_LIMIT{hits.push(c);}
+}
+fn flush_arrows(host:&mut dyn ServerHost,now:u64){
+ let hits=std::mem::take(&mut *lock(&ARROW_HITS));
+ for c in hits{
+  if now.saturating_sub(c.at_tick)>2{continue}
+  let (Some(a),Some(v))=(host.entity(c.shot.owner),host.entity(c.victim))else{continue};
+  if a.uuid(host)!=Some(c.shot.owner_uuid)||v.uuid(host)!=Some(c.victim_uuid)||
+      v.is_alive(host)!=Some(true)||!a.level(host).is_some_and(|l|l.dimension_id()==c.shot.dim)||
+      !v.level(host).is_some_and(|l|l.dimension_id()==c.shot.dim)||!ordinary_target(host,v){continue}
+  if host.players().server_players().iter().any(|p|p.entity().id()==v.id()&&(p.is_creative(host).unwrap_or(true)||p.is_spectator(host).unwrap_or(true))){continue}
+  if let (Some(l),Some(key))=(host.living(v),host.effect_key("minecraft:wither")){let _=l.add_effect(host,&ActiveEffect::new(key,WITHER_TICKS,0,false,true,true));}
+ }
+ lock(&ARROW_CONTACTS).retain(|_,c|now.saturating_sub(c.at_tick)<=1);
+ if now%20==0{
+  let snapshot:Vec<_>=lock(&ARROWS).iter().map(|(&id,s)|(id,s.clone())).collect();
+  for (id,s) in snapshot{
+   if now>=s.expires||host.entity(id).is_none_or(|e|e.uuid(host)!=Some(s.uuid)||!e.level(host).is_some_and(|l|l.dimension_id()==s.dim)){
+    let mut m=lock(&ARROWS);if m.get(&id)==Some(&s){m.remove(&id);}
+   }
+  }
+ }
+}
+#[test]fn original_sickened_arrow_roll_and_native_contact(){
+ assert_eq!((0..4).filter(|r|wither_arrow_roll(*r)).count(),1);
+ let tags=vec![SICKENED_TAG.to_string()];
+ assert!(sickened_skeleton("minecraft:skeleton",&tags));
+ assert!(!sickened_skeleton("minecraft:skeleton",&[]));assert!(!sickened_skeleton("minecraft:pillager",&tags));
+ let shot=SickArrow{uuid:17,owner:8,owner_uuid:31,dim:"minecraft:overworld".into(),expires:120,selected:true};
+ assert!(contact_matches(&shot,8,"minecraft:overworld",119));
+ assert!(!contact_matches(&shot,8,"minecraft:the_nether",119));
+ assert!(!contact_matches(&shot,9,"minecraft:overworld",119));
+ assert!(!contact_matches(&shot,8,"minecraft:overworld",120));
+ let c=ArrowContact{shot,victim:3,victim_uuid:7,at_tick:105};
+ assert!(arrow_hit_matches(&c,3,8,3.,"minecraft:arrow",105));
+ for (v,a,d,k,t) in [(4,8,3.,"minecraft:arrow",105),(3,5,3.,"minecraft:arrow",105),(3,8,0.,"minecraft:arrow",105),(3,8,3.,"minecraft:mob_attack",105),(3,8,3.,"minecraft:arrow",107)]{assert!(!arrow_hit_matches(&c,v,a,d,k,t));}
 }
