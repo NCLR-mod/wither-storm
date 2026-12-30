@@ -47,6 +47,24 @@ pub(crate) fn pulled(host:&mut dyn ServerHost,p:PlayerRef,now:u64){
     if changed{lock(&CONTACTS).remove(&uuid);}
 }
 
+/// Ordinary live mobs use their own persistent latent sickness; never
+/// reinterpret a player entity with an unknown game mode as a mob.
+pub(crate) fn pulled_mob(host:&mut dyn ServerHost,e:EntityRef,now:u64){
+ if e.is_alive(host)!=Some(true){return}
+ let (Some(uuid),Some(level),Some(l),Some(kind),Some(tags))=(e.uuid(host),e.level(host),host.living(e),e.kind(host),e.tags(host))else{return};
+ let kind=kind.id(host);
+ if kind=="minecraft:player"||kind.starts_with("wither_storm:")||logic::sickness_immune(&kind)||core_guard_slot(&tags).is_some()||
+   defense_slot(&tags).is_some()||defense_part(&tags).is_some()||tags.iter().any(|t|matches!(t.as_str(),"ws_core"|"ws_minion"|"ws_symbiont"|"wither_storm"|"ws_infected"|FRAGMENT_MARK|SICKENED_TAG)){return}
+ let mut contacts=lock(&CONTACTS);
+ if !contacts.contains_key(&uuid)&&contacts.len()>=MAX_TRACKED{return}
+ let reached=contacts.entry(uuid).or_default().observe(level.dimension_id(),now);
+ drop(contacts);
+ if !reached{return}
+ let mut state=mob_sickness(&tags).unwrap_or_else(||logic::Sickness::new(sickness_base(host,l)));
+ let changed=if state.infect_from_pickups(false){save_mob_sickness(host,e,&tags,state)}else{true};
+ if changed{lock(&CONTACTS).remove(&uuid);}
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;

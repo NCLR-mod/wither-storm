@@ -2084,6 +2084,7 @@ struct ServerStorm {
     target_id: Option<u32>,
     last_target_pos: Option<[f64; 3]>,
     head_rays: [Option<HeadRay>;3],
+    beam_contacts: Vec<(EntityRef,u128)>,
     head_ray_stage: u8,
     stationary_ticks: u32,
     /// 原版 phase7 的腹腔洞口：持命令方块工具 6~10 分钟后打开（或 consumed 达最终阈值自动撕开）。
@@ -4950,7 +4951,7 @@ impl ItemPart for StormCore {
         setup_boss_bar(host, &bar_id, 0, &[player_ref]);
         lock(&STORMS).insert(
             id,
-            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
         );
         lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
         if burst {
@@ -6706,7 +6707,7 @@ impl Hooks for WitherStormMod {
                     let mut map=lock(&STORMS);
                     if let Some(st)=map.get_mut(&id){
                         st.death_ticks=next_ticks;st.stage=seq_stage;st.last_hp=health_fraction;
-                        st.last_target_pos=None;st.head_rays=[None;3];st.head_ray_stage=255;st.target_id=None;st.head_roar=[0;3];st.head_bite=[0;3];st.eat_anim=0;st.evolve_anim=0;st.hurt=0;
+                        st.last_target_pos=None;st.head_rays=[None;3];st.beam_contacts.clear();st.head_ray_stage=255;st.target_id=None;st.head_roar=[0;3];st.head_bite=[0;3];st.eat_anim=0;st.evolve_anim=0;st.hurt=0;
                         st.shake=if old_stage!=seq_stage||next_ticks%40==1 {10}else{0};
                     }
                 }
@@ -7292,7 +7293,7 @@ impl Hooks for WitherStormMod {
                     // 进入吸收盒后物品按堆叠数、生物按 1 计入 consumed。
                     if phase_now <= 3 || age % 6 == 0 {
                         gained += pull_entities_original(host, level, pos, ent, id, stage, age);
-                    }
+                    }else{tick_cached_mob_beam_pulls(host,level,ent,id,stage);}
                     }
                 }
             }
@@ -7456,7 +7457,7 @@ fn refresh_head_rays(host:&mut dyn ServerHost,level:LevelRef,id:u32,pos:[f64;3],
             rays[i]=Some(HeadRay{target,beam,solid:(!hit.miss&&!hit.world_border).then_some(hit.block),cutoff:clipped.then_some(beam.length),yaw:hy,pitch:hp});
         }
     }
-    if let Some(s)=lock(&STORMS).get_mut(&id){s.head_ray_stage=stage;s.head_rays=rays;}
+    if let Some(s)=lock(&STORMS).get_mut(&id){if s.head_ray_stage!=stage{s.beam_contacts.clear();}s.head_ray_stage=stage;s.head_rays=rays;}
 }
 fn head_rays(id:u32,stage:u8)->[Option<HeadRay>;3]{
     lock(&STORMS).get(&id).filter(|s|s.head_ray_stage==stage).map(|s|std::array::from_fn(|i|if head_beam_active(stage,i,s.head_injury[i],s.dying){s.head_rays[i]}else{None})).unwrap_or([None;3])
@@ -7476,7 +7477,10 @@ fn swallow_living(host:&mut dyn ServerHost,storm:EntityRef,e:EntityRef,living:Op
     if !hp.is_finite() || hp<=0.0{return false}
     let max=l.max_health(host).filter(|v|v.is_finite()&&*v>0.0);
     if e.hurt(host,"minecraft:out_of_world",100000.0,Some(storm),Some(storm))!=Some(true){return false}
-    if l.health(host).is_some_and(|v|v>0.0){return false}
+    // A successful damage call alone is not proof of a dead victim
+    // (totem, cancellation or missing/NaN readback). Only native death or
+    // a finite nonpositive HP observation may grant the storm mass/heal.
+    if e.is_alive(host)!=Some(false)&&!l.health(host).is_some_and(|v|v.is_finite()&&v<=0.){return false}
     if let (Some(vmax),Some(sl))=(max,host.living(storm)){
         if let (Some(cur),Some(smax))=(sl.health(host),sl.max_health(host)){
             let _=sl.set_health(host,(cur+vmax*0.5).min(smax));
@@ -7702,6 +7706,7 @@ fn pull_entities_original(
     let search_y = if phase > 3 { 88.0 } else { 80.0 };
 
     let mut gained=0u64;
+    let mut contacts=Vec::new();let mut mob_budget=64;
     let players = level.online_players(host).unwrap_or_default();
     let player_ids: Vec<u32> = players.iter().map(|p| p.entity().id()).collect();
     let player_pts: Vec<(u32, [f64; 3])> = players.iter()
@@ -7810,6 +7815,9 @@ fn pull_entities_original(
             }
         }
     }
+    // Rotate the existing broad result so heavily populated chunks do
+    // not permanently monopolize the capped live-mob contacts.
+    if !ents.is_empty(){let count=ents.len();ents.rotate_left((age as usize/6)%count);}
     for other in ents {
         let oid = other.id();
         if oid == id || player_ids.contains(&oid) { continue; }
@@ -7880,11 +7888,27 @@ fn pull_entities_original(
             // 掉落物/史莱姆不在 tracked 范围时，仍可能落在牵引光束里被拉。
         }
 
-        // The requested purple tractor beam targets players only. Tracked
-        // dropped items/small slimes above retain independent passive intake.
-        // Nonliving vehicles still use the original object pull; no living
-        // mob is accelerated, infected, swallowed or queued by this beam.
-        if living.is_some(){continue}
+        // Player and ordinary-mob eligibility are independent. Scanned
+        // rays never chase a target; any live eligible mob inside a visible
+        // ray is pulled toward its center (original CWSM 3.3).
+        if living.is_some(){
+            if mob_budget==0||!mob_beam_eligible(host,other,id,phase){continue}
+            let Some((slot,beam))=visible_mob_beam(host,level,&beam_geoms,ep3,beam_scale)else{continue};
+            mob_budget-=1;
+            let head_dist=logic::distance_sq(beam.origin,ep3).sqrt();
+            if head_dist<20.&&(in_absorb(ep3)||head_dist<4.5){
+                if swallow_living(host,storm,other,living){
+                    gained+=1;
+                    if let Some(st)=lock(&STORMS).get_mut(&id){st.head_bite[slot]=10;st.eat_anim=10;}
+                    if (age as u32+oid)%8==0{play_sound(host,level,"wither_storm:wither_storm_bite",op,2.2,0.9);send_particles(host,level,0,op,[0.5;3],0.25,12);}
+                }
+                continue
+            }
+            if pull_live_mob(host,level,other,ep3,beam,absorption,now){
+                if let Some(uuid)=other.uuid(host){contacts.push((other,uuid));}
+            }
+            continue
+        }
         let Some((_,anchor,_))=inside_beam(ep3) else{continue};
         if !level.clip(host,anchor,ep3,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border){continue}
         let pullable_nonliving = name.contains("船") || name.to_lowercase().contains("boat")
@@ -7895,7 +7919,47 @@ fn pull_entities_original(
         let sp=0.4*dl.clamp(0.1,1.0);
         let _=other.set_velocity(host,[d[0]/dl*sp,d[1]/dl*sp,d[2]/dl*sp]);
     }
+    if let Some(st)=lock(&STORMS).get_mut(&id){st.beam_contacts=contacts;}
     gained
+}
+
+// Excludes all players here, including unknown/spectator/creative modes;
+// those are checked only by the PlayerRef loop.
+fn mob_beam_eligible(host:&dyn ServerHost,e:EntityRef,storm_id:u32,phase:u8)->bool{
+ e.kind(host).is_some_and(|k|k.id(host)!="minecraft:player")&&e.is_alive(host)==Some(true)&&storm_targetable(host,e,storm_id,phase)
+}
+fn visible_mob_beam(host:&dyn ServerHost,l:LevelRef,beams:&[(usize,logic::Beam)],p:[f64;3],scale:f64)->Option<(usize,logic::Beam)>{
+ beams.iter().copied().filter(|(_,b)|logic::tractor_contains(*b,p,scale)&&
+  l.clip(host,b.origin,p,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border))
+ .min_by(|(_,a),(_,b)|logic::distance_sq(a.origin,p).total_cmp(&logic::distance_sq(b.origin,p)))
+}
+fn pull_live_mob(host:&mut dyn ServerHost,l:LevelRef,e:EntityRef,p:[f64;3],beam:logic::Beam,absorb:[f64;3],now:u64)->bool{
+ let near=logic::distance_sq(p,beam.origin)<400.;
+ let v=if near{
+  let target=if l.clip(host,p,absorb,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border){absorb}else{beam.origin};
+  logic::pull_velocity(p,target,0.5)
+ }else{logic::mob_beam_center_velocity(beam,p,0.15+rnd01(e.id() as u64)*0.1)};
+ if v==[0.;3]||!v.iter().all(|n|n.is_finite())||!e.set_velocity(host,v){return false}
+ tractor_sickness::pulled_mob(host,e,now);true
+}
+// Bound late-stage broad scans to the normal six-tick cadence. Current
+// ray geometry, dimension, native ID+UUID, eligibility and LOS rechecked
+// before every intervening pull. Do not swallow or grow twice.
+fn tick_cached_mob_beam_pulls(host:&mut dyn ServerHost,l:LevelRef,storm:EntityRef,id:u32,stage:u8){
+ let contacts=lock(&STORMS).get(&id).map(|st|st.beam_contacts.clone()).unwrap_or_default();
+ if contacts.is_empty(){return}
+ let beams:Vec<_>=head_rays(id,stage).into_iter().enumerate().filter_map(|(i,ray)|ray.map(|r|(i,r.beam))).collect();
+ let phase=STAGE_PHASE[stage.min(16)as usize];
+ let now=*lock(&TICK_COUNTER);
+ let Some(pos)=storm.position(host)else{return};let absorb=[pos[0],pos[1]+34.,pos[2]];
+ let mut kept=Vec::with_capacity(contacts.len());
+ for (e,u) in contacts.into_iter().take(64){
+  if host.entity(e.id())!=Some(e)||e.uuid(host)!=Some(u)||e.level(host)!=Some(l)||!mob_beam_eligible(host,e,id,phase){continue}
+  let Some(p)=e.position(host)else{continue};let p=[p[0],p[1]+0.5,p[2]];
+  let Some((_,beam))=visible_mob_beam(host,l,&beams,p,head_model_scale(stage)as f64)else{continue};
+  if pull_live_mob(host,l,e,p,beam,absorb,now){kept.push((e,u));}
+ }
+ if let Some(st)=lock(&STORMS).get_mut(&id){st.beam_contacts=kept;}
 }
 
 // One clock per loaded target; NBT and entity tags provide restart-safe checkpoints.
@@ -9023,7 +9087,7 @@ fn try_altar_summon(host: &mut dyn ServerHost, level: LevelRef, dimension: &str,
     setup_boss_bar(host, &bar_id, 0, &bar_players);
     lock(&STORMS).insert(
         id,
-        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
     );
     lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
     sync_stage(host, id, 0, level);
@@ -9660,7 +9724,7 @@ fn detonate_bomb(host: &mut dyn ServerHost, level: LevelRef, c: [f64; 3], formid
                         st.final_torn = false;
                         st.recovery_ticks = logic::RECOVERY_TICKS;
                         st.shake=st.shake.max(45);
-                        st.last_target_pos = None; st.head_rays=[None;3];  st.head_ray_stage=255; st.head_roar=[0;3]; st.head_bite=[0;3];
+                        st.last_target_pos = None; st.head_rays=[None;3];st.beam_contacts.clear();st.head_ray_stage=255; st.head_roar=[0;3]; st.head_bite=[0;3];
                         st.target_id = None;
                         st.vx = 0.0; st.vy = 0.0; st.vz = 0.0;
                         Some(st.consumed)
@@ -9850,22 +9914,36 @@ fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef
     let margin=logic::tractor_query_margin(scale);
     let lower = std::array::from_fn(|i| anchor[i].min(end[i])-margin);
     let upper = std::array::from_fn(|i| anchor[i].max(end[i])+margin);
-    for e in level.entities_in(host,lower,upper).unwrap_or_default().into_iter().take(48) {
+    let mut candidates=level.entities_in(host,lower,upper).unwrap_or_default();
+    if !candidates.is_empty(){let n=candidates.len();candidates.rotate_left((now as usize/4)%n);}
+    let mut budget=48;
+    for e in candidates {
+        if budget==0{break}
         if e.id()==fragment.id() || player_ids.contains(&e.id()) { continue; }
         if e.kind(host).is_none_or(|k|logic::storm_ignores_mob(&k.id(host),6)){continue;}
         if e.tags(host).map(|t| t.iter().any(|x| matches!(x.as_str(),"wither_storm" | "ws_core" | "ws_minion" | "ws_symbiont" | "ws_cluster" | BOMB_TAG | "ws_infected"))).unwrap_or(true) { continue; }
         let Some(pos) = e.position(host) else { continue };
         let pp = [pos[0],pos[1]+0.5,pos[2]];
-        if !logic::tractor_contains_with_length(beam,pp,scale,FRAGMENT_BEAM_LEN)||
-            !level.clip(host,anchor,pp,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border){continue}
-        if let Some(item) = host.item_entity(e).and_then(|i| i.stack(host)) {
+        if !logic::tractor_contains_with_length(beam,pp,scale,FRAGMENT_BEAM_LEN){continue}
+        let item=host.item_entity(e).and_then(|i|i.stack(host));
+        if item.is_none()&&!mob_beam_eligible(host,e,fragment.id(),6){continue}
+        budget-=1;
+        if !level.clip(host,anchor,pp,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border){continue}
+        if let Some(item) = item {
             let name = item.item().id(host);
             // Progression items and explosives are never consumed by fragments.
             if name.starts_with("wither_storm:") || name.contains("tnt") { continue; }
             if logic::in_range(pp,anchor,2.5) { if e.discard(host) { bite = true; } }
             else { let _ = e.set_velocity(host,logic::pull_velocity(pp,anchor,0.5)); }
+        }else if mob_beam_eligible(host,e,fragment.id(),6){
+            if logic::in_range(pp,anchor,2.5)&&now%10==0{
+                let living=host.living(e);
+                if swallow_living(host,fragment,e,living){bite=true;}
+            }else{
+                let v=logic::mob_beam_center_velocity(beam,pp,0.2);
+                if v!=[0.;3]{let _=e.set_velocity(host,v);}
+            }
         }
-        // No non-player living target is affected by the fragment's beam.
     }
     // Small bounded block cluster at the ray impact, independent of the main storm's progression.
     if now % 20 == 0 && !hit.miss && !hit.world_border && lock(&CLUSTERS).len() < MAX_CLUSTER_DISPLAYS {
@@ -10094,7 +10172,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             vy: 0.0,
             vz: 0.0,
             target_id: None,
-            last_target_pos: None, head_rays: [None;3], head_ray_stage: 255,
+            last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255,
             stationary_ticks: 0, hole_open, hole_timer, hole_need,
             shot_cd: 20,
             head_injury: [0; 3],

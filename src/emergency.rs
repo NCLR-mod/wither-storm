@@ -34,7 +34,7 @@ fn apply_state(st:&mut ServerStorm,p:Plan,hp:f32){
     st.head_injury=[0;3];st.head_hits=[0;3];st.head_need=[0;3];
     st.head_atk_cd=[0;3];st.head_bite=[0;3];st.head_roar=[45,0,0];
     st.head_roar_cd=[260,360,440];st.next_roar=120;
-    st.head_rays=[None;3];st.head_ray_stage=255;st.last_target_pos=None;
+    st.head_rays=[None;3];st.beam_contacts.clear();st.head_ray_stage=255;st.last_target_pos=None;
     st.pickup_cd=[0;3];
 }
 // Failures of native health/attribute or ordinary checkpoint writes can be
@@ -202,7 +202,7 @@ mod tests{
             look_yaw:12.,look_pitch:3.,consumed:3510,tagged_consumed:3500,final_torn:false,dying:false,death_ticks:0,
             recovery_ticks:0,lethal_pending:false,core_id:None,hurt:8,core_hp:0.,head_roar:[4,5,6],next_roar:22,
             head_bite:[2,3,4],eat_anim:6,evolve_anim:0,vx:0.2,vy:-0.1,vz:0.4,target_id:Some(123),
-            last_target_pos:Some([1.,2.,3.]),head_rays:[None;3],head_ray_stage:8,stationary_ticks:55,
+            last_target_pos:Some([1.,2.,3.]),head_rays:[None;3],beam_contacts:Vec::new(),head_ray_stage:8,stationary_ticks:55,
             hole_open:false,hole_timer:0,hole_need:0,shot_cd:34,head_injury:[70,0,0],head_hits:[1,0,0],
             head_need:[2,3,3],head_atk_cd:[12,0,0],head_roar_cd:[1,2,3],pickup_cd:[5,6,7],shake:1,
         };

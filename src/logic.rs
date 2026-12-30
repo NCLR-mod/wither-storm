@@ -1604,10 +1604,30 @@ fn independent_head_aim_and_taper(){
  assert!(tractor_contains(ray,[8.,0.,170.],3.));assert!(!tractor_contains(ray,[8.,0.,190.],3.));
 }
 
-// Both main and fragment tractor-beam actor loops must come from actual
-// online PlayerRefs. Unknown mode/death cannot accidentally admit a target.
+// Player eligibility remains a separate native PlayerRef check; ordinary
+// mobs use the independent real-living-target and scanned-beam checks.
 pub fn beam_player_eligible(creative:Option<bool>,spectator:Option<bool>,alive:Option<bool>)->bool{
     creative==Some(false)&&spectator==Some(false)&&alive==Some(true)
+}
+/// CWSM 3.3: non-player mobs gravitate toward the tractor beam center,
+/// while players keep their own pull. Aim slightly up the actual scanned
+/// ray rather than locking the head onto a victim. Constants are a bounded
+/// NCLR adaptation of the author's published behavior.
+pub fn mob_beam_center_velocity(beam:Beam,p:[f64;3],speed:f64)->[f64;3]{
+ if !p.iter().all(|v|v.is_finite())||!beam.origin.iter().all(|v|v.is_finite())||
+    !beam.dir.iter().all(|v|v.is_finite())||!beam.length.is_finite()||beam.length<=0.||!speed.is_finite()||speed<=0.{return [0.;3]}
+ let along=(0..3).map(|i|(p[i]-beam.origin[i])*beam.dir[i]).sum::<f64>();
+ let toward=(along-6.).clamp(0.,beam.length);
+ let target=std::array::from_fn(|i|beam.origin[i]+beam.dir[i]*toward);
+ pull_velocity(p,target,speed.clamp(0.15,0.25))
+}
+#[test]fn mob_beam_centers_and_pulls_without_reorienting_scan(){
+ let b=Beam::toward([0.,40.,0.],[0.,0.,0.],60.).unwrap();
+ let v=mob_beam_center_velocity(b,[3.,10.,-2.],0.2);
+ assert!(v[0]<0.&&v[1]>0.&&v[2]>0.);assert!((distance_sq(v,[0.;3]).sqrt()-0.2).abs()<1e-8);
+ assert_eq!(b.dir,[0.,-1.,0.]);assert_eq!(mob_beam_center_velocity(b,[f64::NAN,0.,0.],0.2),[0.;3]);
+ let v=mob_beam_center_velocity(b,[0.,10.,0.],0.2);assert_eq!(v,[0.,0.2,0.]);
+ assert_eq!(mob_beam_center_velocity(b,b.origin,0.2),[0.;3]);
 }
 #[test]fn tractor_beam_player_eligibility_rejects_invalid_modes(){
     assert!(beam_player_eligible(Some(false),Some(false),Some(true)));

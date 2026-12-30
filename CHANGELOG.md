@@ -1,3 +1,7 @@
+## 1.64.59-preview
+
+- Correct the player-only interpretation of the reported bug. Original CWSM 3.3 author changelog explicitly describes non-player mobs moving towards the center of tractor beams. Real eligible living mobs in the current scanned, clipped, visible ray now pull inward in main and fragment storms; root cache bounded to 64 real entity UUIDs, revalidated each tick, growth only after confirmed swallow. No player-mode fallback, no automatic head target-lock, no effect density changes. Retain all recent infection/trait changes including villager trade memory.
+
 ## 1.64.58-preview — Sickened villager trade preservation
 - Original CWSM 2.2 author changelog describes conversion of villagers and zombie villagers with saved trades, gossip and trading experience. On a verified sickness death conversion capture only native merchant NBT (no UUID, equipment, inventory or brain); both variants use existing tagged villager template, persist the original trade snapshot in an entity-owned attachment and restore/verify it before clearing sickness. Ordinary villagers are unchanged; sickened villagers cannot open a merchant interaction. Legacy saves without a snapshot do not fabricate data. Actual iOS trade/cure and native conversion behavior pending.
 
