@@ -145,6 +145,7 @@ struct StormAnim {
 }
 static STORM_ANIM: LazyLock<Mutex<HashMap<u32, StormAnim>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static PARTICLE_KEYS: Mutex<Option<[ParticleKey; 4]>> = Mutex::new(None);
+static SMASH_FLAME: Mutex<Option<ParticleKey>> = Mutex::new(None);
 static BOMB_FX_KEYS: Mutex<Option<[ParticleKey; 3]>> = Mutex::new(None);
 /// 当前这一帧风暴模型使用的整体染色（受击闪红 / 成形紫光 / 崩解灼闪）。
 static DRAW_TINT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xFFFFFF);
@@ -3117,6 +3118,8 @@ struct SymbiontState {
     summon_left: u8,
     ambient_cd: u16,
     added_bar_players: u64,
+    // Transient only: a partially completed chain cancels on world reload.
+    smash: Option<(u128,String,logic::SymSmash)>,
 }
 
 impl SymbiontState {
@@ -3246,7 +3249,7 @@ fn spawn_symbiont(
         spell_cd: if rush { 60 + (seed % 60) as u16 } else { 100 + (seed % 120) as u16 },
         casting: 0, cast_left: 0, target_id: None, non_boss, rush,
         half_limit: !non_boss, bar_id, last_hp: max_hp,
-        summon_cd: 0, summon_left: 0, ambient_cd: 50 + (seed % 80) as u16, added_bar_players: 0,
+        summon_cd: 0, summon_left: 0, ambient_cd: 50 + (seed % 80) as u16, added_bar_players: 0, smash:None,
     };
     if let Some(e)=host.entity(sid){sym_save_checkpoint(host,e,&st);}
     lock(&SYMBIONTS).insert(sid, st);
@@ -3344,17 +3347,8 @@ fn cast_symbiont_spell(
             }
             play_sound(host, level, "minecraft:entity.arrow.shoot", eye, 2.0, 1.0);
         }
-        SPELL_SMASH => {
-            if flat < 16.0 {
-                let _ = boss.set_velocity(host, [(tpos[0]-bpos[0])/flat * 1.0, 0.55, (tpos[2]-bpos[2])/flat * 1.0]);
-                if let Some(t) = host.entity(tid) {
-                    let _ = t.hurt(host, "minecraft:explosion", 10.0, Some(boss), Some(boss));
-                    let _ = t.set_velocity(host, [(tpos[0]-bpos[0])/flat * 0.8, 0.45, (tpos[2]-bpos[2])/flat * 0.8]);
-                }
-                play_sound(host, level, "minecraft:entity.generic.explode", [bpos[0], bpos[1]+0.5, bpos[2]], 2.5, 0.8);
-                send_particles(host, level, 1, [bpos[0], bpos[1]+0.3, bpos[2]], [1.2, 0.5, 1.2], 0.35, 25);
-            }
-        }
+        // Smash is scheduled and resolved by tick_symbiont_one on landing.
+        SPELL_SMASH => {}
         SPELL_FIREBALLS => {
             for i in 0..3 {
                 let spread = (i as f64 - 1.0) * 0.8;
@@ -3494,6 +3488,37 @@ fn sym_enter_attacking(host: &mut dyn ServerHost, ent: EntityRef, level: LevelRe
     }
 }
 
+fn sym_smash_grounded(host:&dyn ServerHost,level:LevelRef,pos:[f64;3])->bool{
+ sym_ground_site(host,level,pos,2).is_some_and(|p|(p[1]-pos[1]).abs()<=0.18)
+}
+fn sym_launch_smash(host:&mut dyn ServerHost,boss:EntityRef,level:LevelRef,pos:[f64;3],target:[f64;3])->bool{
+ if !logic::in_range(pos,target,16.0)||!sym_smash_grounded(host,level,pos){return false}
+ let dx=target[0]-pos[0];let dz=target[2]-pos[2];let d=(dx*dx+dz*dz).sqrt().max(0.5);
+ let speed=(d/15.0).clamp(0.25,0.95);
+ boss.set_velocity(host,[dx/d*speed,0.62,dz/d*speed])
+}
+fn sym_smash_impact(host:&mut dyn ServerHost,level:LevelRef,boss:EntityRef,center:[f64;3],smash:&logic::SymSmash){
+ let radius=smash.radius();
+ play_sound(host,level,"minecraft:entity.generic.explode",[center[0],center[1]+0.3,center[2]],2.5,0.8);
+ send_particles(host,level,1,[center[0],center[1]+0.3,center[2]],[radius*0.45,0.35,radius*0.45],0.3,28);
+ if smash.second {
+  if let Some(key)=*lock(&SMASH_FLAME){
+   let opts=ParticleOptions::simple(key);
+   for i in 0..16 {let a=i as f64*std::f64::consts::TAU/16.;let p=[center[0]+radius*a.cos(),center[1]+0.2,center[2]+radius*a.sin()];
+    let _=level.send_particles(host,&opts,None,p,[0.18,0.15,0.18],0.08,2);
+   }
+  }
+ }
+ for p in level.online_players(host).unwrap_or_default(){
+  if !sym_player_eligible(host,p,level){continue}
+  let e=p.entity();let Some(pp)=e.position(host)else{continue};
+  if !logic::sym_smash_hits(center,pp,radius){continue}
+  let dx=pp[0]-center[0];let dz=pp[2]-center[2];let d=(dx*dx+dz*dz).sqrt().max(0.5);
+  if e.hurt(host,"minecraft:explosion",10.0,Some(boss),Some(boss))==Some(true){
+   let _=e.set_velocity(host,[dx/d*0.8,0.45,dz/d*0.8]);
+  }
+ }
+}
 fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
     let Some(ent) = host.entity(sid) else {
         let st = lock(&SYMBIONTS).remove(&sid);
@@ -3538,6 +3563,20 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
     }
 
     if st.stage == 0 {
+        // Keep a chain local to the actual boss UUID and dimension.
+        if let Some((uuid,dim,mut smash))=st.smash.take(){
+            if ent.uuid(host)==Some(uuid)&&level.dimension_id()==dim.as_str()&&ent.kind(host).is_some_and(|k|k.id(host)==SYMBIONT_TYPE){
+                let grounded=sym_smash_grounded(host,level,pos);
+                let mut keep=true;
+                match smash.tick(pos,grounded){
+                    logic::SmashStep::Wait=>{},
+                    logic::SmashStep::Impact=>{sym_smash_impact(host,level,ent,pos,&smash);keep=smash.remaining>0;},
+                    logic::SmashStep::Relaunch=>{keep=target.is_some_and(|(_,p)|sym_launch_smash(host,ent,level,pos,p));if keep{smash.begin_jump(pos);}},
+                    logic::SmashStep::Cancel=>keep=false,
+                }
+                if keep {st.smash=Some((uuid,dim,smash));}
+            }
+        }
         if st.spell_cd > 0 { st.spell_cd -= 1; }
         if st.casting != 0 {
             if st.cast_left > 0 { st.cast_left -= 1; }
@@ -3563,7 +3602,13 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
                 if st.target_id.is_none() {
                     st.spell_cd=20;
                 } else {
-                cast_symbiont_spell(host,level,sid,spell,st.target_id,logic::sym_second_phase(st.non_boss,hp,max_hp),st.non_boss,st.storm_id,now);
+                let second=logic::sym_second_phase(st.non_boss,hp,max_hp);
+                if spell==SPELL_SMASH {
+                    if let (Some(uuid),Some((_,p)))=(ent.uuid(host),target){
+                        if sym_launch_smash(host,ent,level,pos,p){st.smash=Some((uuid,level.dimension_id().to_string(),logic::SymSmash::new(pos,second)));}
+                    }
+                } else {cast_symbiont_spell(host,level,sid,spell,st.target_id,second,st.non_boss,st.storm_id,now);}
+
                 st.spells_used = st.spells_used.saturating_add(1).min(6);
                 // 原版 setAndCastSpell：施法后若血量已到半血以下，解除半血锁（非最终波 Boss 模式）。
                 if st.half_limit && hp <= max_hp * 0.5 {
@@ -3574,7 +3619,7 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
                 play_sound(host, level, "wither_storm:withered_symbiont_cast_spell", [pos[0], pos[1]+2.0, pos[2]], 2.5, 1.0);
                 }
             }
-        } else if st.spell_cd == 0 && target.is_some() {
+        } else if st.spell_cd == 0 && st.smash.is_none() && target.is_some() {
             let r = rnd64(now.wrapping_mul(3) ^ (sid as u64).wrapping_mul(0x9e37));
             let spell = match r % 10 { 0 => SPELL_FANGS, 1 => SPELL_SHULKER, 2 => SPELL_ARROWS, 3 => SPELL_SMASH, 4 => SPELL_FIREBALLS, 5 => SPELL_SKULLS, 6 => SPELL_PULL, 7 => SPELL_THROW, 8 => SPELL_BOMBING, _ => SPELL_PULSE };
             st.casting = spell;
@@ -3582,7 +3627,7 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
             play_sound(host, level, "wither_storm:withered_symbiont_prepare_spell", [pos[0], pos[1]+2.0, pos[2]], 2.5, 1.0);
         }
         // 六次法术后进入召唤/易伤循环
-        if logic::sym_should_transition(st.spells_used,st.casting) {
+        if st.smash.is_none() && logic::sym_should_transition(st.spells_used,st.casting) {
             if st.non_boss {
                 st.stage = 2; st.stage_ticks = 0;
                 st.half_limit = false;
@@ -3684,7 +3729,7 @@ fn adopt_symbionts(host: &mut dyn ServerHost, now: u64) {
                 spell_cd: 80 + (seed % 100) as u16, casting: 0, cast_left: 0, target_id: None,
                 non_boss, rush, half_limit: !non_boss && hp > SYMBIONT_HALF_HP + 0.01,
                 bar_id, last_hp: hp, summon_cd: 0, summon_left: 0,
-                ambient_cd: 80 + (seed % 80) as u16, added_bar_players: 0,
+                ambient_cd: 80 + (seed % 80) as u16, added_bar_players: 0, smash:None,
             };
             if let Some(c)=tags.iter().find_map(|t|t.strip_prefix(SYM_CHECKPOINT_TAG).and_then(logic::SymCheckpoint::decode)){
                 st.restore(c);
@@ -5369,6 +5414,7 @@ impl Hooks for WitherStormMod {
             .optional()
             .play_to_client_typed::<String>(PayloadId(SICKNESS_CHANNEL.to_owned()), handle_sickness);
         *lock(&SICKNESS_TOKEN) = Some(sick);
+        *lock(&SMASH_FLAME)=Some(r.particle_key("minecraft:flame"));
         *lock(&PARTICLE_KEYS) = Some([
             r.particle_key("minecraft:portal"),
             r.particle_key("minecraft:smoke"),

@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.47-preview"
-description = "凋零风暴 1.64.47-preview：还原凋零共生体随机尖牙、混乱箭矢与分阶段患病增援。"
+version = "1.64.48-preview"
+description = "凋零风暴 1.64.48-preview；共生体连续落地震地与第二阶段火焰冲击。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "15d6d85f6b22eb1e7ee3ef78a839af44701e2e277044ea44d46e6afd5070ad79cc2a831e948366991cf6a7c83a6ba822347f8781ef860504803f624a94fc4895"
+sha512 = "03cdce5f192fcedf3da3dce9415ccbfbfabb155eb7ee96bb8e861c55f055cdc5adc673d2e91d504ce7a8a43f3fd68756b29fd622889e40f6059dae39961d40a4"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

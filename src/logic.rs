@@ -29,6 +29,70 @@ impl SymCheckpoint {
 pub fn sym_should_transition(spells_used: u8, casting: u8) -> bool {
     spells_used >= 6 && casting == 0
 }
+/// Bounded landing-driven smash chain. A failed jump or unloaded floor
+/// cannot cause remote damage. Timings/radii are NCLR adaptations.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SymSmash {
+ pub remaining:u8, pub age:u8, pub airborne:bool, pub previous_y:f64,
+ pub start:[f64;3], pub second:bool, pub rest:u8,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SmashStep { Wait, Impact, Relaunch, Cancel }
+impl SymSmash {
+ pub fn new(start:[f64;3],second:bool)->Self {
+  Self{remaining:if second{3}else{2},age:0,airborne:false,previous_y:start[1],start,second,rest:0}
+ }
+ pub fn begin_jump(&mut self,pos:[f64;3]){
+  self.age=0;self.airborne=false;self.previous_y=pos[1];self.start=pos;self.rest=0;
+ }
+ pub fn tick(&mut self,pos:[f64;3],grounded:bool)->SmashStep{
+  if self.remaining==0||pos.iter().any(|v|!v.is_finite()){return SmashStep::Cancel}
+  if self.rest>0 {self.rest-=1;return if self.rest==0{SmashStep::Relaunch}else{SmashStep::Wait}}
+  self.age=self.age.saturating_add(1);
+  let descending=pos[1]<=self.previous_y+0.015;
+  self.previous_y=pos[1];
+  if !grounded&&pos[1]>self.start[1]+0.16 {self.airborne=true;}
+  if self.age>42||!in_range(self.start,pos,24.0){return SmashStep::Cancel}
+  if self.age>=4&&self.airborne&&grounded&&descending {
+   self.remaining-=1;
+   self.rest=if self.remaining>0{12}else{0};
+   return SmashStep::Impact
+  }
+  SmashStep::Wait
+ }
+ pub fn radius(&self)->f64{if self.second{6.0}else{4.0}}
+}
+pub fn sym_smash_hits(center:[f64;3],p:[f64;3],radius:f64)->bool{
+ center.iter().chain(p.iter()).all(|v|v.is_finite()) && (p[1]-center[1]).abs()<=2.5 &&
+ (p[0]-center[0]).powi(2)+(p[2]-center[2]).powi(2)<=radius*radius
+}
+#[test]
+fn sym_smash_requires_landing_and_counts_once(){
+ let mut s=SymSmash::new([0.,60.,0.],true);
+ for _ in 0..3{assert_eq!(s.tick([0.,61.,0.],false),SmashStep::Wait);}
+ assert_eq!(s.tick([3.,60.,0.],true),SmashStep::Impact); assert_eq!(s.remaining,2);
+ for _ in 0..11{assert_eq!(s.tick([3.,60.,0.],true),SmashStep::Wait);}
+ assert_eq!(s.tick([3.,60.,0.],true),SmashStep::Relaunch);
+ s.begin_jump([3.,60.,0.]);for _ in 0..42{assert_eq!(s.tick([3.,60.,0.],true),SmashStep::Wait);}
+ assert_eq!(s.tick([3.,60.,0.],true),SmashStep::Cancel);
+ assert!(sym_smash_hits([0.;3],[5.,2.,0.],6.));
+ assert!(!sym_smash_hits([0.;3],[5.,2.,0.],4.));
+ assert!(!sym_smash_hits([0.;3],[0.,4.,0.],6.));
+ assert!(!sym_smash_hits([0.;3],[f64::NAN,0.,0.],6.));
+}
+#[test]
+fn sym_smash_early_chain_finishes_and_teleport_cancels(){
+ let mut s=SymSmash::new([0.,60.,0.],false);
+ assert_eq!(s.radius(),4.0);
+ for n in 0..2 {
+  for _ in 0..3{assert_eq!(s.tick([0.,61.,0.],false),SmashStep::Wait);}
+  assert_eq!(s.tick([0.,60.,0.],true),SmashStep::Impact);
+  assert_eq!(s.remaining,1-n);
+  if n==0{for _ in 0..11{assert_eq!(s.tick([0.,60.,0.],true),SmashStep::Wait);}assert_eq!(s.tick([0.,60.,0.],true),SmashStep::Relaunch);s.begin_jump([0.,60.,0.]);}
+ }
+ assert_eq!(s.tick([0.,60.,0.],true),SmashStep::Cancel);
+ let mut s=SymSmash::new([0.;3],true);assert_eq!(s.tick([30.,0.,0.],true),SmashStep::Cancel);
+}
 /// The public 3.5 changelog specifies separate weighted phase pools,
 /// but not exact values. These are bounded NCLR adaptation weights.
 pub fn sym_second_phase(non_boss:bool,hp:f32,max:f32)->bool{
