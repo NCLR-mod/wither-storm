@@ -138,6 +138,7 @@ pub(crate) fn hit(event:&LivingDamagePostEvent<'_>) {
 }
 pub(crate) fn flush(host:&mut dyn ServerHost,now:u64) {
     flush_arrows(host,now);
+    flush_alerts(host,now);
     let hits=std::mem::take(&mut *lock(&HITS));
     for (id,t,arrow) in hits {
         if now>t.expires {continue}
@@ -233,7 +234,7 @@ pub(crate) fn finish(host: &mut dyn ServerHost, event: &LivingDeathPostEvent<'_>
         play_sound(host,level,"wither_storm:mob_infected",c.pos,1.2,0.9);
     }
 }
-pub(crate) fn reset() { lock(&PENDING).clear();lock(&TARGETS).clear();lock(&HITS).clear();lock(&ARROWS).clear();lock(&ARROW_CONTACTS).clear();lock(&ARROW_HITS).clear(); }
+pub(crate) fn reset() { lock(&PENDING).clear();lock(&TARGETS).clear();lock(&HITS).clear();lock(&ARROWS).clear();lock(&ARROW_CONTACTS).clear();lock(&ARROW_HITS).clear();lock(&ALERTS).clear(); }
 
 #[cfg(test)]
 mod tests {
@@ -401,4 +402,107 @@ fn flush_arrows(host:&mut dyn ServerHost,now:u64){
  let c=ArrowContact{shot,victim:3,victim_uuid:7,at_tick:105};
  assert!(arrow_hit_matches(&c,3,8,3.,"minecraft:arrow",105));
  for (v,a,d,k,t) in [(4,8,3.,"minecraft:arrow",105),(3,5,3.,"minecraft:arrow",105),(3,8,0.,"minecraft:arrow",105),(3,8,3.,"minecraft:mob_attack",105),(3,8,3.,"minecraft:arrow",107)]{assert!(!arrow_hit_matches(&c,v,a,d,k,t));}
+}
+
+// CWSM 3.5 restores alerting between sickened zombies, wolves and bees.
+// Exact upstream range is not published; use a bounded local 16-block
+// radius and 32-block pursuit limit for the NCLR adaptation. Do not alert
+// ordinary animals, unrelated species, or scripted bowels/boss helpers.
+const ALERT_RADIUS:f64=16.;
+const ALERT_PURSUIT:f64=32.;
+const ALERT_LIMIT:usize=32;
+const ALERT_TTL:u64=8;
+#[derive(Clone,Debug)]
+struct Alert {
+    source:u32, source_uuid:u128, target:u32, target_uuid:u128,
+    kind:String, dim:String, at:u64,
+}
+static ALERTS:LazyLock<Mutex<Vec<Alert>>>=LazyLock::new(||Mutex::new(Vec::new()));
+fn alert_kind(kind:&str)->bool {
+    matches!(kind,"minecraft:zombie"|"minecraft:wolf"|"minecraft:bee")
+}
+fn alert_peer(source:&str,kind:&str,tags:&[String])->bool {
+    alert_kind(source)&&source==kind&&field(tags)
+}
+fn alert_distance(source:[f64;3],peer:[f64;3],target:[f64;3])->bool {
+    logic::in_range(source,peer,ALERT_RADIUS)&&logic::in_range(peer,target,ALERT_PURSUIT)
+}
+fn alert_fresh(a:&Alert,now:u64)->bool{
+    now>=a.at&&now-a.at<=ALERT_TTL
+}
+// Called only after the existing bounded field scan confirms its actual
+// native target, with a writable host for the real UUIDs. Recipients do
+// not rebroadcast during flush; there is no recursive target hook.
+pub(crate) fn queue_alert(host:&mut dyn ServerHost,mob:MobRef,target:EntityRef){
+    let source=mob.entity();
+    if source.id()==target.id()||!mob.target(host).is_some_and(|t|t.entity()==target){return}
+    let Some(kind)=source.kind(host).map(|k|k.id(host)).filter(|k|alert_kind(k))else{return};
+    if !ordinary_target(host,target)||target.is_alive(host)!=Some(true){return}
+    let (Some(source_uuid),Some(target_uuid),Some(level))=(source.uuid(host),target.uuid(host),source.level(host))else{return};
+    if target.level(host)!=Some(level){return}
+    let now=*lock(&TICK_COUNTER);
+    let mut q=lock(&ALERTS);
+    q.retain(|a|alert_fresh(a,now));
+    if let Some(a)=q.iter_mut().find(|a|a.source==source.id()){
+        *a=Alert{source:source.id(),source_uuid,target:target.id(),target_uuid,kind,dim:level.dimension_id().to_string(),at:now};
+    }else if q.len()<ALERT_LIMIT{
+        q.push(Alert{source:source.id(),source_uuid,target:target.id(),target_uuid,kind,dim:level.dimension_id().to_string(),at:now});
+    }
+}
+fn flush_alerts(host:&mut dyn ServerHost,now:u64){
+    let batch:Vec<_>={
+        let mut q=lock(&ALERTS);
+        q.retain(|a|alert_fresh(a,now));
+        let n=q.len().min(4);q.drain(..n).collect()
+    };
+    if batch.is_empty(){return}
+    let players=host.players().server_players().to_vec();
+    for a in batch{
+        let (Some(src),Some(target))=(host.entity(a.source),host.entity(a.target))else{continue};
+        if src.uuid(host)!=Some(a.source_uuid)||target.uuid(host)!=Some(a.target_uuid)||
+            src.is_alive(host)!=Some(true)||target.is_alive(host)!=Some(true)||
+            !src.kind(host).zip(src.tags(host)).is_some_and(|(k,t)|alert_peer(&a.kind,&k.id(host),&t))||
+            !ordinary_target(host,target){continue}
+        let (Some(level),Some(sp),Some(tp),Some(sm),Some(tl))=(src.level(host),src.position(host),target.position(host),host.mob(src),host.living(target))else{continue};
+        if level.dimension_id()!=a.dim||target.level(host)!=Some(level)||sm.target(host)!=Some(tl){continue}
+        if players.iter().any(|p|p.entity()==target&&(p.is_creative(host).unwrap_or(true)||p.is_spectator(host).unwrap_or(true)))||
+            tl.is_tamed(host).unwrap_or(false){continue}
+        let Some(mut peers)=level.entities_in(host,sp.map(|v|v-ALERT_RADIUS),sp.map(|v|v+ALERT_RADIUS))else{continue};
+        // Rotate the bounded sample to avoid permanently preferring the
+        // same entities in a very dense infection. Four queries/tick max.
+        let n=peers.len();if n==0{continue}
+        peers.rotate_left((now.wrapping_add(a.source as u64)%n as u64) as usize);
+        let mut recruited=0;
+        for peer in peers.into_iter().take(64){
+            if recruited>=8{break}
+            if peer==src||peer==target||peer.is_alive(host)!=Some(true)||peer.level(host)!=Some(level){continue}
+            let Some(pos)=peer.position(host)else{continue};
+            if !alert_distance(sp,pos,tp)||!peer.kind(host).zip(peer.tags(host)).is_some_and(|(k,t)|alert_peer(&a.kind,&k.id(host),&t)){continue}
+            let Some(m)=host.mob(peer)else{continue};
+            // Never interrupt another living target (nor forced/scripted AI).
+            if m.target(host).is_some_and(|t|t.entity().is_alive(host)==Some(true)){continue}
+            let _=m.set_target(host,Some(tl));
+            if m.target(host)!=Some(tl){continue}
+            track(host,peer,Some(target),now);
+            if !logic::in_range(pos,tp,2.5){let _=m.move_to(host,tp,1.0);}
+            recruited+=1;
+        }
+    }
+}
+#[test]
+fn original_sickened_alert_is_same_species_and_bounded(){
+    let tags=vec![SICKENED_TAG.to_string()];
+    for k in ["minecraft:zombie","minecraft:wolf","minecraft:bee"]{
+        assert!(alert_peer(k,k,&tags));
+        assert!(!alert_peer(k,k,&[]));
+        assert!(!alert_peer(k,"minecraft:skeleton",&tags));
+        let mut boss=tags.clone();boss.push("ws_core_mob".into());
+        assert!(!alert_peer(k,k,&boss));
+    }
+    assert!(!alert_kind("minecraft:skeleton"));
+    assert!(alert_distance([0.,0.,0.],[16.,0.,0.],[48.,0.,0.]));
+    assert!(!alert_distance([0.,0.,0.],[17.,0.,0.],[0.,0.,0.]));
+    assert!(!alert_distance([0.,0.,0.],[16.,0.,0.],[49.,0.,0.]));
+    let a=Alert{source:1,source_uuid:2,target:3,target_uuid:4,kind:"minecraft:bee".into(),dim:"minecraft:overworld".into(),at:10};
+    assert!(alert_fresh(&a,18));assert!(!alert_fresh(&a,19));assert!(!alert_fresh(&a,9));
 }

@@ -8037,6 +8037,7 @@ fn tick_sickness(host:&mut dyn ServerHost,now:u64){
                     if field_mob {sickened::track(host,e,target.map(|(t,_)|t),now);}
                     if let Some((target,pp))=target{
                         if let Some(tl)=host.living(target){let _=mob.set_target(host,Some(tl));}
+                        if field_mob{sickened::queue_alert(host,mob,target);}
                         if logic::in_range(pos,pp,2.5){sickened::attack(host,level,e,target,pos,pp);}
                         else{let _=mob.move_to(host,pp,1.0);}
                     }else{let _=mob.set_target(host,None);}
