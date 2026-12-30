@@ -110,6 +110,24 @@ impl Local{
 static LOCAL:LazyLock<Mutex<Local>>=LazyLock::new(||Mutex::new(Local::default()));
 pub(crate) fn client_reset(){*lock(&LOCAL)=Local::default();}
 pub(crate) fn server_reset(){lock(&SENT_DIMS).clear();}
+// The original ring is hundreds of blocks wide: the camera can be inside a
+// ring while the root itself is not in the client's entity tracking set.
+// Reuse the already authoritative dimension-scoped position snapshot, with
+// no new network packets and no fake root entities.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub(crate) struct RingRoot{pub id:u32,pub uuid:u128,pub stage:u8,pub pos:[f64;3]}
+const RING_FALLBACK_RANGE:f64=1024.;
+fn ring_roots_at(local:&Local,dim:&str,now:u64,camera:[f64;3])->Vec<RingRoot>{
+ if !valid_pos(camera){return Vec::new()}
+ let Some((s,seen))=local.latest.as_ref()else{return Vec::new()};
+ if s.dim!=dim||now<*seen||now-*seen>STALE_AFTER{return Vec::new()}
+ s.roots.iter().filter(|r| !r.dying&&r.stage<STAGE_COUNT&&super::STAGE_PHASE[r.stage as usize]>=4&&
+   distance(r.pos,camera)<=RING_FALLBACK_RANGE)
+   .map(|r|RingRoot{id:r.id,uuid:r.uuid,stage:r.stage,pos:r.pos}).collect()
+}
+pub(crate) fn ring_roots(dim:&str,now:u64,camera:[f64;3])->Vec<RingRoot>{
+ ring_roots_at(&lock(&LOCAL),dim,now,camera)
+}
 pub(crate) fn needs_camera(now:u64)->bool{
  lock(&LOCAL).latest.as_ref().is_some_and(|(s,t)|!s.roots.is_empty()&&now.saturating_sub(*t)<=STALE_AFTER)
 }
@@ -228,6 +246,21 @@ pub(crate) fn tint_cloud(color:[f32;4],strength:f32)->[f32;4]{
   assert_eq!(l.authority("minecraft:overworld",47,[0.,60.,0.]),Some(0.));
   assert!(l.accept(Snapshot{dim:"minecraft:overworld".into(),seq:21,roots:vec![]},48));
   assert_eq!(l.authority("minecraft:overworld",48,[0.,60.,0.]),Some(0.));
+ }
+ #[test]fn ring_snapshots_survive_tracking_loss_but_not_stale_clear_or_dimension(){
+  let mut l=Local::default();let a=root(4,15,2_125_000,220.);let b=root(7,0,0,20.);
+  let s=Snapshot{dim:"minecraft:overworld".into(),seq:20,roots:vec![a,b]};
+  assert!(l.accept(s,1));
+  let rings=ring_roots_at(&l,"minecraft:overworld",2,[0.,60.,0.]);
+  assert_eq!(rings,vec![RingRoot{id:a.id,uuid:a.uuid,stage:a.stage,pos:a.pos}]);
+  assert!(ring_roots_at(&l,"minecraft:the_nether",2,[0.,60.,0.]).is_empty());
+  assert!(ring_roots_at(&l,"minecraft:overworld",47,[0.,60.,0.]).is_empty());
+  assert!(ring_roots_at(&l,"minecraft:overworld",2,[2000.,60.,0.]).is_empty());
+  assert!(l.accept(Snapshot{dim:"minecraft:overworld".into(),seq:21,roots:vec![]},5));
+  assert!(ring_roots_at(&l,"minecraft:overworld",6,[0.,60.,0.]).is_empty());
+  let mut dying=a;dying.dying=true;
+  assert!(l.accept(Snapshot{dim:"minecraft:overworld".into(),seq:22,roots:vec![dying]},7));
+  assert!(ring_roots_at(&l,"minecraft:overworld",8,[0.,60.,0.]).is_empty());
  }
  #[test]fn dimension_change_immediately_resets_visual_blend(){
   let mut l=Local::default();l.enter("minecraft:overworld");for _ in 0..100{l.blend.step(MAX_BLEND);}assert!(l.blend.current>0.8);

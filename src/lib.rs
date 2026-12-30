@@ -1499,14 +1499,37 @@ fn submit_world_debris_rings(host: &dyn ClientHost, view: &WorldRenderView, draw
         (24, 240.0, 200.0, 0.0, 40.0, 0.002, true, 6),
         (24, 250.0, 210.0, -30.0, -20.0, 0.001, true, 6),
     ];
-    let storms: Vec<(u32, u8, f32)> = lock(&CLIENT_STORMS).iter().map(|(id, st)| (*id, st.stage, if st.flags & 2 != 0 { logic::collapse_pose(st.collapse_tick).2 } else { 1.0 })).collect();
-    if storms.is_empty() { return; }
+    let states: Vec<(u32, u8, f32)> = lock(&CLIENT_STORMS).iter().map(|(id, st)| (*id, st.stage, if st.flags & 2 != 0 { logic::collapse_pose(st.collapse_tick).2 } else { 1.0 })).collect();
     let camera = view.camera;
+    let now=CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
+    if states.is_empty()&&!ambience::needs_camera(now){return}
+    let dim=host.camera().map(|c|c.dimension);
+    let roots=dim.as_deref().map(|d|ambience::ring_roots(d,now,camera)).unwrap_or_default();
+    let mut drawn=std::collections::HashSet::new();
+    let mut storms:Vec<([f64;3],u8,f32)>=Vec::new();
+    for (sid,stage,opacity) in states{
+        let Some(ent)=host.entity(sid)else{continue};
+        if ent.kind(host).is_none_or(|k|k.id(host)!="wither_storm:wither_storm"){continue}
+        if dim.as_deref().is_some_and(|d|ent.level(host).is_none_or(|l|l.dimension_id()!=d)){continue}
+        if roots.iter().any(|r|r.id==sid&&ent.known_uuid(host).is_some_and(|u|u!=r.uuid)){continue}
+        let Some(pos)=ent.position(host).filter(|p|p.iter().all(|v|v.is_finite()))else{continue};
+        drawn.insert(sid);storms.push((pos,stage,opacity));
+    }
+    // If tracking has dropped the body, the existing authenticated snapshot
+    // still gives us its real root position. Never duplicate a live ring or
+    // draw a snapshot over a reused ID with a different entity identity.
+    for root in roots{
+        if drawn.contains(&root.id){continue}
+        let pos=if let Some(ent)=host.entity(root.id){
+            if ent.kind(host).is_none_or(|k|k.id(host)!="wither_storm:wither_storm")||ent.known_uuid(host)!=Some(root.uuid){continue}
+            ent.position(host).filter(|p|p.iter().all(|v|v.is_finite())).unwrap_or(root.pos)
+        }else{root.pos};
+        storms.push((pos,root.stage,1.));
+    }
+    if storms.is_empty(){return}
     let tick = view.game_time as f64 + view.partial_tick as f64;
-    for (sid, stage, opacity) in storms {
+    for (pos, stage, opacity) in storms {
         if opacity < 0.01 { continue; }
-        let Some(ent) = host.entity(sid) else { continue };
-        let Some(pos) = ent.position(host) else { continue };
         let phase = STAGE_PHASE[stage.min(16) as usize];
         if phase < 4 { continue; }
         let dx = camera[0] - pos[0];
