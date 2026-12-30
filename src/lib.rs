@@ -9,6 +9,7 @@
 
 mod logic;
 mod ambience;
+mod beacon_visual;
 mod sickened;
 mod emergency;
 mod tractor_sickness;
@@ -5350,7 +5351,7 @@ fn linked_main(s:BeaconNode,nodes:&[(BeaconNode,u8)])->Option<BeaconNode>{
   .min_by(|(a,ad),(b,bd)|ad.total_cmp(bd).then(a.pos.cmp(&b.pos))).map(|(b,_)|b)
 }
 fn tick_withered_beacons(host:&mut dyn ServerHost,now:u64){
- if now%80!=0||lock(&BEACON_NODES).is_empty(){return}
+ if now%80!=0{return}
  let nodes=beacon_nodes(host,now);
  // At most one support of each actual platform color for each root. Nearest
  // valid link wins deterministically. The sector extends for all online
@@ -5362,6 +5363,8 @@ fn tick_withered_beacons(host:&mut dyn ServerHost,now:u64){
    if supports.get(&k).is_none_or(|(old,_,dist)|d<*dist||d==*dist&&s.pos<old.pos){supports.insert(k,(s,main,d));}
   }
  }
+ beacon_visual::sync(host,now,&nodes,&supports);
+ if nodes.is_empty(){return}
  let players=host.players().server_players();
  let (regen,resist,strength,absorb,speed)=(host.effect_key("minecraft:regeneration"),host.effect_key("minecraft:resistance"),host.effect_key("minecraft:strength"),host.effect_key("minecraft:absorption"),host.effect_key("minecraft:speed"));
  for p in players{
@@ -5514,6 +5517,7 @@ impl Hooks for WitherStormMod {
 
     fn server_stopping(&self, host: &mut dyn ServerHost, _event: &mut ServerStoppingEvent) {
         ambience::server_reset();
+        beacon_visual::server_reset();
         beacon_ritual::clear(host);
         lock(&BEACON_NODES).clear();
         sickened::reset();
@@ -5565,12 +5569,14 @@ impl Hooks for WitherStormMod {
         lock(&CLIENT_CLUSTER_SHAPES).clear();
         lock(&STORM_ANIM).clear();
         ambience::client_reset();
+        beacon_visual::client_reset();
         *lock(&SHAKE_CLIENT) = (0, 0, 0.0);
         CLIENT_SICKNESS.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn client_level_unload(&self,_host:&mut dyn ClientHost,_event:&mut ClientLevelUnloadEvent<'_>){
         ambience::client_reset();
+        beacon_visual::client_reset();
         lock(&CLIENT_STORMS).clear();
         lock(&CLIENT_CLUSTER_SHAPES).clear();
         lock(&STORM_ANIM).clear();
@@ -5581,6 +5587,7 @@ impl Hooks for WitherStormMod {
     fn client_setup(&self,host:&mut dyn ClientHost,_event:&mut ClientSetupEvent){resolve_ring_pipeline(host);}
     fn client_resources_reloaded(&self,host:&mut dyn ClientHost,_event:&mut ClientResourcesReloadedEvent){resolve_ring_pipeline(host);}
     fn submit_custom_geometry(&self, host: &dyn ClientHost, event: &mut SubmitCustomGeometryEvent<'_>) {
+        beacon_visual::render(host, &event.view, event.draw);
         submit_world_debris_rings(host, &event.view, event.draw);
         submit_world_tractor_beams(host, &event.view, event.draw);
     }
@@ -5614,6 +5621,7 @@ impl Hooks for WitherStormMod {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         { let mut d = lock(&DIAG); d.reg_start = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed); }
         ambience::register(r);
+        beacon_visual::register(r);
         let token = r
             .payload_handlers()
             .registrar("1")
