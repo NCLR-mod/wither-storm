@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.54-preview"
-description = "凋零风暴 1.64.54-preview：还原感染骷髅25%凋零箭判定与真实命中效果。"
+version = "1.64.55-preview"
+description = "凋零风暴 1.64.55-preview：还原感染骷髅25%凋零箭判定与真实命中效果。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "af77e8de4a6c2d6d6fa4304972d09f9b9f1849da7d8f3310fa5c4ff8d01546b101a60512e053092550bc3562ad2118ca2acb40c47d74a66dd7a1991e9085d112"
+sha512 = "48daace48766fb4fb70e8fc608333aa366ecbd01f6eae5410c5679cf49a9bdd588f74baf698076646b7abc9823cd1e22357cfa2e3c394754d0673033ce9ec4f0"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

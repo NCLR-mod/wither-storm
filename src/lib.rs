@@ -3606,6 +3606,7 @@ fn sym_summon_adds(host: &mut dyn ServerHost, level: LevelRef, sid: u32, storm_i
     nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
     if let Some(eid) = host.summon(&dim, kind, sp, nbt) {
         if let Some(ent) = host.entity(eid) {
+            sickened::refresh_spawned_environment(host,ent);
             if let Some(l) = host.living(ent) {
                 let _ = l.set_attribute_base(host, "minecraft:max_health", 24.0);
                 let _ = l.set_health(host, 24.0);
@@ -4059,6 +4060,7 @@ fn spawn_core_wave_mob(host: &mut dyn ServerHost, level: LevelRef, core_pos: [f6
     nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
     if let Some(eid) = host.summon(&dim, kind, sp, nbt) {
         if let Some(ent) = host.entity(eid) {
+            sickened::refresh_spawned_environment(host,ent);
             if let Some(l) = host.living(ent) {
                 let base = if kind.ends_with("spider") { 16.0 } else if kind.ends_with("creeper") { 20.0 } else { 20.0 };
                 let hp = base + bonus;
@@ -6102,7 +6104,12 @@ impl Hooks for WitherStormMod {
         Flow::Continue
     }
 
-    fn living_incoming_damage(&self,_level:&mut dyn LevelRandomHost,event:&mut LivingIncomingDamageEvent<'_>)->Flow{
+    fn entity_join_level(&self,host:&mut dyn ServerHost,event:&mut EntityJoinLevelEvent<'_>)->Flow{
+        if let Some(e)=host.entity(event.entity){sickened::refresh_spawned_environment(host,e);}
+        Flow::Continue
+    }
+    fn living_incoming_damage(&self,level:&mut dyn LevelRandomHost,event:&mut LivingIncomingDamageEvent<'_>)->Flow{
+        if sickened::environment_blocks(level,event.entity,event.kind,event.source.damage_type){return Flow::Cancel}
         let id=event.entity as u32;
         if event.kind==FLIGHT_CLUSTER_TYPE{return Flow::Cancel;}
         if event.kind==CORE_DEFENDER_PART_TYPE{
@@ -7971,6 +7978,7 @@ fn cure_mob_sickness(host:&mut dyn ServerHost,e:EntityRef,tags:&[String]){
     let mut state=mob_sickness(tags).unwrap_or_else(||logic::Sickness::new(base)); state.cure();
     if !save_mob_sickness(host,e,tags,state){return}
     tractor_sickness::forget(host,e);
+    sickened::clear_environment(host,e);
     let _=l.set_attribute_base(host,"minecraft:max_health",state.base);
     for t in tags.iter().filter(|t|t.starts_with("ws_mx_")||matches!(t.as_str(),"ws_infected"|SICKENED_TAG)){let _=e.remove_tag(host,t);}
     if let Some(mob)=host.mob(e){let _=mob.set_target(host,None);}
@@ -8023,6 +8031,7 @@ fn tick_sickness(host:&mut dyn ServerHost,now:u64){
             let (Some(l),Some(pos),Some(kind),Some(tags))=(host.living(e),e.position(host),e.kind(host),e.tags(host))else{continue};
             let kind_id=kind.id(host);
             sickened::clear_obsolete_wither_target(host,e,&kind_id,&tags);
+            sickened::refresh_environment(host,e,&kind_id,&tags);
             if tags.iter().any(|t|t==SICKENED_TAG){
                 if let Some(glow)=host.effect_key("minecraft:glowing"){let _=l.add_effect(host,&ActiveEffect::new(glow,120,0,false,false,false));}
                 if let Some(mob)=host.mob(e){

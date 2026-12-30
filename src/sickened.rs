@@ -36,6 +36,85 @@ fn special(tags: &[String]) -> bool {
 }
 fn sickened(tags: &[String]) -> bool { tags.iter().any(|t| t == SICKENED_TAG) }
 pub(crate) fn field(tags: &[String]) -> bool { sickened(tags) && !special(tags) }
+// CWSM 3.5: the source's undead sickened variants cannot drown, and
+// sickened bees and cats do not take fall damage. Do not grant immunity to
+// ordinary mobs, incubating sickness, combat damage, or unrelated magic.
+// The actual victim is borrowed out of the level during WASM damage hooks,
+// so use its real level-owned attachment rather than trusting network IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EnvironmentPermit { uuid: u128, variant: u8 }
+fn vulnerable_variant(kind: &str) -> Option<u8> {
+    match kind {
+        "minecraft:zombie" => Some(1),
+        "minecraft:skeleton" => Some(2),
+        "minecraft:phantom" => Some(3),
+        "minecraft:bee" => Some(4),
+        "minecraft:cat" => Some(5),
+        _ => None,
+    }
+}
+fn protected_environment(variant: u8, damage: &str) -> bool {
+    match variant {
+        1..=3 => damage == "minecraft:drown",
+        4|5 => damage == "minecraft:fall",
+        _ => false,
+    }
+}
+fn encode_permit(p: &EnvironmentPermit) -> Result<Compound, AttachmentError> {
+    Ok(Compound::from([
+        ("uuid".into(), Tag::String(format!("{:032x}", p.uuid).as_str().into())),
+        ("variant".into(), Tag::Byte(p.variant as i8)),
+    ]))
+}
+fn decode_permit(tag: &Compound) -> Result<EnvironmentPermit, AttachmentError> {
+    let uuid = match tag.get(&"uuid".into()) {
+        Some(Tag::String(s)) => u128::from_str_radix(&s.to_string_lossy(), 16).ok().filter(|u| *u != 0),
+        _ => None,
+    }.ok_or(AttachmentError::Decode)?;
+    let variant = match tag.get(&"variant".into()) {
+        Some(Tag::Byte(v)) if (1..=5).contains(v) => *v as u8,
+        _ => return Err(AttachmentError::Decode),
+    };
+    Ok(EnvironmentPermit { uuid, variant })
+}
+static ENVIRONMENT: AttachmentType<EnvironmentPermit> = AttachmentType {
+    namespace: "wither_storm", name: "sickened_environment_v1",
+    default: || EnvironmentPermit { uuid: 0, variant: 0 },
+    codec: Some(AttachmentCodec { encode: encode_permit, decode: decode_permit }),
+    copy_on_death: false, sync: false,
+};
+pub(crate) fn refresh_environment(host: &mut dyn ServerHost, e: EntityRef, kind: &str, tags: &[String]) {
+    let Some(variant) = vulnerable_variant(kind) else { return };
+    let holder = Holder::Entity(e.id());
+    let existing = ENVIRONMENT.get_existing(host, holder).ok().flatten();
+    if !sickened(tags) {
+        if existing.is_some() { let _ = ENVIRONMENT.remove(host, holder); }
+        return;
+    }
+    let Some(uuid) = e.known_uuid(host).filter(|u| *u != 0) else { return };
+    let permit = EnvironmentPermit { uuid, variant };
+    if existing != Some(permit) { let _ = ENVIRONMENT.set(host, holder, permit); }
+}
+pub(crate) fn refresh_spawned_environment(host: &mut dyn ServerHost, e: EntityRef) {
+    let Some(kind) = e.kind(host).map(|k| k.id(host)) else { return };
+    if vulnerable_variant(&kind).is_none() { return; }
+    if let Some(tags) = e.tags(host) { refresh_environment(host, e, &kind, &tags); }
+}
+pub(crate) fn clear_environment(host: &mut dyn ServerHost, e: EntityRef) {
+    let holder = Holder::Entity(e.id());
+    if ENVIRONMENT.get_existing(host, holder).ok().flatten().is_some() {
+        let _ = ENVIRONMENT.remove(host, holder);
+    }
+}
+pub(crate) fn environment_blocks(host: &mut dyn LevelRandomHost, id: i32, kind: &str, damage: &str) -> bool {
+    if id <= 0 { return false; }
+    let Some(variant) = vulnerable_variant(kind) else { return false };
+    if !protected_environment(variant, damage) { return false; }
+    // get_existing never manufactures a default on a clean, unloaded or reused holder.
+    ENVIRONMENT.get_existing(host, Holder::Entity(id as u32)).ok().flatten()
+        .is_some_and(|p| p.uuid != 0 && p.variant == variant)
+}
+
 fn allowed_kind(kind: &str) -> bool {
     kind.starts_with("minecraft:") && !logic::sickness_immune(kind) &&
         !matches!(kind, "minecraft:wandering_trader" | "minecraft:allay")
@@ -230,7 +309,8 @@ pub(crate) fn finish(host: &mut dyn ServerHost, event: &LivingDeathPostEvent<'_>
     nbt.insert("PersistenceRequired".into(),Tag::Byte(1));
     let plain=c.name.strip_prefix("患病的").unwrap_or(&c.name);
     nbt.insert("CustomName".into(),text_component(&format!("患病的{plain}")));
-    if host.summon(&c.dim,&c.kind,c.pos,nbt).is_some() {
+    if let Some(id)=host.summon(&c.dim,&c.kind,c.pos,nbt) {
+        if let Some(e)=host.entity(id){refresh_spawned_environment(host,e);}
         play_sound(host,level,"wither_storm:mob_infected",c.pos,1.2,0.9);
     }
 }
@@ -240,6 +320,57 @@ pub(crate) fn reset() { lock(&PENDING).clear();lock(&TARGETS).clear();lock(&HITS
 mod tests {
     use super::*;
     fn tags(vals:&[&str])->Vec<String>{vals.iter().map(|v|v.to_string()).collect()}
+    #[derive(Default)] struct HitStore { values: HashMap<u32, Attachments> }
+    impl AttachmentHost for HitStore {
+        fn attachments(&mut self, holder: Holder, _: AttachmentAccess) -> Result<&mut Attachments, AttachmentError> {
+            match holder {
+                Holder::Entity(id) => self.values.get_mut(&id).ok_or(AttachmentError::MissingHolder),
+                _ => Err(AttachmentError::MissingHolder),
+            }
+        }
+    }
+    impl LevelHost for HitStore {}
+    impl LevelRandomHost for HitStore { fn attachments(&mut self) -> &mut dyn AttachmentStore { self } }
+    #[test] fn sickened_environment_is_species_specific() {
+        for kind in ["minecraft:zombie","minecraft:skeleton","minecraft:phantom"] {
+            let v=vulnerable_variant(kind).unwrap();
+            assert!(protected_environment(v,"minecraft:drown"));
+            assert!(!protected_environment(v,"minecraft:fall"));
+        }
+        for kind in ["minecraft:bee","minecraft:cat"] {
+            let v=vulnerable_variant(kind).unwrap();
+            assert!(protected_environment(v,"minecraft:fall"));
+            assert!(!protected_environment(v,"minecraft:drown"));
+        }
+        for k in ["minecraft:player","minecraft:wolf","minecraft:villager","minecraft:wither"] {
+            assert_eq!(vulnerable_variant(k),None);
+        }
+        for k in ["minecraft:generic_kill","minecraft:out_of_world","minecraft:magic","minecraft:mob_attack"] {
+            for v in 1..=5 { assert!(!protected_environment(v,k)); }
+        }
+    }
+    #[test] fn exact_hit_holder_marker_and_cure_or_id_reuse() {
+        let mut host=HitStore::default();
+        host.values.insert(32,Attachments::default());host.values.insert(33,Attachments::default());
+        let p=EnvironmentPermit{uuid:4242,variant:1};
+        assert_eq!(decode_permit(&encode_permit(&p).unwrap()),Ok(p));
+        assert!(!environment_blocks(&mut host,32,"minecraft:zombie","minecraft:drown"));
+        ENVIRONMENT.set(&mut host,Holder::Entity(32),p).unwrap();
+        assert!(environment_blocks(&mut host,32,"minecraft:zombie","minecraft:drown"));
+        assert!(!environment_blocks(&mut host,33,"minecraft:zombie","minecraft:drown"));
+        assert!(!environment_blocks(&mut host,32,"minecraft:skeleton","minecraft:drown"));
+        assert!(!environment_blocks(&mut host,32,"minecraft:zombie","minecraft:fall"));
+        assert!(!environment_blocks(&mut host,32,"minecraft:zombie","minecraft:magic"));
+        ENVIRONMENT.remove(&mut host,Holder::Entity(32)).unwrap();
+        assert!(!environment_blocks(&mut host,32,"minecraft:zombie","minecraft:drown"));
+        ENVIRONMENT.set(&mut host,Holder::Entity(32),p).unwrap();
+        host.values.insert(32,Attachments::default());
+        assert!(!environment_blocks(&mut host,32,"minecraft:zombie","minecraft:drown"));
+        ENVIRONMENT.set(&mut host,Holder::Entity(32),EnvironmentPermit{uuid:800,variant:4}).unwrap();
+        assert!(environment_blocks(&mut host,32,"minecraft:bee","minecraft:fall"));
+        assert!(!environment_blocks(&mut host,32,"minecraft:bee","minecraft:drown"));
+        assert!(!environment_blocks(&mut host,-1,"minecraft:bee","minecraft:fall"));
+    }
     #[test] fn ordinary_wither_rejects_only_sickened_main_targets() {
         let clean=tags(&[]);
         let infected=tags(&[SICKENED_TAG]);
