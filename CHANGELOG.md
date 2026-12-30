@@ -1,3 +1,7 @@
+## 1.64.60-preview
+
+- Restore withered beacon foundation structure and active native tick behavior: mandatory 3×3 lapis top, up to four complete mineral pyramid layers; 128-block main radius; homogeneous iron/redstone/diamond/emerald support platforms linked to a valid loaded same-dimension root, one support per color, directional infinite reach for same-dimension online players. The 32-block link range and 45-degree sector are NCLR adaptations where source numbers are not published. Reuse existing effect bundle, refresh only when actual loaded native structures are valid; no manual global coordinate-only cooldown or cross-dimensional leakage. Source GUI effect selection, rendered connecting beams, three-skull resummon and crafting conversions remain separate work; in-game testing pending.
+
 ## 1.64.59-preview
 
 - Correct the player-only interpretation of the reported bug. Original CWSM 3.3 author changelog explicitly describes non-player mobs moving towards the center of tractor beams. Real eligible living mobs in the current scanned, clipped, visible ray now pull inward in main and fragment storms; root cache bounded to 64 real entity UUIDs, revalidated each tick, growth only after confirmed swallow. No player-mode fallback, no automatic head target-lock, no effect density changes. Retain all recent infection/trait changes including villager trade memory.

@@ -1748,3 +1748,70 @@ pub fn sym_pulse_velocity(center:[f64;3],at:[f64;3],radius:f64,release:bool)->Op
  assert!(tractor_query_margin(3.)>15.*std::f64::consts::SQRT_2);
  let d=[0.,-1.,0.];let (s,u)=tractor_axes(d).unwrap();assert!(s.iter().all(|v|v.is_finite())&&u.iter().all(|v|v.is_finite()));
 }
+
+// Withered Beacon: vanilla-shaped pyramid with lapis top layer, four
+// homogeneous support-platform materials. The public guide specifies the
+// 128 block main radius; the bounded 32 block connection and 45-degree
+// half-sector are explicit NCLR adaptations for unspecified link geometry.
+pub const WITHERED_BEACON_RADIUS:f64=128.;
+pub const SUPPORT_LINK_RADIUS:f64=32.;
+fn beacon_mineral(id:&str)->bool{
+ matches!(id,"minecraft:iron_block"|"minecraft:gold_block"|"minecraft:diamond_block"|"minecraft:emerald_block"|"minecraft:netherite_block")
+}
+fn beacon_layer_positions(pos:[i32;3],depth:i32)->Option<Vec<[i32;3]>>{
+ if !(1..=4).contains(&depth){return None}
+ let y=pos[1].checked_sub(depth)?;let mut result=Vec::new();
+ for dx in -depth..=depth{for dz in -depth..=depth{result.push([pos[0].checked_add(dx)?,y,pos[2].checked_add(dz)?]);}}
+ Some(result)
+}
+pub fn withered_pyramid_level(pos:[i32;3],mut block:impl FnMut([i32;3])->Option<String>)->u8{
+ let mut level=0;
+ for depth in 1..=4{
+  let Some(positions)=beacon_layer_positions(pos,depth)else{break};
+  let valid=positions.into_iter().all(|p|block(p).is_some_and(|id|if depth==1{id=="minecraft:lapis_block"}else{beacon_mineral(&id)}));
+  if !valid{break}level=depth as u8;
+ }
+ level
+}
+pub fn withered_support_color(pos:[i32;3],mut block:impl FnMut([i32;3])->Option<String>)->Option<u8>{
+ let mut color=None;
+ for p in beacon_layer_positions(pos,1)?{
+  let id=block(p)?;
+  let c=match id.as_str(){"minecraft:iron_block"=>0,"minecraft:redstone_block"=>1,"minecraft:diamond_block"=>2,"minecraft:emerald_block"=>3,_=>return None};
+  if color.is_some_and(|x|x!=c){return None}color=Some(c);
+ }
+ color
+}
+pub fn support_connection(main:[i32;3],support:[i32;3])->Option<f64>{
+ let d=std::array::from_fn::<_,3,_>(|i|f64::from(support[i])-f64::from(main[i]));
+ let horizontal=d[0].hypot(d[2]);let total=d[0].hypot(d[1]).hypot(d[2]);
+ (horizontal>=1.&&total<=SUPPORT_LINK_RADIUS).then_some(total)
+}
+pub fn support_sector(main:[i32;3],support:[i32;3],p:[f64;3])->bool{
+ if support_connection(main,support).is_none()||!p.iter().all(|n|n.is_finite()){return false}
+ let dir=[f64::from(support[0])-f64::from(main[0]),f64::from(support[2])-f64::from(main[2])];
+ let target=[p[0]-f64::from(main[0])-0.5,p[2]-f64::from(main[2])-0.5];
+ let n=dir[0].hypot(dir[1])*target[0].hypot(target[1]);
+ n>1e-8&&(dir[0]*target[0]+dir[1]*target[1])/n>=std::f64::consts::FRAC_1_SQRT_2
+}
+#[test]fn withered_beacon_foundations_require_exact_real_layers(){
+ let top=[2,64,4];let mut b=std::collections::HashMap::new();
+ for depth in 1..=4{for p in beacon_layer_positions(top,depth).unwrap(){b.insert(p,if depth==1{"minecraft:lapis_block"}else{"minecraft:iron_block"});}}
+ assert_eq!(withered_pyramid_level(top,|p|b.get(&p).map(|s|s.to_string())),4);
+ b.remove(&[2,61,4]);assert_eq!(withered_pyramid_level(top,|p|b.get(&p).map(|s|s.to_string())),2);
+ b.insert([1,63,3],"minecraft:diamond_block");assert_eq!(withered_pyramid_level(top,|p|b.get(&p).map(|s|s.to_string())),0);
+ assert_eq!(withered_support_color(top,|_|Some("minecraft:redstone_block".into())),Some(1));
+ assert_eq!(withered_support_color(top,|p|Some(if p[0]==2{"minecraft:diamond_block"}else{"minecraft:emerald_block"}.into())),None);
+ assert_eq!(withered_support_color(top,|_|Some("minecraft:gold_block".into())),None);
+ assert_eq!(withered_pyramid_level([i32::MIN,64,0],|_|Some("minecraft:lapis_block".into())),0);
+}
+#[test]fn withered_support_direction_has_no_distance_cap(){
+ let a=[0,64,0];let b=[8,64,0];
+ assert_eq!(support_connection(a,b),Some(8.));
+ assert!(support_connection(a,[33,64,0]).is_none());
+ assert!(support_connection(a,[0,65,0]).is_none());
+ assert!(support_sector(a,b,[100000.,64.,0.]));
+ assert!(!support_sector(a,b,[-100000.,64.,0.]));
+ assert!(!support_sector(a,b,[0.,64.,10000.]));
+ assert!(!support_sector(a,b,[f64::NAN,64.,0.]));
+}

@@ -2147,7 +2147,11 @@ static BOMB_SHOCKS: LazyLock<Mutex<Vec<(String,[f64;3],u8)>>> = LazyLock::new(||
 /// 祭坛召唤时落点那个骷髅（事件触发时方块还没写入，下一 tick 再清掉，顺带消耗手里的头颅）。
 static PENDING_ALTAR_CLEAR: LazyLock<Mutex<Vec<(String, [i32; 3])>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 /// 超级信标/辅助信标的剩余冷却 tick，按方块坐标记录。
-static BEACON_COOLDOWN: LazyLock<Mutex<HashMap<[i32; 3], u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+// Observed real loaded native beacon block entities, dimension-scoped.
+// Rebuilt from native ticks after load; no full-world block scan.
+#[derive(Clone,Copy)]
+struct BeaconNode{level:LevelRef,pos:[i32;3],support:bool,seen:u64}
+static BEACON_NODES:LazyLock<Mutex<HashMap<(String,[i32;3]),BeaconNode>>>=LazyLock::new(||Mutex::new(HashMap::new()));
 /// 当前被卷进风暴腹腔的玩家实体 id。
 
 /// 世界入口处原版 storm_spawn_platform 小屋：中心落脚点、结构原点、所在维度。
@@ -5301,71 +5305,93 @@ impl ItemPart for PhasometerPart {
 
 /// 超级信标 / 辅助信标：空手右键点亮，给范围内玩家上原版信标级增益，之后进入充能冷却。
 #[derive(Default)]
-struct SuperBeaconPart {
-    support: bool,
+struct SuperBeaconPart{support:bool}
+fn beacon_block(node:BeaconNode,host:&dyn ServerHost)->bool{
+ node.level.is_loaded(host,node.pos)&&node.level.block(host,node.pos).is_some_and(|b|b.id(host)==if node.support{"wither_storm:super_support_beacon"}else{"wither_storm:super_beacon"})
 }
-
+fn actual_beacon_layer(host:&dyn ServerHost,node:BeaconNode)->Option<u8>{
+ if !beacon_block(node,host){return None}
+ let read=|p|node.level.is_loaded(host,p).then(||node.level.block(host,p).map(|b|b.id(host))).flatten();
+ if node.support{logic::withered_support_color(node.pos,read)}else{let n=logic::withered_pyramid_level(node.pos,read);(n>0).then_some(n)}
+}
+fn observe_beacon(host:&dyn ServerHost,level:LevelRef,pos:[i32;3],support:bool){
+ let now=*lock(&TICK_COUNTER);let node=BeaconNode{level,pos,support,seen:now};
+ if !beacon_block(node,host){return}
+ let key=(level.dimension_id().to_owned(),pos);
+ let mut nodes=lock(&BEACON_NODES);
+ nodes.retain(|_,n|now.saturating_sub(n.seen)<=160);
+ if nodes.len()<128||nodes.contains_key(&key){nodes.insert(key,node);}
+}
+fn beacon_center(p:[i32;3])->[f64;3]{p.map(|v|f64::from(v)+0.5)}
+fn beacon_nodes(host:&dyn ServerHost,now:u64)->Vec<(BeaconNode,u8)>{
+ let mut nodes=lock(&BEACON_NODES);
+ nodes.retain(|_,n|now.saturating_sub(n.seen)<=160);
+ let entries:Vec<_>=nodes.values().copied().collect();drop(nodes);
+ let mut result:Vec<_>=entries.into_iter().filter_map(|n|actual_beacon_layer(host,n).map(|tier|(n,tier))).collect();
+ result.sort_by_key(|(n,_)|(n.level.dimension_id().to_owned(),n.pos));
+ result
+}
+fn linked_main(s:BeaconNode,nodes:&[(BeaconNode,u8)])->Option<BeaconNode>{
+ nodes.iter().filter(|(b,_)|!b.support&&b.level==s.level)
+  .filter_map(|(b,_)|logic::support_connection(b.pos,s.pos).map(|d|(*b,d)))
+  .min_by(|(a,ad),(b,bd)|ad.total_cmp(bd).then(a.pos.cmp(&b.pos))).map(|(b,_)|b)
+}
+fn tick_withered_beacons(host:&mut dyn ServerHost,now:u64){
+ if now%80!=0||lock(&BEACON_NODES).is_empty(){return}
+ let nodes=beacon_nodes(host,now);
+ // At most one support of each actual platform color for each root. Nearest
+ // valid link wins deterministically. The sector extends for all online
+ // players in the real same dimension, never for another dimension.
+ let mut supports:HashMap<(String,[i32;3],u8),(BeaconNode,BeaconNode,f64)>=HashMap::new();
+ for &(s,color) in nodes.iter().filter(|(n,_)|n.support){
+  if let Some(main)=linked_main(s,&nodes){let k=(main.level.dimension_id().to_owned(),main.pos,color);
+   let d=logic::support_connection(main.pos,s.pos).unwrap_or(f64::INFINITY);
+   if supports.get(&k).is_none_or(|(old,_,dist)|d<*dist||d==*dist&&s.pos<old.pos){supports.insert(k,(s,main,d));}
+  }
+ }
+ let players=host.players().server_players();
+ let (regen,resist,strength,absorb,speed)=(host.effect_key("minecraft:regeneration"),host.effect_key("minecraft:resistance"),host.effect_key("minecraft:strength"),host.effect_key("minecraft:absorption"),host.effect_key("minecraft:speed"));
+ for p in players{
+  let e=p.entity();if e.is_alive(host)!=Some(true){continue}
+  let (Some(level),Some(pos),Some(living))=(e.level(host),e.position(host),host.living(e))else{continue};
+  // Keep the existing port's default effect bundle until original selectable
+  // GUI/effect lists are available. Restore the true structure and cadence.
+  if nodes.iter().any(|(n,_)|!n.support&&n.level==level&&logic::in_range(pos,beacon_center(n.pos),logic::WITHERED_BEACON_RADIUS)){
+   for (key,amp) in [(regen,1),(resist,0),(strength,1)]{if let Some(k)=key{let _=living.add_effect(host,&ActiveEffect::new(k,300,amp,false,true,true));}}
+  }
+  if supports.values().any(|(s,b,_)|s.level==level&&logic::support_sector(b.pos,s.pos,pos)){
+   for (key,amp) in [(absorb,1),(speed,0)]{if let Some(k)=key{let _=living.add_effect(host,&ActiveEffect::new(k,300,amp,false,true,true));}}
+  }
+ }
+}
 #[mod_api::horizon_part]
-impl BlockPart for SuperBeaconPart {
-    fn use_without_item(&self, host: &mut dyn ServerHost, event: &mut UseWithoutItemEvent<'_>) -> Option<InteractionResult> {
-        let pos = event.click.pos;
-        let key = [pos[0], pos[1], pos[2]];
-        let Some(player_ref) = host.player(event.click.player) else { return Some(InteractionResult::Success); };
-        let Some(level) = player_ref.entity().level(host) else { return Some(InteractionResult::Success) };
-        let cooling = lock(&BEACON_COOLDOWN).get(&key).copied().unwrap_or(0);
-        if cooling > 0 {
-            let secs = (cooling + 19) / 20;
-            let _ = player_ref.action_bar(host, Text::literal(format!("信标充能中… 还需 {secs} 秒")));
-            play_block_sound(host, level, "wither_storm:withered_beacon_deactivate", [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], 1.2, 1.2);
-            return Some(InteractionResult::Success);
-        }
-        let (radius, radius2, cooldown, label) = if self.support {
-            (16.0f64, 256.0f64, 400u32, "辅助信标")
-        } else {
-            (24.0f64, 576.0f64, 600u32, "超级信标")
-        };
-        let center = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
-        let dim_id = level.dimension_id();
-        let (regen, resist, strength_k, absorb, speed_k) = (
-            host.effect_key("minecraft:regeneration"),
-            host.effect_key("minecraft:resistance"),
-            host.effect_key("minecraft:strength"),
-            host.effect_key("minecraft:absorption"),
-            host.effect_key("minecraft:speed"),
-        );
-        let mut buffed = 0;
-        if let Some(players) = level.online_players(host) {
-            for p in players {
-                let pe = p.entity();
-                let Some(pp) = pe.position(host) else { continue };
-                let Some(pl) = pe.level(host) else { continue };
-                if pl.dimension_id() != dim_id { continue; }
-                let (dx, dy, dz) = (pp[0] - center[0], pp[1] - center[1], pp[2] - center[2]);
-                if dx * dx + dy * dy + dz * dz > radius2 { continue; }
-                if let Some(living) = host.living(pe) {
-                    if self.support {
-                        if let Some(k) = absorb { let _ = living.add_effect(host, &ActiveEffect::new(k, 300, 1, false, true, true)); }
-                        if let Some(k) = speed_k { let _ = living.add_effect(host, &ActiveEffect::new(k, 300, 0, false, true, true)); }
-                    } else {
-                        if let Some(k) = regen { let _ = living.add_effect(host, &ActiveEffect::new(k, 300, 1, false, true, true)); }
-                        if let Some(k) = resist { let _ = living.add_effect(host, &ActiveEffect::new(k, 300, 0, false, true, true)); }
-                        if let Some(k) = strength_k { let _ = living.add_effect(host, &ActiveEffect::new(k, 300, 1, false, true, true)); }
-                    }
-                }
-                buffed += 1;
-            }
-        }
-        lock(&BEACON_COOLDOWN).insert(key, cooldown);
-        play_block_sound(host, level, if self.support { "wither_storm:withered_beacon_power_up" } else { "wither_storm:withered_beacon_activate" }, center, 2.5, 1.0);
-        send_particles(host, level, 1, [center[0], center[1] + 1.5, center[2]], [1.5, 1.5, 1.5], 0.2, 30);
-        let _ = player_ref.action_bar(host, Text::literal(format!(
-            "{label}已激活：{buffed} 名玩家获得增益（{} 秒冷却）", cooldown / 20
-        )));
-        Some(InteractionResult::Success)
-    }
+impl BlockPart for SuperBeaconPart{
+ fn use_without_item(&self,host:&mut dyn ServerHost,event:&mut UseWithoutItemEvent<'_>)->Option<InteractionResult>{
+  let pos=event.click.pos;
+  let Some(p)=host.player(event.click.player)else{return Some(InteractionResult::Success)};
+  let Some(level)=p.entity().level(host)else{return Some(InteractionResult::Success)};
+  let now=*lock(&TICK_COUNTER);let node=BeaconNode{level,pos,support:self.support,seen:now};
+  observe_beacon(host,level,pos,self.support);
+  let msg=match actual_beacon_layer(host,node){
+   None if self.support=>"辅助信标需要同种铁、红石、钻石或绿宝石方块的3×3基座。".to_owned(),
+   None=>"凋灵信标需要3×3青金石顶层和有效的金字塔基座。".to_owned(),
+   Some(n) if self.support=>if linked_main(node,&beacon_nodes(host,now)).is_some(){
+    format!("辅助信标：已连接主信标（基座类型 {}），沿连接方向提供效果。",n+1)
+   }else{"辅助信标：基座正确，但附近没有已加载的有效主信标。".to_owned()},
+   Some(n)=>format!("凋灵信标：{}级，持续为128格内玩家提供效果。",n)
+  };
+  let _=p.action_bar(host,Text::literal(msg));Some(InteractionResult::Success)
+ }
 }
-
-
+#[mod_api::horizon_part]
+impl BlockEntityPart for SuperBeaconPart{
+ fn block_entity_tick_post(&self,host:&mut dyn ServerHost,event:&mut BlockEntityTickPostEvent<'_>){
+  let now=*lock(&TICK_COUNTER);
+  if now%80!=0{return}
+  let (Some(pos),Some(level))=(event.entity.position(host),event.entity.level(host))else{return};
+  observe_beacon(host,level,pos,self.support);
+ }
+}
 
 #[derive(Default)]
 struct GoldenAppleStewPart;
@@ -5471,6 +5497,7 @@ impl Hooks for WitherStormMod {
 
     fn server_stopping(&self, host: &mut dyn ServerHost, _event: &mut ServerStoppingEvent) {
         ambience::server_reset();
+        lock(&BEACON_NODES).clear();
         sickened::reset();
         tractor_sickness::reset();
         emergency::reset();
@@ -5654,8 +5681,10 @@ impl Hooks for WitherStormMod {
         // 超级信标 / 辅助信标：空手右键点亮范围增益。
         let beacon = r.block_key("wither_storm:super_beacon");
         r.block_part(beacon, SuperBeaconPart { support: false });
+        r.block_entity_part_on_block(beacon, SuperBeaconPart { support: false });
         let support_beacon = r.block_key("wither_storm:super_support_beacon");
         r.block_part(support_beacon, SuperBeaconPart { support: true });
+        r.block_entity_part_on_block(support_beacon, SuperBeaconPart { support: true });
         let bomb=r.block_key("wither_storm:formidibomb");
         r.block_part(bomb,FormidiAmbient);
 
@@ -6467,13 +6496,7 @@ impl Hooks for WitherStormMod {
                 let _ = p.action_bar(host, Text::literal(summary));
             }
         }
-        {
-            let mut cds = lock(&BEACON_COOLDOWN);
-            if !cds.is_empty() {
-                for v in cds.values_mut() { *v = v.saturating_sub(1); }
-                cds.retain(|_, v| *v > 0);
-            }
-        }
+        tick_withered_beacons(host,now);
         // 读档后立即认领已有风暴并下发真实阶段：玩家首次出现的那一 tick 立刻认领
         // （避免开场按默认 stage=0 先画成第一形态），之后每 20 tick 兜底。
         let has_player = host.players().server_players().first().is_some();
