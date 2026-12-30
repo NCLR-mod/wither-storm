@@ -1,3 +1,7 @@
+## 1.64.63-preview
+
+- Restore the four shipped withered beacon sound events at authoritative root activation, tier increase, support linking and confirmed loaded deactivation. Ambient repeats only while a valid root is active, with a 240-tick cadence adapted to existing OGG durations. Do not emit deactivation on chunk unload; use block sound category. Exact original cadence is not documented. Existing models, sound assets, effects and ritual remain unchanged.
+
 ## 1.64.62-preview - Withered beacon beam visuals
 - Restore the active Withered Beacon vertical beam and visible colored links from the author's CWSM 2.2 changelog and Withered Beacon documentation. Use the actual validated root and the same winning support of each color as gameplay. Send a bounded authoritative dimension-scoped snapshot every 80 ticks, explicit clear on invalidation, expire after 120 client ticks, remove on disconnect/world unload. No chunk scans beyond existing beacon validation, no force loading and no change to effects or ritual. The native SDK beacon beam renders its scrolling rotating core/glow for 2048 blocks without block-column clipping; foreground depth still occludes it. Support links use two unlit square shells in matching mineral colors, including sloped connections, not the original Java renderer. Original exact color/width undocumented; visual parity, long-distance visibility and FPS require NCLR/iOS testing. No new assets; existing textures unchanged.
 

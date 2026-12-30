@@ -10,6 +10,7 @@
 mod logic;
 mod ambience;
 mod beacon_visual;
+mod beacon_sound;
 mod sickened;
 mod emergency;
 mod tractor_sickness;
@@ -5364,6 +5365,7 @@ fn tick_withered_beacons(host:&mut dyn ServerHost,now:u64){
   }
  }
  beacon_visual::sync(host,now,&nodes,&supports);
+ beacon_sound::sync(host,now,&nodes,&supports);
  if nodes.is_empty(){return}
  let players=host.players().server_players();
  let (regen,resist,strength,absorb,speed)=(host.effect_key("minecraft:regeneration"),host.effect_key("minecraft:resistance"),host.effect_key("minecraft:strength"),host.effect_key("minecraft:absorption"),host.effect_key("minecraft:speed"));
@@ -5518,6 +5520,7 @@ impl Hooks for WitherStormMod {
     fn server_stopping(&self, host: &mut dyn ServerHost, _event: &mut ServerStoppingEvent) {
         ambience::server_reset();
         beacon_visual::server_reset();
+        beacon_sound::reset();
         beacon_ritual::clear(host);
         lock(&BEACON_NODES).clear();
         sickened::reset();
