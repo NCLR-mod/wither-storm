@@ -158,6 +158,8 @@ static TICK_COUNTER: LazyLock<Mutex<u64>> = LazyLock::new(|| Mutex::new(0));
 static ADOPT_PLAYER_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 每 tick 缓存的在线玩家主手物品 id，用于命令方块核心的 tool tag 判定。
 static HELD_ITEMS: LazyLock<Mutex<HashMap<u32, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+// UUIDs, not recyclable entity IDs; one read of the real native inventory per player.
+static AMULET_PLAYERS: LazyLock<Mutex<std::collections::HashSet<u128>>> = LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 static BODY_PNG: &[u8] = include_bytes!("../assets/wither_storm/textures/entity/body.png");
 static EMISSIVE_PNG: &[u8] = include_bytes!("../assets/wither_storm/textures/entity/emissive_decal.png");
 static INVUL_PNG: &[u8] = include_bytes!("../assets/wither_storm/textures/entity/invulnerable.png");
@@ -5470,17 +5472,24 @@ struct AmuletPart;
 struct WitherStormMod;
 
 fn refresh_held_items(host: &mut dyn ServerHost) {
-    let mut map = lock(&HELD_ITEMS);
-    map.clear();
-    let Some(players) = host.players().server_players().first().copied() else { return };
-    let _ = players;
-    for p in host.players().server_players().iter().copied() {
-        let Some(slot) = p.selected_slot(host) else { continue };
-        let Some(slots) = p.inventory_slots(host) else { continue };
-        if let Some((_, stack)) = slots.into_iter().find(|(i, _)| *i as usize == slot as usize) {
-            map.insert(p.entity().id(), stack.item().id(host).to_string());
+    // The core damage hook still consumes its exact selected-item snapshot.
+    // Amulet priority reuses this same inventory read, even when it is not
+    // selected; compare native item keys rather than allocate every ID.
+    let amulet=Identifier::parse("wither_storm:amulet").ok().and_then(|id|host.item_key(&id));
+    let mut map=HashMap::new();
+    let mut carriers=std::collections::HashSet::new();
+    for p in host.players().server_players() {
+        let Some(slots)=p.inventory_slots(host) else{continue};
+        let selected=p.selected_slot(host).map(|slot|slot as u32);
+        for (slot,stack) in slots {
+            if Some(slot)==selected{map.insert(p.entity().id(),stack.item().id(host).to_string());}
+            if logic::amulet_slot(slot)&&stack.count()>0&&Some(stack.item())==amulet {
+                carriers.insert(p.uuid());
+            }
         }
     }
+    *lock(&HELD_ITEMS)=map;
+    *lock(&AMULET_PLAYERS)=carriers;
 }
 
 #[mod_api::horizon_mod]
@@ -5570,7 +5579,7 @@ impl Hooks for WitherStormMod {
         for (cid,cluster) in clusters{if let Some(e)=cluster_entity(host,cid,cluster){let _=e.discard(host);}}
         lock(&STORMS).clear();lock(&GROUND_CACHE).clear();
         lock(&CLUSTER_SHAPE_WIRES).clear();
-        lock(&BLOCK_JOBS).clear();lock(&FLUID_JOBS).clear();lock(&PENDING_CONSUMED).clear();lock(&HELD_ITEMS).clear();
+        lock(&BLOCK_JOBS).clear();lock(&FLUID_JOBS).clear();lock(&PENDING_CONSUMED).clear();lock(&HELD_ITEMS).clear();lock(&AMULET_PLAYERS).clear();
         ADOPT_PLAYER_SEEN.store(false,std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -6518,7 +6527,10 @@ impl Hooks for WitherStormMod {
             *t
         };
         { let mut d = lock(&DIAG); if d.first_server_tick.is_none() { d.first_server_tick = Some(now); } }
-        if now % 4 == 0 && !lock(&STORMS).is_empty() { refresh_held_items(host); }
+        if now % 4 == 0 {
+            if !lock(&STORMS).is_empty(){refresh_held_items(host);}
+            else{lock(&HELD_ITEMS).clear();lock(&AMULET_PLAYERS).clear();}
+        }
         flush_defender_damage(host);
         sickened::flush(host,now);
         symbiont_reward::flush(host,now);
@@ -7145,15 +7157,20 @@ impl Hooks for WitherStormMod {
                     let phase_now = STAGE_PHASE[stage.min(16) as usize];
                     let big = phase_now > 3;
                     let body_yaw_deg = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
-                    let chosen = level.online_players(host).unwrap_or_default().into_iter()
-                        .filter(|p| !resummon_grace&&!p.is_spectator(host).unwrap_or(true))
-                        .filter_map(|p| {
-                            let pp = p.entity().position(host)?;
-                            let dist = logic::hypot2(pp[0]-pos[0],pp[2]-pos[2]);
-                            (dist.is_finite() && dist <= logic::FLIGHT_TRACK_RANGE).then_some((p.entity().id(),pp,dist))
-                        }).min_by(|a,b| a.2.total_cmp(&b.2));
-                    let target_id_now = chosen.map(|(pid,_,_)|pid);
-                    let shot_target = chosen.map(|(_,tp,_)|tp);
+                    // Priority is for the main body's ultimate movement target only.
+                    // Keep the ordinary nearest candidate for unrelated impact logic.
+                    let carriers=lock(&AMULET_PLAYERS).clone();
+                    let candidates=level.online_players(host).unwrap_or_default().into_iter()
+                        .filter(|p| !resummon_grace && !p.is_spectator(host).unwrap_or(true))
+                        .filter_map(|p|{
+                            let e=p.entity();
+                            if e.level(host)!=Some(level)||e.is_alive(host)!=Some(true){return None}
+                            Some(logic::FlightCandidate{id:e.id(),pos:e.position(host)?,amulet:carriers.contains(&p.uuid())})
+                        });
+                    let (chosen,ordinary)=logic::flight_targets(phase_now,resummon_grace,pos,candidates);
+                    let target_id_now=chosen.map(|p|p.id);
+                    let motion_target=chosen.map(|p|p.pos);
+                    let shot_target=ordinary.map(|p|p.pos);
                     // 原版高度：由机身宽度*1.5 半径扫描最高地表（此处用中心±半径5点采样保持性能），
                     // yToStart=min(levelHeight-1, bbox.maxY)，phase<=3 悬停 +10 格，phase>3 悬停 +75 格。
                     let gx = pos[0].floor() as i32;
@@ -7193,7 +7210,7 @@ impl Hooks for WitherStormMod {
                             None => continue,
                         }
                     };
-                    let delta = shot_target.map(|tp|[tp[0]-pos[0],tp[2]-pos[2]]);
+                    let delta = motion_target.map(|tp|[tp[0]-pos[0],tp[2]-pos[2]]);
                     [nvx,nvz] = logic::flight_horizontal(stage, delta, [nvx,nvz]);
                     let dy_goal = target_y - pos[1];
                     if dy_goal.abs() > 0.05 {
