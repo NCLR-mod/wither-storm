@@ -1,5 +1,11 @@
-## 1.64.63-preview
+## 1.64.64-preview
+- Restore hold-to-scope phase meter using NCLR's actual custom item-use timer, spyglass pose, first-person FOV and hand suppression. Existing item ID, recipe and texture remain unchanged; vanilla start/stop spyglass sound plays once per observed use transition.
+- Read only the first live, real main storm collision box intersected by the eye ray, from the server's bounded storm map. Occluding terrain or an unknown/unloaded ray prevents a read; do not force-load land. Actual sub-phase, Formidibomb eligibility, collapse/resummon state, current movement target presence and open bowels are reported. Release clears the scoped readout. No invented distracted/chase-timer status: those AI systems still need to be restored.
+- Original author 3.3 changelog: https://github.com/nonamecrackers2/cwsm-update-info/blob/main/1.19.4-3.3-changelog.md ; official community FAQ: https://crackerswitherstormmod.wiki.gg/wiki/Guide:Frequently_asked_questions . Exact original UI/scope range is not public: use the existing vanilla scope sprite through the GUI API when available, otherwise a simple opaque circular-aperture adaptation, and a 1024-block bounded ray. This is not the upgraded phasometer.
+- No changes to storms, scans, visuals, audio, behavior, other recipes or existing IDs. Native tests cover collision/invalid rays and real phase conditions, both orientations and fallback scope geometry; real iOS zoom/aim/GUI requires testing.
 
+
+## 1.64.63-preview
 - Restore the four shipped withered beacon sound events at authoritative root activation, tier increase, support linking and confirmed loaded deactivation. Ambient repeats only while a valid root is active, with a 240-tick cadence adapted to existing OGG durations. Do not emit deactivation on chunk unload; use block sound category. Exact original cadence is not documented. Existing models, sound assets, effects and ritual remain unchanged.
 
 ## 1.64.62-preview - Withered beacon beam visuals

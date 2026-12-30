@@ -11,6 +11,7 @@ mod logic;
 mod ambience;
 mod beacon_visual;
 mod beacon_sound;
+mod phasometer;
 mod sickened;
 mod emergency;
 mod tractor_sickness;
@@ -5311,12 +5312,6 @@ impl ItemPart for AmuletPart {
     }
 }
 
-#[mod_api::horizon_part]
-impl ItemPart for PhasometerPart {
-    fn use_item(&self, host: HostSide<'_>, event: &mut UseItemEvent<'_>) -> Option<InteractionResult> {
-        track_nearest(host, event, "相位仪读数")
-    }
-}
 
 /// 超级信标 / 辅助信标：空手右键点亮，给范围内玩家上原版信标级增益，之后进入充能冷却。
 #[derive(Default)]
@@ -5470,8 +5465,6 @@ impl ItemPart for GoldenAppleStewPart {
 
 #[derive(Default)]
 struct AmuletPart;
-#[derive(Default)]
-struct PhasometerPart;
 
 #[derive(Default)]
 struct WitherStormMod;
@@ -5492,6 +5485,19 @@ fn refresh_held_items(host: &mut dyn ServerHost) {
 
 #[mod_api::horizon_mod]
 impl Hooks for WitherStormMod {
+    fn compute_fov_modifier(&self,host:&dyn ClientHost,event:&mut ComputeFovModifierEvent<'_>){
+        if phasometer::client_scoping(host){event.modifier=0.1;}
+    }
+    fn render_hand(&self,host:&dyn ClientHost,_event:&mut RenderHandEvent<'_, '_>)->Flow{
+        if phasometer::client_scoping(host){Flow::Cancel}else{Flow::Continue}
+    }
+    fn gui_layer_pre(&self,host:&dyn ClientHost,event:&mut GuiLayerPreEvent<'_>)->Flow{
+        if event.layer=="minecraft:crosshair"&&phasometer::client_scoping(host){
+            phasometer::draw_scope(event.draw);
+        }
+        Flow::Continue
+    }
+
     fn living_entity_use_item_finish(&self,host:HostSide<'_>,event:&mut LivingEntityUseItemFinishEvent<'_>){
         let HostSide::Server(host)=host else{return};
         if event.stack.item().id(host)!=PEARL_CROSSBOW||pearl_loaded(event.stack){return}
@@ -5521,6 +5527,7 @@ impl Hooks for WitherStormMod {
         ambience::server_reset();
         beacon_visual::server_reset();
         beacon_sound::reset();
+        phasometer::reset();
         beacon_ritual::clear(host);
         lock(&BEACON_NODES).clear();
         sickened::reset();
@@ -5680,7 +5687,7 @@ impl Hooks for WitherStormMod {
         let amulet = r.item_key("wither_storm:amulet");
         r.item_part(amulet, AmuletPart);
         let phasometer = r.item_key("wither_storm:phasometer");
-        r.item_part(phasometer, PhasometerPart);
+        r.item_part(phasometer, phasometer::PhasometerPart);
         let stew = r.item_key("wither_storm:golden_apple_stew");
         r.item_part(stew, GoldenAppleStewPart);
         let pearl_crossbow=r.item_key("wither_storm:crossbow_ender_pearl");
@@ -6528,6 +6535,7 @@ impl Hooks for WitherStormMod {
         }
         tick_withered_beacons(host,now);
         beacon_ritual::tick(host,now);
+        phasometer::tick(host,now);
         // 读档后立即认领已有风暴并下发真实阶段：玩家首次出现的那一 tick 立刻认领
         // （避免开场按默认 stage=0 先画成第一形态），之后每 20 tick 兜底。
         let has_player = host.players().server_players().first().is_some();
