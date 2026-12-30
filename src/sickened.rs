@@ -19,6 +19,7 @@ struct DeathCandidate {
     tick: u64,
     damage_type: String,
     legacy: bool,
+    villager_trade: Option<Compound>,
 }
 #[derive(Clone)]
 struct AttackTarget { attacker_uuid:u128, target_id:u32, target_uuid:u128, dim:String, expires:u64 }
@@ -227,6 +228,92 @@ fn flush_pursuits(host:&mut dyn ServerHost,now:u64){
     assert!(!sprint_distance([0.;3],[33.,0.,0.]));
 }
 
+// Original CWSM 2.2 author changelog: converting villagers and zombie
+// villagers preserves trades, gossips and trading experience on cure.
+// Keep only live native trade fields, never clone UUID, inventory, gear,
+// entity attachments, position, passengers, health or brain memories.
+fn villager_kind(kind:&str)->bool{matches!(kind,"minecraft:villager"|"minecraft:zombie_villager")}
+const TRADE_KEYS:&[&str]=&["VillagerData","Offers","Gossips","Xp","LastRestock","RestocksToday","LastGossipDecay"];
+fn trade_snapshot(nbt:&Compound)->Option<Compound>{
+    if !matches!(comp_get(nbt,"VillagerData"),Some(Tag::Compound(_)))||
+        !matches!(comp_get(nbt,"Xp"),Some(Tag::Int(v)) if *v>=0){return None}
+    if let Some(v)=comp_get(nbt,"Offers"){
+        let Tag::Compound(offers)=v else{return None};
+        if !matches!(comp_get(offers,"Recipes"),Some(Tag::List(list)) if list.len()<=128){return None}
+    }
+    if let Some(g)=comp_get(nbt,"Gossips"){
+        if !matches!(g,Tag::List(list) if list.len()<=1024){return None}
+    }
+    let mut out=Compound::new();
+    for key in TRADE_KEYS{if let Some(v)=comp_get(nbt,key){out.insert((*key).into(),v.clone());}}
+    Some(out)
+}
+fn trade_matches(saved:&Compound,actual:&Compound)->bool{
+    saved.iter().all(|(k,v)|{
+        let Some(current)=actual.get(k)else{return false};
+        if k.to_string_lossy()=="Gossips"{
+            if let (Tag::List(a),Tag::List(b))=(v,current){
+                // Gossip serialization order can change; count duplicates too.
+                if a.len()!=b.len(){return false}
+                let mut seen=vec![false;b.len()];
+                for x in a{let Some(i)=b.iter().enumerate().position(|(i,y)|!seen[i]&&x==y)else{return false};seen[i]=true;}
+                return true
+            }
+        }
+        v==current
+    })
+}
+static VILLAGER_MEMORY:AttachmentType<Compound>=AttachmentType{
+    namespace:"wither_storm",name:"sickened_villager_trade_v1",default:Compound::new,
+    codec:Some(AttachmentCodec{encode:|value|trade_snapshot(value).ok_or(AttachmentError::Encode),
+        decode:|value|trade_snapshot(value).ok_or(AttachmentError::Decode)}),
+    copy_on_death:false,sync:false,
+};
+fn retain_villager_memory(host:&mut dyn ServerHost,e:EntityRef,data:Compound)->bool{
+    // Store the immutable original separately; a native villager-shaped
+    // conversion may restock/decay gossip before the player brings stew.
+    VILLAGER_MEMORY.set(host,Holder::Entity(e.id()),data).is_ok()
+}
+pub(crate) fn restore_villager_trade(host:&mut dyn ServerHost,e:EntityRef)->bool{
+    if !villager_kind(&e.kind(host).map(|k|k.id(host)).unwrap_or_default()){return true}
+    let holder=Holder::Entity(e.id());
+    let Ok(memory)=VILLAGER_MEMORY.get_existing(host,holder)else{return false};
+    let Some(saved)=memory else{return true}; // legacy converted mob, do not fabricate records
+    if e.nbt(host).is_some_and(|current|trade_matches(&saved,&current)){return true}
+    let _=e.merge_nbt(host,saved.clone());
+    e.nbt(host).is_some_and(|current|trade_matches(&saved,&current))
+}
+pub(crate) fn clear_villager_trade(host:&mut dyn ServerHost,e:EntityRef){
+    let holder=Holder::Entity(e.id());
+    if VILLAGER_MEMORY.get_existing(host,holder).ok().flatten().is_some(){let _=VILLAGER_MEMORY.remove(host,holder);}
+}
+pub(crate) fn sickened_villager(host:&dyn Host,e:EntityRef)->bool{
+    e.kind(host).is_some_and(|k|villager_kind(&k.id(host)))&&e.tags(host).is_some_and(|t|field(&t))
+}
+#[test]fn original_villager_trade_snapshot_does_not_duplicate_entity_inventory(){
+    let gossip=|n|Tag::Compound(Compound::from([("value".into(),Tag::Int(n))]));
+    let mut nbt=Compound::from([
+        ("VillagerData".into(),Tag::Compound(Compound::from([("profession".into(),Tag::String("minecraft:farmer".into()))]))),
+        ("Xp".into(),Tag::Int(37)),
+        ("Offers".into(),Tag::Compound(Compound::from([("Recipes".into(),Tag::List(vec![Tag::Compound(Compound::new())]))]))),
+        ("Gossips".into(),Tag::List(vec![gossip(1),gossip(2)])),
+        ("Inventory".into(),Tag::List(vec![Tag::String("DO_NOT_COPY".into())])),
+        ("UUID".into(),Tag::IntArray(vec![0,1,2,3])),
+        ("HandItems".into(),Tag::List(vec![Tag::Compound(Compound::new())])),
+        ("Brain".into(),Tag::Compound(Compound::new())),
+    ]);
+    let saved=trade_snapshot(&nbt).unwrap();
+    assert_eq!(comp_get(&saved,"Xp"),Some(&Tag::Int(37)));
+    for field in ["Inventory","UUID","HandItems","Brain"]{assert!(comp_get(&saved,field).is_none());}
+    assert!(trade_matches(&saved,&nbt));
+    nbt.insert("Gossips".into(),Tag::List(vec![gossip(2),gossip(1)]));
+    assert!(trade_matches(&saved,&nbt));
+    nbt.insert("Gossips".into(),Tag::List(vec![gossip(2),gossip(2)]));
+    assert!(!trade_matches(&saved,&nbt));
+    nbt.insert("Xp".into(),Tag::Int(-1));assert!(trade_snapshot(&nbt).is_none());
+    assert!(villager_kind("minecraft:zombie_villager"));assert!(!villager_kind("minecraft:wandering_trader"));
+}
+
 fn allowed_kind(kind: &str) -> bool {
     kind.starts_with("minecraft:") && !logic::sickness_immune(kind) &&
         !matches!(kind, "minecraft:wandering_trader" | "minecraft:allay")
@@ -385,8 +472,9 @@ pub(crate) fn capture(host: &mut dyn ServerHost, e: EntityRef, tags: &[String],
         host.living(e).is_some_and(|l|l.is_tamed(host).unwrap_or(false))) { return }
     let (Some(victim_uuid),Some(pos),Some(level)) = (e.uuid(host),e.position(host),e.level(host)) else { return };
     let tick=*lock(&TICK_COUNTER);
+    let villager_trade=if villager_kind(&kind){e.nbt(host).and_then(|n|trade_snapshot(&n))}else{None};
     let entry=DeathCandidate{victim_uuid,kind,name:e.name(host).unwrap_or_default(),
-        dim:level.dimension_id().to_string(),pos,attacker,tick,damage_type:event.source.damage_type.to_string(),legacy};
+        dim:level.dimension_id().to_string(),pos,attacker,tick,damage_type:event.source.damage_type.to_string(),legacy,villager_trade};
     let mut queue=lock(&PENDING);
     if queue.len()<128 || queue.contains_key(&e.id()) { queue.insert(e.id(),entry); }
 }
@@ -417,13 +505,23 @@ pub(crate) fn finish(host: &mut dyn ServerHost, event: &LivingDeathPostEvent<'_>
     if !can_convert(&c.kind) { return }
     let Some(level)=host.level(&c.dim) else { return };
     if !level.is_loaded(host,c.pos.map(|v|v.floor() as i32)) { return }
-    let mut nbt=Compound::new();
+    // A failed or absent native trade snapshot must not silently replace
+    // a valuable villager with a freshly randomized empty merchant.
+    if villager_kind(&c.kind)&&c.villager_trade.is_none(){return}
+    let mut nbt=c.villager_trade.clone().unwrap_or_default();
     nbt.insert("Tags".into(),Tag::List(vec![Tag::String(SICKENED_TAG.into())]));
     nbt.insert("PersistenceRequired".into(),Tag::Byte(1));
     let plain=c.name.strip_prefix("患病的").unwrap_or(&c.name);
     nbt.insert("CustomName".into(),text_component(&format!("患病的{plain}")));
-    if let Some(id)=host.summon(&c.dim,&c.kind,c.pos,nbt) {
-        if let Some(e)=host.entity(id){refresh_spawned_environment(host,e);}
+    let spawn_kind=if villager_kind(&c.kind){"minecraft:villager"}else{c.kind.as_str()};
+    if let Some(id)=host.summon(&c.dim,spawn_kind,c.pos,nbt) {
+        if let Some(e)=host.entity(id){
+            if let Some(saved)=c.villager_trade{
+                let stored=retain_villager_memory(host,e,saved.clone());
+                if !stored&&!e.nbt(host).is_some_and(|actual|trade_matches(&saved,&actual)){let _=e.discard(host);return}
+            }
+            refresh_spawned_environment(host,e);
+        }
         play_sound(host,level,"wither_storm:mob_infected",c.pos,1.2,0.9);
     }
 }
@@ -444,6 +542,23 @@ mod tests {
     }
     impl LevelHost for HitStore {}
     impl LevelRandomHost for HitStore { fn attachments(&mut self) -> &mut dyn AttachmentStore { self } }
+    #[test] fn original_merchant_memory_holder_is_scoped_and_round_trips() {
+        let mut host=HitStore::default();
+        host.values.insert(41,Attachments::default());host.values.insert(42,Attachments::default());
+        let holder=Holder::Entity(41);
+        let saved=Compound::from([
+            ("VillagerData".into(),Tag::Compound(Compound::from([("level".into(),Tag::Int(3))]))),
+            ("Xp".into(),Tag::Int(75)),
+            ("Offers".into(),Tag::Compound(Compound::from([("Recipes".into(),Tag::List(vec![]))]))),
+        ]);
+        assert_eq!(trade_snapshot(&saved),Some(saved.clone()));
+        assert!(VILLAGER_MEMORY.set(&mut host,holder,saved.clone()).is_ok());
+        assert_eq!(VILLAGER_MEMORY.get_existing(&mut host,holder).unwrap(),Some(saved));
+        assert_eq!(VILLAGER_MEMORY.get_existing(&mut host,Holder::Entity(42)).unwrap(),None);
+        VILLAGER_MEMORY.remove(&mut host,holder).unwrap();
+        assert_eq!(VILLAGER_MEMORY.get_existing(&mut host,holder).unwrap(),None);
+        assert!(can_convert("minecraft:zombie_villager"));
+    }
     #[test] fn sickened_environment_is_species_specific() {
         for kind in ["minecraft:zombie","minecraft:skeleton","minecraft:phantom"] {
             let v=vulnerable_variant(kind).unwrap();
@@ -518,7 +633,7 @@ mod tests {
     }
     #[test] fn death_confirmation_is_bounded_and_requires_source() {
         let mut c=DeathCandidate{victim_uuid:4,kind:"minecraft:pig".into(),name:"pig".into(),dim:"minecraft:overworld".into(),
-            pos:[0.,64.,0.],attacker:Some((23,9)),tick:100,damage_type:"minecraft:mob_attack".into(),legacy:false};
+            pos:[0.,64.,0.],attacker:Some((23,9)),tick:100,damage_type:"minecraft:mob_attack".into(),legacy:false,villager_trade:None};
         assert!(matches_death(&c,101,"minecraft:mob_attack",23));
         assert!(!matches_death(&c,103,"minecraft:mob_attack",23));
         assert!(!matches_death(&c,101,"minecraft:mob_attack",24));

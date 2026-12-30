@@ -916,7 +916,7 @@ pub fn sickness_immune(kind:&str)->bool {
         || kind.starts_with("wither_storm:")
 }
 pub fn sickened_kind(kind:&str)->bool {
-    matches!(kind,"minecraft:zombie"|"minecraft:skeleton"|"minecraft:spider"|"minecraft:creeper"|"minecraft:cow"|"minecraft:pig"|"minecraft:chicken"|"minecraft:villager"|"minecraft:pillager"|"minecraft:vindicator"|"minecraft:iron_golem"|"minecraft:snow_golem"|"minecraft:mooshroom"|"minecraft:bee"|"minecraft:cat"|"minecraft:wolf"|"minecraft:parrot"|"minecraft:phantom")
+    matches!(kind,"minecraft:zombie"|"minecraft:skeleton"|"minecraft:spider"|"minecraft:creeper"|"minecraft:cow"|"minecraft:pig"|"minecraft:chicken"|"minecraft:villager"|"minecraft:zombie_villager"|"minecraft:pillager"|"minecraft:vindicator"|"minecraft:iron_golem"|"minecraft:snow_golem"|"minecraft:mooshroom"|"minecraft:bee"|"minecraft:cat"|"minecraft:wolf"|"minecraft:parrot"|"minecraft:phantom")
 }
 #[cfg(test)]
 mod tests {

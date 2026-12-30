@@ -6242,6 +6242,13 @@ impl Hooks for WitherStormMod {
         sickened::hit(event);
         symbiont_reward::hit(event);
     }
+    fn entity_interact(&self,side:HostSide<'_>,event:&mut EntityInteractEvent<'_>)->Option<InteractionResult>{
+        let HostSide::Server(host)=side else{return None};
+        let entity=u32::try_from(event.entity).ok().and_then(|id|host.entity(id))?;
+        if !sickened::sickened_villager(host,entity){return None}
+        if let Some(p)=host.players().acting_player(){let _=p.action_bar(host,Text::literal("染病村民无法交易，使用金苹果炖菜治愈。"));}
+        Some(InteractionResult::Consume)
+    }
     fn living_death_post(&self,host:&mut dyn ServerHost,event:&mut LivingDeathPostEvent<'_>){
         let reward_tick=*lock(&TICK_COUNTER);
         symbiont_reward::finish(host,event,reward_tick);
@@ -7937,6 +7944,7 @@ fn cure_player_sickness(host:&mut dyn ServerHost,p:PlayerRef)->bool{
     true
 }
 fn cure_mob_sickness(host:&mut dyn ServerHost,e:EntityRef,tags:&[String]){
+    if sickened::field(tags)&&!sickened::restore_villager_trade(host,e){return}
     let Some(l)=host.living(e) else{return};
     let base=tags.iter().find_map(|t|t.strip_prefix("ws_mx_")?.parse::<f64>().ok()).unwrap_or_else(||sickness_base(host,l));
     let mut state=mob_sickness(tags).unwrap_or_else(||logic::Sickness::new(base)); state.cure();
@@ -7946,6 +7954,7 @@ fn cure_mob_sickness(host:&mut dyn ServerHost,e:EntityRef,tags:&[String]){
     sickened::cure_animal_speed(host,e);
     let _=l.set_attribute_base(host,"minecraft:max_health",state.base);
     for t in tags.iter().filter(|t|t.starts_with("ws_mx_")||matches!(t.as_str(),"ws_infected"|SICKENED_TAG)){let _=e.remove_tag(host,t);}
+    if e.tags(host).is_some_and(|t|!t.iter().any(|v|v==SICKENED_TAG||v=="ws_infected")){sickened::clear_villager_trade(host,e);}
     if let Some(mob)=host.mob(e){let _=mob.set_target(host,None);}
     let name=e.name(host).unwrap_or_default();
     if let Some(plain)=name.strip_prefix("患病的"){let _=e.set_custom_name(host,Some(Text::literal(plain.to_string())));let _=e.set_custom_name_visible(host,false);}
