@@ -3159,6 +3159,43 @@ fn sym_player_eligible(host:&mut dyn ServerHost,p:PlayerRef,level:LevelRef)->boo
         && p.entity().level(host).map(|l|l.dimension_id()==level.dimension_id()).unwrap_or(false)
 }
 
+// Original CWSM 3.5 excludes symbionts, storm parts and command blocks.
+fn sym_pulse(host:&mut dyn ServerHost,level:LevelRef,boss:EntityRef,center:[f64;3],release:bool){
+    if !center.iter().all(|v|v.is_finite()){return}
+    let radius=if release{10.0}else{6.0};
+    let players=level.online_players(host).unwrap_or_default();
+    let player_ids:std::collections::HashSet<_>=players.iter().map(|p|p.entity().id()).collect();
+    let eligible=|e:EntityRef,h:&dyn ServerHost| {
+        e.id()!=boss.id()&&e.level(h).is_some_and(|l|l.dimension_id()==level.dimension_id())
+        &&h.living(e).is_some_and(|l|l.health(h).is_some_and(|hp|hp.is_finite()&&hp>0.))
+        &&e.tags(h).is_some_and(|ts|!logic::sym_pulse_protected(&ts)
+            &&core_guard_slot(&ts).is_none()&&defense_slot(&ts).is_none()&&defense_part(&ts).is_none())
+    };
+    let mut targets=Vec::new();
+    for p in players{
+        if !sym_player_eligible(host,p,level){continue}
+        let e=p.entity();
+        if eligible(e,host){if let Some(v)=e.position(host).and_then(|at|logic::sym_pulse_velocity(center,at,radius,release)){targets.push((e,v));}}
+    }
+    let mut nearby=Vec::new();
+    for e in level.entities_in(host,center.map(|v|v-radius),center.map(|v|v+radius)).unwrap_or_default(){
+        if player_ids.contains(&e.id())||!eligible(e,host){continue}
+        let Some(kind)=e.kind(host).map(|k|k.id(host))else{continue};
+        if !logic::sym_pulse_mob_kind(&kind){continue}
+        if let Some(at)=e.position(host){if let Some(v)=logic::sym_pulse_velocity(center,at,radius,release){
+            nearby.push((e,v,logic::distance_sq(center,at)));
+        }}
+    }
+    // Do not scan a whole dimension or overload crowded worlds.
+    nearby.sort_unstable_by(|a,b|a.2.total_cmp(&b.2).then(a.0.id().cmp(&b.0.id())));
+    nearby.dedup_by_key(|v|v.0.id());
+    targets.extend(nearby.into_iter().take(64).map(|(e,v,_)|(e,v)));
+    for (e,v) in targets{
+        let _=e.set_velocity(host,v);
+        if release{let _=e.hurt(host,"minecraft:magic",6.0,Some(boss),Some(boss));}
+    }
+}
+
 static SYMBIONTS: LazyLock<Mutex<HashMap<u32, SymbiontState>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static SUM_NEXT_CHECK: LazyLock<Mutex<HashMap<u32, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 #[derive(Clone)]
@@ -3529,19 +3566,7 @@ fn cast_symbiont_spell(
             play_sound(host, level, "minecraft:entity.blaze.shoot", eye, 2.0, 0.7);
         }
         SPELL_PULSE => {
-            let players: Vec<(u32, [f64; 3])> = level.online_players(host).unwrap_or_default().iter().filter_map(|p| {
-                if !sym_player_eligible(host,*p,level) { return None; }
-                let e = p.entity(); let pp = e.position(host)?;
-                if (pp[0]-bpos[0]).powi(2)+(pp[1]-bpos[1]).powi(2)+(pp[2]-bpos[2]).powi(2) < 10.0*10.0 { Some((e.id(), pp)) } else { None }
-            }).collect();
-            for (pid, pp) in players {
-                if let Some(pe) = host.entity(pid) {
-                    let dx = pp[0]-bpos[0]; let dz = pp[2]-bpos[2];
-                    let dl = (dx*dx+dz*dz).sqrt().max(0.5);
-                    let _ = pe.set_velocity(host, [dx/dl * 1.2, 0.4, dz/dl * 1.2]);
-                    let _ = pe.hurt(host, "minecraft:magic", 6.0, Some(boss), Some(boss));
-                }
-            }
+            sym_pulse(host,level,boss,bpos,true);
             play_sound(host, level, "minecraft:entity.generic.explode", bpos, 2.0, 0.7);
             send_particles(host, level, 0, [bpos[0], bpos[1]+1.0, bpos[2]], [2.2, 1.2, 2.2], 0.35, 35);
         }
@@ -3715,19 +3740,7 @@ fn tick_symbiont_one(host: &mut dyn ServerHost, sid: u32, now: u64) {
             }
             // PulseSpell 的保护期：施法期间持续推开 6 格内实体。
             if st.casting == SPELL_PULSE && st.cast_left > 0 && now % 2 == 0 {
-                let players: Vec<(u32, [f64; 3])> = level.online_players(host).unwrap_or_default().iter().filter_map(|p| {
-                    if !sym_player_eligible(host,*p,level) { return None; }
-                let e = p.entity(); let pp = e.position(host)?;
-                    let d2 = (pp[0]-pos[0]).powi(2)+(pp[1]-pos[1]).powi(2)+(pp[2]-pos[2]).powi(2);
-                    if d2 < 6.0*6.0 { Some((e.id(), pp)) } else { None }
-                }).collect();
-                for (pid, pp) in players {
-                    if let Some(pe) = host.entity(pid) {
-                        let dx = pp[0]-pos[0]; let dz = pp[2]-pos[2];
-                        let dl = (dx*dx+dz*dz).sqrt().max(0.5);
-                        let _ = pe.set_velocity(host, [dx/dl * 0.55, 0.2, dz/dl * 0.55]);
-                    }
-                }
+                sym_pulse(host,level,ent,pos,false);
             }
             if st.cast_left == 0 {
                 let spell = st.casting;

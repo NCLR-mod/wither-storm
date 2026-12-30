@@ -1657,3 +1657,29 @@ mod sym_spell_47_tests{
   assert_eq!((a.len(),b.len()),(8,12));assert_ne!(a,sym_arrow_pattern([0.,64.,0.],[12.,64.,-2.],false,13));assert!(b.iter().all(|(p,q,v)|p.iter().chain(q.iter()).all(|x|x.is_finite())&&(1.3..2.).contains(v)&&p[0].hypot(p[2])<3.001&&(q[0]-12.).abs()<=1.6&&(q[2]+2.).abs()<=1.6));
  }
 }
+
+// Original 3.5 pulse exclusions. Nonliving objects (including falling beacons)
+// are deliberately left alone; native living entities are the supported path.
+pub fn sym_pulse_mob_kind(kind:&str)->bool{
+    !kind.starts_with("wither_storm:")&&!matches!(kind,"minecraft:player"|"minecraft:armor_stand"|"minecraft:interaction"|"minecraft:falling_block"|"minecraft:marker")
+}
+pub fn sym_pulse_protected(tags:&[String])->bool{
+    tags.iter().any(|v|matches!(v.as_str(),"wither_storm"|"ws_core"|"ws_core_visual"|"ws_symbiont"|"ws_fragment"|"ws_cluster"))
+}
+pub fn sym_pulse_velocity(center:[f64;3],at:[f64;3],radius:f64,release:bool)->Option<[f64;3]>{
+    let d=distance_sq(center,at);
+    if !d.is_finite()||!radius.is_finite()||radius<=0.||d>=radius*radius{return None}
+    let dx=at[0]-center[0];let dz=at[2]-center[2];let horizontal=dx.hypot(dz).max(0.5);
+    let (speed,y)=if release{(1.2,0.4)}else{(0.55,0.2)};
+    Some([dx/horizontal*speed,y,dz/horizontal*speed])
+}
+#[test]fn source_sym_pulse_excludes_boss_parts_and_bounds_push(){
+    for id in ["wither_storm:wither_storm","wither_storm:withered_symbiont","wither_storm:bowels_defender","wither_storm:bowels_defender_segment","wither_storm:flight_cluster","minecraft:armor_stand","minecraft:falling_block","minecraft:player"]{assert!(!sym_pulse_mob_kind(id));}
+    for id in ["minecraft:zombie","minecraft:cow","minecraft:iron_golem","minecraft:snow_golem"]{assert!(sym_pulse_mob_kind(id));}
+    for tag in ["wither_storm","ws_core","ws_core_visual","ws_symbiont","ws_fragment","ws_cluster"]{assert!(sym_pulse_protected(&[tag.to_string()]));}
+    assert!(!sym_pulse_protected(&["ws_sickened".into(),"ws_symbiont_add".into()]));
+    assert_eq!(sym_pulse_velocity([0.;3],[3.,0.,0.],6.,false),Some([0.55,0.2,0.]));
+    assert_eq!(sym_pulse_velocity([0.;3],[-8.,0.,0.],10.,true),Some([-1.2,0.4,0.]));
+    assert!(sym_pulse_velocity([0.;3],[0.,6.,0.],6.,false).is_none());
+    assert!(sym_pulse_velocity([0.;3],[f64::NAN,0.,0.],6.,false).is_none());
+}
