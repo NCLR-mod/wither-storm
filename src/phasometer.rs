@@ -9,6 +9,68 @@ use std::collections::HashSet;
 const ITEM: &str = "wither_storm:phasometer";
 const RANGE: f64 = 1024.;
 const USE_TICKS: i32 = 1200;
+const UPGRADED: &str = "IsUpgraded";
+fn is_upgraded(stack:&ItemStack)->bool {
+    let data=inventory_bomb_data(stack);
+    matches!(comp_get(&data,UPGRADED),Some(Tag::Byte(1)|Tag::Short(1)|Tag::Int(1)|Tag::Long(1)))
+}
+/// Percentage of actual consumed units between the current major phase's
+/// threshold and the next major phase. Phase 7 has its existing final torn
+/// threshold; phase 5.5 is gated by the bomb, not a fictitious timer.
+fn phase_progress(stage:u8,consumed:u64)->Option<(u8,u64,u64)> {
+    let i=usize::from(stage);let phase=*STAGE_PHASE.get(i)?;
+    if i==STAGE_REQ.len()-1 {return None}
+    let start_index=STAGE_PHASE.iter().position(|&x|x==phase)?;
+    let start=STAGE_REQ[start_index];
+    let next=STAGE_PHASE.iter().position(|&x|x>phase).map(|i|STAGE_REQ[i]).unwrap_or(FINAL_REQ);
+    let total=next.checked_sub(start).filter(|v|*v>0)?;
+    let consumed=if i==12{consumed.min(STAGE_REQ[13]-1)}else{consumed};
+    let progress=consumed.saturating_sub(start).min(total);
+    Some((phase,progress,total))
+}
+fn progress_text(stage:u8,consumed:u64)->String {
+    let Some((phase,n,d))=phase_progress(stage,consumed)else{return "最终相位".to_owned()};
+    // Floor to tenths of a percent so the bomb-gated 99.999% never rounds to 100%.
+    let tenths=(u128::from(n)*1000/u128::from(d))as u64;
+    let label=if phase==7{"最终撕裂"}else{"下一相位"};
+    let gate=if stage==12{"（需超级炸弹）"}else{""};
+    format!("{label} {}.{}%{gate}",tenths/10,tenths%10)
+}
+/// Resolve the actual selected ultimate target, never an unrelated nearest
+/// entity or a stale player ID in a different dimension.
+fn ultimate_target_name(h:&dyn ServerHost,level:LevelRef,target:Option<u32>)->Option<String>{
+    let id=target?;
+    let p=level.online_players(h)?.into_iter().find(|p|p.entity().id()==id)?;
+    let e=p.entity();
+    if p.is_spectator(h)!=Some(false)||e.level(h)!=Some(level)||e.is_alive(h)!=Some(true){return None}
+    e.name(h).filter(|n|!n.is_empty())
+}
+struct UpgradeRecipe { instrument:ItemKey,diamond:ItemKey,eye:ItemKey }
+impl UpgradeRecipe {
+    fn input<'a>(&self,g:&'a CraftingGrid)->Option<&'a ItemStack>{
+        if g.width!=3||g.height!=3||g.cells.len()!=9{return None}
+        let slots=[None,Some(self.eye),None,Some(self.diamond),Some(self.instrument),Some(self.diamond),None,Some(self.eye),None];
+        for (cell,key) in g.cells.iter().zip(slots){match (cell,key){(None,None)=>{},(Some(s),Some(k)) if s.count()>0&&s.item()==k&&!s.provenance_flagged()=>{},_=>return None}}
+        g.cells[4].as_ref().filter(|stack|!is_upgraded(stack))
+    }
+}
+impl CraftingRecipeKind for UpgradeRecipe {
+    type Value=();
+    fn codec(&self)->Option<CraftingRecipeCodec<()>>{Some(CraftingRecipeCodec::wire())}
+    fn decode(&self,json:&str)->Result<(),String>{let t=json.trim();if t.starts_with('{')&&t.ends_with('}')&&t[1..t.len()-1].trim().is_empty(){Ok(())}else{Err("phasometer upgrade expects an empty object".into())}}
+    fn write(&self,_:&())->Result<String,String>{Ok("{}".into())}
+    fn matches(&self,_:&(),g:CraftingGrid)->bool{self.input(&g).is_some()}
+    fn assemble(&self,_:&(),g:CraftingGrid)->Option<ItemStack>{
+        let mut stack=self.input(&g)?.clone();stack.set_count(1).ok()?;
+        let mut data=inventory_bomb_data(&stack);data.insert(UPGRADED.into(),Tag::Byte(1));
+        let mut patch=Compound::new();patch.insert("minecraft:custom_data".into(),Tag::Compound(data));stack.apply_components(&patch).ok()?;Some(stack)
+    }
+    fn remaining_items(&self,_:&(),g:CraftingGrid)->Option<Vec<Option<ItemStack>>>{self.input(&g)?;Some(vec![None;g.cells.len()])}
+}
+pub fn register_recipe(r:&mut dyn Registrar,instrument:ItemKey){
+    let diamond=r.item_key("minecraft:diamond");let eye=r.item_key("minecraft:ender_eye");
+    r.register_crafting_recipe_serializer("upgrade_phasometer",UpgradeRecipe{instrument,diamond,eye});
+}
 static SCOPING: LazyLock<Mutex<HashSet<u128>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 pub fn reset() {
@@ -90,6 +152,7 @@ const PHASES: [&str; 17] = [
 #[derive(Clone, Copy)]
 struct Reading {
     stage: u8,
+    consumed:u64,
     dying: bool,
     recovery: u32,
     grace: u32,
@@ -140,6 +203,7 @@ fn inspect(h: &dyn ServerHost, p: PlayerRef) -> Option<(Reading, f64)> {
                 id,
                 Reading {
                     stage: s.stage,
+                    consumed:s.consumed,
                     dying: s.dying,
                     recovery: s.recovery_ticks,
                     grace: s.resummon_grace,
@@ -194,11 +258,10 @@ pub fn tick(h: &mut dyn ServerHost, now: u64) {
     for p in players {
         let pe = p.entity();
         let Some(l) = h.living(pe) else { continue };
+        let held=l.used_item_hand(h).and_then(|hand|l.hand_item(h,hand));
         let using = p.is_spectator(h) == Some(false)
             && pe.is_alive(h) == Some(true)
-            && l.used_item_hand(h)
-                .and_then(|hand| l.hand_item(h, hand))
-                .is_some_and(|s| s.count() > 0 && s.item().id(h) == ITEM);
+            && held.as_ref().is_some_and(|s|s.count()>0&&s.item().id(h)==ITEM);
         if using {
             active.insert(p.uuid());
             if !previous.contains(&p.uuid()) {
@@ -213,8 +276,14 @@ pub fn tick(h: &mut dyn ServerHost, now: u64) {
                     );
                 }
             }
+            let upgraded=held.as_ref().is_some_and(is_upgraded);
             let line = inspect(h, p)
-                .map(|(r, d)| r.line(d))
+                .map(|(r,d)| {
+                    let basic=r.line(d);
+                    if !upgraded{return basic}
+                    let target=if r.dying||r.recovery>0||r.grace>0{None}else{p.level(h).and_then(|level|ultimate_target_name(h,level,r.target))}.unwrap_or_else(||"无".into());
+                    format!("{basic} · {} · 终极目标：{target}",progress_text(r.stage,r.consumed))
+                })
                 .unwrap_or_else(|| "相位仪：请瞄准凋零风暴主体".into());
             let _ = p.action_bar(h, Text::literal(line));
         } else if previous.contains(&p.uuid()) {
@@ -280,6 +349,10 @@ pub fn draw_scope(draw: &mut dyn DrawContext) {
 pub struct PhasometerPart;
 #[mod_api::horizon_part]
 impl ItemPart for PhasometerPart {
+    fn tooltip(&self,_:&dyn ClientHost,e:&mut TooltipEvent<'_>){
+        let text=if is_upgraded(e.stack){"已升级：显示相位进度与终极目标"}else{"升级：工作台中心放相位计，上下末影之眼，左右钻石"};
+        e.lines.push((Text::literal(text),if is_upgraded(e.stack){0xFF55FFFF}else{0xFFAAAAAA}));
+    }
     fn use_duration(&self, _: &dyn Host, e: &mut UseDurationEvent<'_>) {
         e.duration = USE_TICKS;
     }
@@ -292,6 +365,32 @@ impl ItemPart for PhasometerPart {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    #[test]
+    fn upgraded_phase_progress_uses_real_major_thresholds_and_bomb_gate(){
+        assert_eq!(phase_progress(0,50),Some((0,50,100)));
+        assert_eq!(phase_progress(2,250),Some((1,150,300)));
+        assert_eq!(phase_progress(10,106900),Some((4,88100,176200)));
+        assert_eq!(phase_progress(12,u64::MAX),Some((5,156399,156400)));
+        assert!(progress_text(12,u64::MAX).contains("99.9%"));
+        assert_eq!(phase_progress(15,580800),Some((7,0,1544200)));
+        assert_eq!(phase_progress(16,FINAL_REQ),None);
+        assert_eq!(phase_progress(17,0),None);
+    }
+    #[test]
+    fn shaped_upgrade_preserves_components_and_rejects_duplicates(){
+        use mod_api::__private::parts_installation::item_key;
+        let recipe=UpgradeRecipe{instrument:item_key(201),diamond:item_key(202),eye:item_key(203)};
+        let mut original=ItemStack::new(recipe.instrument,1).unwrap();
+        let mut data=Compound::new();data.insert("OtherData".into(),Tag::Int(73));let mut patch=Compound::new();patch.insert("minecraft:custom_data".into(),Tag::Compound(data.clone()));patch.insert("minecraft:repair_cost".into(),Tag::Int(9));original.apply_components(&patch).unwrap();
+        let grid=|p:ItemStack|{let s=|k|ItemStack::new(k,2);CraftingGrid::new(3,3,vec![None,s(recipe.eye),None,s(recipe.diamond),Some(p),s(recipe.diamond),None,s(recipe.eye),None]).unwrap()};
+        let g=grid(original.clone());assert!(recipe.matches(&(),g.clone()));
+        let out=recipe.assemble(&(),g.clone()).unwrap();assert!(is_upgraded(&out));assert!(!is_upgraded(&original));assert_eq!(out.count(),1);
+        data.insert(UPGRADED.into(),Tag::Byte(1));assert_eq!(inventory_bomb_data(&out),data);assert_eq!(comp_get(out.components().unwrap().as_nbt(),"minecraft:repair_cost"),Some(&Tag::Int(9)));
+        assert_eq!(recipe.remaining_items(&(),g),Some(vec![None;9]));assert!(!recipe.matches(&(),grid(out)));
+        let mut legacy=original.clone();let mut legacy_data=inventory_bomb_data(&legacy);legacy_data.insert(UPGRADED.into(),Tag::Int(1));let mut legacy_patch=Compound::new();legacy_patch.insert("minecraft:custom_data".into(),Tag::Compound(legacy_data));legacy.apply_components(&legacy_patch).unwrap();assert!(is_upgraded(&legacy));assert!(!recipe.matches(&(),grid(legacy)));
+        let mut bad=grid(original.clone());bad.cells.swap(0,1);assert!(!recipe.matches(&(),bad));
+        let mut extra=grid(original);extra.cells[8]=ItemStack::new(recipe.diamond,1);assert!(!recipe.matches(&(),extra));
+    }
     #[test]
     fn only_real_line_hit_not_nearest() {
         let eye = [0., 1., 0.];
@@ -396,6 +495,7 @@ mod tests {
     #[test]
     fn read_phase_and_real_bomb_gate() {
         let mut r = Reading {
+            consumed:0,
             stage: 12,
             dying: false,
             recovery: 0,

@@ -5697,6 +5697,7 @@ impl Hooks for WitherStormMod {
         amulet::register_recipes(r, amulet);
         let phasometer = r.item_key("wither_storm:phasometer");
         r.item_part(phasometer, phasometer::PhasometerPart);
+        phasometer::register_recipe(r, phasometer);
         let stew = r.item_key("wither_storm:golden_apple_stew");
         r.item_part(stew, GoldenAppleStewPart);
         let pearl_crossbow=r.item_key("wither_storm:crossbow_ender_pearl");
