@@ -1,6 +1,6 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.68-preview"
+version = "1.64.69-preview"
 description = "凋零风暴 1.64.67-preview，追逐结束分心、安全保护、原始随机扫描"
 authors = ["NCLR mods"]
 api = "0.2"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "b1eca7df4f8f0098673f78d095e8467bf62d1bea3b5989ee68144163017d3abd7ae8e9acef1f6ea111bebb61ce1581a022e15b21af283bf873145d4f86abf4d9"
+sha512 = "eec50ca642e9d77f04903d4d666825c296b10670b2e6667c9eec0807e7d40f74c5ddd9e8f7136454c919844e3ba4449dc2a4fb6ffda277bf018ebef7ec80d4cd"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

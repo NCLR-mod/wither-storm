@@ -1,0 +1,9 @@
+# Amulet restoration (1.64.69-preview)
+
+Behavior reference: author's 3.2 changelog, https://github.com/nonamecrackers2/crackers-wither-storm-mod/wiki/3.2-Changelog (also the 2.2 changelog). The Java mod is not open source; this implementation is independently written against the public NCLR API.
+
+- Four per-item UUID bindings, with independent cyan/red/green/white slots and selected-color persistence. Sneak + right-click changes the selected color; right-click a living entity binds it. If a lock flag already exists, binding changes are refused. An original lock UI/gesture is not yet implemented.
+- The upgrade recipe emits a modern `minecraft:custom_data` marker; type mode selects the nearest loaded individual of the bound type, excluding the player holding the amulet.
+- The blue gem reads the server's existing authoritative storm snapshots without a distance cap imposed by rendering; other colors read actual client-visible living entities, so unloaded ordinary mobs cannot be located. The tooltip shows distance when an entity can be resolved. Facing within a 45-degree horizontal sector makes the corresponding jewel pulse; exact original angular/pulsing values and spin are not claimed.
+- The old 32×32 texture is retained byte-for-byte. Disjoint layers extract its exact existing colored pixels; no redrawn art. Native `item_tint_source` and composite item model supply the five independent brightness values. The entity snapshot updates at most every ten client ticks, and per-binding nearest results are reused among render passes. No new network messages.
+- Native tests cover component round-trip, preservation of unrelated data, UUID versus type tracking (including exclusion of the holder) and directional pulse. Package/SDK registration validation is not equivalent to iOS visual or gameplay testing.

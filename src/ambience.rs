@@ -128,6 +128,12 @@ fn ring_roots_at(local:&Local,dim:&str,now:u64,camera:[f64;3])->Vec<RingRoot>{
 pub(crate) fn ring_roots(dim:&str,now:u64,camera:[f64;3])->Vec<RingRoot>{
  ring_roots_at(&lock(&LOCAL),dim,now,camera)
 }
+/// The amulet reads the authoritative nearest live storm even outside render distance.
+pub(crate) fn amulet_root(dim:&str,now:u64,from:[f64;3])->Option<[f64;3]>{
+ if !valid_pos(from){return None}let local=lock(&LOCAL);let (s,seen)=local.latest.as_ref()?;
+ if s.dim!=dim||now<*seen||now-*seen>STALE_AFTER{return None}
+ s.roots.iter().filter(|r|!r.dying).min_by(|a,b|distance(a.pos,from).total_cmp(&distance(b.pos,from))).map(|r|r.pos)
+}
 pub(crate) fn needs_camera(now:u64)->bool{
  lock(&LOCAL).latest.as_ref().is_some_and(|(s,t)|!s.roots.is_empty()&&now.saturating_sub(*t)<=STALE_AFTER)
 }

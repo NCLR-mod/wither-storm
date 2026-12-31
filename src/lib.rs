@@ -12,6 +12,7 @@ mod ambience;
 mod beacon_visual;
 mod beacon_sound;
 mod phasometer;
+mod amulet;
 mod chase;
 mod sickened;
 mod emergency;
@@ -5308,12 +5309,7 @@ fn track_nearest(host: HostSide<'_>, event: &UseItemEvent<'_>, prefix: &str) -> 
     Some(InteractionResult::Success)
 }
 
-#[mod_api::horizon_part]
-impl ItemPart for AmuletPart {
-    fn use_item(&self, host: HostSide<'_>, event: &mut UseItemEvent<'_>) -> Option<InteractionResult> {
-        track_nearest(host, event, "护身符追踪")
-    }
-}
+
 
 
 /// 超级信标 / 辅助信标：空手右键点亮，给范围内玩家上原版信标级增益，之后进入充能冷却。
@@ -5467,9 +5463,6 @@ impl ItemPart for GoldenAppleStewPart {
 }
 
 #[derive(Default)]
-struct AmuletPart;
-
-#[derive(Default)]
 struct WitherStormMod;
 
 fn refresh_held_items(host: &mut dyn ServerHost) {
@@ -5585,11 +5578,14 @@ impl Hooks for WitherStormMod {
         ADOPT_PLAYER_SEEN.store(false,std::sync::atomic::Ordering::Relaxed);
     }
 
+    fn register_item_tint_sources(&self,_cx:&RegistrationContext,event:&mut RegisterItemTintSourcesEvent<'_>){amulet::register_tint(event);}
+    fn item_tint_source(&self,host:&dyn ClientHost,event:&mut ItemTintSourceEvent<'_>){amulet::tint(host,event);}
     fn client_disconnecting(&self, _host: &dyn ClientHost, _event: &mut ClientDisconnectingEvent) {
         lock(&CLIENT_STORMS).clear();
         lock(&CLIENT_CLUSTER_SHAPES).clear();
         lock(&STORM_ANIM).clear();
         ambience::client_reset();
+        amulet::reset();
         beacon_visual::client_reset();
         *lock(&SHAKE_CLIENT) = (0, 0, 0.0);
         CLIENT_SICKNESS.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -5597,6 +5593,7 @@ impl Hooks for WitherStormMod {
 
     fn client_level_unload(&self,_host:&mut dyn ClientHost,_event:&mut ClientLevelUnloadEvent<'_>){
         ambience::client_reset();
+        amulet::reset();
         beacon_visual::client_reset();
         lock(&CLIENT_STORMS).clear();
         lock(&CLIENT_CLUSTER_SHAPES).clear();
@@ -5696,7 +5693,7 @@ impl Hooks for WitherStormMod {
         let formidi = r.item_key("wither_storm:formidi_blade");
         r.item_part(formidi, FormidiBlade);
         let amulet = r.item_key("wither_storm:amulet");
-        r.item_part(amulet, AmuletPart);
+        r.item_part(amulet, amulet::Part);
         let phasometer = r.item_key("wither_storm:phasometer");
         r.item_part(phasometer, phasometer::PhasometerPart);
         let stew = r.item_key("wither_storm:golden_apple_stew");
@@ -6321,6 +6318,7 @@ impl Hooks for WitherStormMod {
         symbiont_reward::hit(event);
     }
     fn entity_interact(&self,side:HostSide<'_>,event:&mut EntityInteractEvent<'_>)->Option<InteractionResult>{
+        let side=match side{HostSide::Client(h)=>return amulet::bind(HostSide::Client(h),event),HostSide::Server(h)=>{if let Some(result)=amulet::bind(HostSide::Server(&mut *h),event){return Some(result)}HostSide::Server(h)}};
         let HostSide::Server(host)=side else{return None};
         let entity=u32::try_from(event.entity).ok().and_then(|id|host.entity(id))?;
         if !sickened::sickened_villager(host,entity){return None}

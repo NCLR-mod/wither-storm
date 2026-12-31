@@ -1,6 +1,37 @@
 {
   "model": {
-    "type": "minecraft:model",
-    "model": "wither_storm:item/amulet"
+    "type": "minecraft:composite",
+    "models": [
+      {
+        "type": "minecraft:model",
+        "model": "wither_storm:item/amulet_base"
+      },
+      {
+        "type": "minecraft:model",
+        "model": "wither_storm:item/amulet_gems",
+        "tints": [
+          {
+            "type": "wither_storm:amulet_pulse",
+            "color": 0
+          },
+          {
+            "type": "wither_storm:amulet_pulse",
+            "color": 1
+          },
+          {
+            "type": "wither_storm:amulet_pulse",
+            "color": 2
+          },
+          {
+            "type": "wither_storm:amulet_pulse",
+            "color": 3
+          },
+          {
+            "type": "wither_storm:amulet_pulse",
+            "color": 4
+          }
+        ]
+      }
+    ]
   }
 }

@@ -6,9 +6,11 @@
     "wither_storm:amulet"
   ],
   "result": {
-    "nbt": {
-      "TrackEntityTypes": true
-    },
-    "id": "wither_storm:amulet"
+    "id": "wither_storm:amulet",
+    "components": {
+      "minecraft:custom_data": {
+        "TrackEntityTypes": 1
+      }
+    }
   }
 }

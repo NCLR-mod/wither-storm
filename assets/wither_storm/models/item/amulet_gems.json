@@ -1,0 +1,1 @@
+{"parent": "minecraft:item/generated", "textures": {"layer0": "wither_storm:item/amulet_part_1", "layer1": "wither_storm:item/amulet_part_2", "layer2": "wither_storm:item/amulet_part_3", "layer3": "wither_storm:item/amulet_part_4", "layer4": "wither_storm:item/amulet_part_5"}}
