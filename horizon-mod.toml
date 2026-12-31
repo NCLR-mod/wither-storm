@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.65-preview"
-description = "凋零风暴 1.64.65-preview：原版护身符持有者优先追踪，保留独立光柱扫描"
+version = "1.64.66-preview"
+description = "凋零风暴 1.64.66-preview：原版护身符持有者优先追踪，保留独立光柱扫描"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "9f49ddebee227d32f9767c0bfc99f018791cc040bd427097d2dfebb1eef398eb34ce9d5fe427267541afb33bbce1e735f4ea0fce88aae6e147db1f4b02ae5121"
+sha512 = "e0ff20631e5f3cc5cdeff27119ec42698143b03d350f1780c728cbb755d665bb0d71f731120ee0c09308bf29a6268850917a813e1dc3ec082d05478f978706bc"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

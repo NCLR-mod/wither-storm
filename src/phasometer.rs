@@ -95,6 +95,7 @@ struct Reading {
     grace: u32,
     hole: bool,
     target: Option<u32>,
+    chasing: bool,
 }
 impl Reading {
     fn line(self, distance: f64) -> String {
@@ -105,8 +106,10 @@ impl Reading {
             "暂时倒下"
         } else if self.grace > 0 {
             "召唤保护"
+        } else if self.chasing && self.target.is_some() {
+            "加速追逐中"
         } else if self.target.is_some() {
-            "追踪中"
+            "普通跟随"
         } else {
             "未追踪"
         };
@@ -136,6 +139,7 @@ fn inspect(h: &dyn ServerHost, p: PlayerRef) -> Option<(Reading, f64)> {
                     grace: s.resummon_grace,
                     hole: s.hole_open,
                     target: s.target_id,
+                    chasing: s.chase.active(),
                 },
             )
         })
@@ -390,7 +394,11 @@ mod tests {
             grace: 0,
             hole: false,
             target: Some(42),
+            chasing: false,
         };
+        assert!(r.line(50.).contains("普通跟随"));
+        r.chasing=true;
+        assert!(r.line(50.).contains("加速追逐"));
         assert!(r.line(50.).contains("5.5") && r.line(50.).contains("可使用超级炸弹"));
         r.recovery = 10;
         assert!(r.line(50.).contains("不可使用超级炸弹") && r.line(50.).contains("暂时倒下"));

@@ -1475,13 +1475,17 @@ mod ultimate_target_tests{
 /// Visible, bounded follow motion. Preserve a stage-dependent standoff, smooth direction
 /// changes, and cap each step by the remaining gap so it cannot run through the target.
 pub fn flight_horizontal(stage:u8,delta:Option<[f64;2]>,previous:[f64;2])->[f64;2] {
+    flight_horizontal_mode(stage,delta,previous,false)
+}
+pub fn flight_horizontal_mode(stage:u8,delta:Option<[f64;2]>,previous:[f64;2],chase:bool)->[f64;2] {
     let Some([dx,dz])=delta else{return [0.;2]};
     let distance=hypot2(dx,dz);
     let standoff=match stage{0..=3=>12.,4..=8=>18.,_=>34.};
     if !distance.is_finite()||distance<=standoff||distance>FLIGHT_TRACK_RANGE{return [0.;2]}
     let gap=distance-standoff;
-    let max_speed=if stage>=9{0.36}else{0.42};
-    let speed=(if stage>=9{0.075+gap*0.004}else{0.10+gap*0.006}).min(max_speed).min(gap);
+    let chasing=chase&&stage>=9;
+    let max_speed=if chasing{super::chase::SPEED}else if stage>=9{0.36}else{0.42};
+    let speed=(if chasing{max_speed}else if stage>=9{0.075+gap*0.004}else{0.10+gap*0.006}).min(max_speed).min(gap);
     let direction=[dx/distance,dz/distance];
     let mut step=std::array::from_fn(|i|{
         let old=if previous[i].is_finite(){previous[i].clamp(-max_speed,max_speed)}else{0.};
@@ -1912,4 +1916,18 @@ pub fn resummon_grace_step(ticks:u32)->u32{ticks.min(RESUMMON_GRACE_TICKS).satur
  assert_eq!(resummon_grace_step(3600),3599);
  assert_eq!(resummon_grace_step(1),0);
  assert_eq!(resummon_grace_step(0),0);
+}
+
+#[test]fn chase_speed_is_distinct_bounded_and_preserves_normal_motion(){
+ let d=Some([200.,0.]);let normal=flight_horizontal(10,d,[0.;2]);
+ assert!(normal[0]<=0.36);
+ let mut fast=[0.;2];
+ for _ in 0..60 {fast=flight_horizontal_mode(10,d,fast,true);}
+ assert!((fast[0]-super::chase::SPEED).abs()<1e-8);
+ assert_eq!(flight_horizontal_mode(10,None,fast,true),[0.;2]);
+ assert_eq!(flight_horizontal_mode(10,Some([513.,0.]),fast,true),[0.;2]);
+ assert_eq!(flight_horizontal_mode(10,Some([34.,0.]),fast,true),[0.;2]);
+ assert!(flight_horizontal_mode(10,Some([34.001,0.]),fast,true)[0]<=0.0010000001);
+ assert_eq!(flight_horizontal_mode(8,d,[0.;2],true),flight_horizontal(8,d,[0.;2]));
+ assert_eq!(flight_horizontal_mode(10,d,normal,false),flight_horizontal(10,d,normal));
 }

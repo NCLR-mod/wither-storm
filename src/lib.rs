@@ -12,6 +12,7 @@ mod ambience;
 mod beacon_visual;
 mod beacon_sound;
 mod phasometer;
+mod chase;
 mod sickened;
 mod emergency;
 mod tractor_sickness;
@@ -2093,7 +2094,7 @@ struct ServerStorm {
     head_rays: [Option<HeadRay>;3],
     beam_contacts: Vec<(EntityRef,u128)>,
     head_ray_stage: u8,
-    stationary_ticks: u32,
+    chase: chase::Chase,
     /// 原版 phase7 的腹腔洞口：持命令方块工具 6~10 分钟后打开（或 consumed 达最终阈值自动撕开）。
     hole_open: bool,
     hole_timer: u32,
@@ -4973,7 +4974,7 @@ impl ItemPart for StormCore {
         setup_boss_bar(host, &bar_id, 0, &[player_ref]);
         lock(&STORMS).insert(
             id,
-            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, resummon_grace: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, resummon_grace: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, chase: chase::Chase::new(0), hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
         );
         lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
         if burst {
@@ -5542,12 +5543,13 @@ impl Hooks for WitherStormMod {
         sickened::reset();
         tractor_sickness::reset();
         emergency::reset();
-        let states:Vec<_>=lock(&STORMS).iter().map(|(id,st)|(*id,st.consumed,st.recovery_ticks,st.resummon_grace,st.hole_open,st.hole_timer,st.hole_need,st.dying||st.lethal_pending,st.death_ticks)).collect();
-        for (id,consumed,recovery,grace,open,elapsed,need,dying,death_tick) in states {
+        let states:Vec<_>=lock(&STORMS).iter().map(|(id,st)|(*id,st.consumed,st.recovery_ticks,st.resummon_grace,st.hole_open,st.hole_timer,st.hole_need,st.dying||st.lethal_pending,st.death_ticks,st.chase)).collect();
+        for (id,consumed,recovery,grace,open,elapsed,need,dying,death_tick,chase_state) in states {
             if let Some(ent) = host.entity(id) {
                 save_consumed_tag(host, ent, consumed);
                 save_recovery_tag(host, ent, recovery);
                 save_resummon_grace_tag(host,ent,grace);
+                chase::save(host,ent,chase_state);
                 if open||need>0{save_hole(host,ent,open,elapsed,need);}
                 if dying { let _ = save_collapse_checkpoint(host,ent,death_tick.min(logic::COLLAPSE_TICKS)); }
             }
@@ -7152,8 +7154,9 @@ impl Hooks for WitherStormMod {
                 if let Some(cid) = core_id {
                         tick_core_fight(host, id, cid);
                     }
-                    // Keep the stage-scaled hovering distance but approach a fleeing
-                    // player visibly, without the old >77 block dead zone or 30-minute gate.
+                    // Normal pursuit is always available. A distinct source-like
+                    // chase temporarily accelerates it after major evolution or
+                    // thirty minutes inside the eight-chunk stationary circle.
                     let phase_now = STAGE_PHASE[stage.min(16) as usize];
                     let big = phase_now > 3;
                     let body_yaw_deg = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
@@ -7171,6 +7174,20 @@ impl Hooks for WitherStormMod {
                     let target_id_now=chosen.map(|p|p.id);
                     let motion_target=chosen.map(|p|p.pos);
                     let shot_target=ordinary.map(|p|p.pos);
+                    let chase_target=chosen.and_then(|p|{
+                        let uuid=host.entity(p.id)?.uuid(host)?;
+                        let chunk=logic::chunk_for_position(p.pos)?;
+                        Some((uuid,chunk,logic::hypot2(p.pos[0]-pos[0],p.pos[2]-pos[2])))
+                    });
+                    let (chasing,checkpoint)={
+                        let mut m=lock(&STORMS);
+                        let Some(st)=m.get_mut(&id) else{continue};
+                        let transition=if resummon_grace{false}else{st.chase.step(phase_now,chase_target,now)};
+                        let active=!resummon_grace&&chase_target.is_some()&&st.chase.active();
+                        let checkpoint=transition||(!resummon_grace&&phase_now>=4&&chase_target.is_some()&&age%100==0);
+                        (active,checkpoint.then_some(st.chase))
+                    };
+                    if let Some(saved)=checkpoint{chase::save(host,ent,saved);}
                     // 原版高度：由机身宽度*1.5 半径扫描最高地表（此处用中心±半径5点采样保持性能），
                     // yToStart=min(levelHeight-1, bbox.maxY)，phase<=3 悬停 +10 格，phase>3 悬停 +75 格。
                     let gx = pos[0].floor() as i32;
@@ -7211,7 +7228,7 @@ impl Hooks for WitherStormMod {
                         }
                     };
                     let delta = motion_target.map(|tp|[tp[0]-pos[0],tp[2]-pos[2]]);
-                    [nvx,nvz] = logic::flight_horizontal(stage, delta, [nvx,nvz]);
+                    [nvx,nvz] = logic::flight_horizontal_mode(stage, delta, [nvx,nvz], chasing);
                     let dy_goal = target_y - pos[1];
                     if dy_goal.abs() > 0.05 {
                         nvy = (dy_goal * ascend_speed).clamp(-0.22, 0.45);
@@ -9181,7 +9198,7 @@ fn try_altar_summon(host: &mut dyn ServerHost, level: LevelRef, dimension: &str,
     setup_boss_bar(host, &bar_id, 0, &bar_players);
     lock(&STORMS).insert(
         id,
-        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, resummon_grace: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, stationary_ticks: 0, hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, resummon_grace: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, chase: chase::Chase::new(0), hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
     );
     lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
     sync_stage(host, id, 0, level);
@@ -10235,6 +10252,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
         let bar_id = format!("wither_storm:bar_{id}");
         let players = level.online_players(host).unwrap_or_default();
         let (hole_open,hole_timer,hole_need)=read_hole(&tags);
+        let saved_chase=host.entity(id).map(|e|chase::read(host,e,STAGE_PHASE[stage as usize])).unwrap_or_else(||chase::Chase::new(STAGE_PHASE[stage as usize]));
         setup_boss_bar(host, &bar_id, stage, &players);
         lock(&STORMS).insert(id, ServerStorm {
             stage,
@@ -10269,7 +10287,7 @@ fn adopt_storms(host: &mut dyn ServerHost) {
             vz: 0.0,
             target_id: None,
             last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255,
-            stationary_ticks: 0, hole_open, hole_timer, hole_need,
+            chase: saved_chase, hole_open, hole_timer, hole_need,
             shot_cd: 20,
             head_injury: [0; 3],
             head_hits: [0; 3],
