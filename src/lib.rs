@@ -7172,7 +7172,7 @@ impl Hooks for WitherStormMod {
                         });
                     let (chosen,ordinary)=logic::flight_targets(phase_now,resummon_grace,pos,candidates);
                     let target_id_now=chosen.map(|p|p.id);
-                    let motion_target=chosen.map(|p|p.pos);
+                    let mut motion_target=chosen.map(|p|p.pos);
                     let shot_target=ordinary.map(|p|p.pos);
                     let chase_target=chosen.and_then(|p|{
                         let uuid=host.entity(p.id)?.uuid(host)?;
@@ -7188,6 +7188,26 @@ impl Hooks for WitherStormMod {
                         (active,checkpoint.then_some(st.chase))
                     };
                     if let Some(saved)=checkpoint{chase::save(host,ent,saved);}
+                    // Preserve the true ultimate target for chase bookkeeping
+                    // and amulet priority. During distraction only the actual
+                    // motion destination changes; no head locks or extra chunks.
+                    let distraction={lock(&STORMS).get(&id).map(|s|s.chase).filter(|c|c.distracted())};
+                    if let Some(c)=distraction{
+                        motion_target=None;
+                        if let Some(player)=chosen{
+                            let goal=c.waypoint().or_else(||{
+                                if checkpoint.is_none()&&age%100!=0{return None}
+                                let w=chase::choose_waypoint(pos,player.pos,now^id as u64,|p|level.is_loaded(host,p))?;
+                                let saved={let mut m=lock(&STORMS);let s=m.get_mut(&id)?;
+                                    s.chase.set_waypoint(w).then_some(s.chase)};
+                                if let Some(saved)=saved{chase::save(host,ent,saved);Some(w)}else{None}
+                            });
+                            if let Some([x,z])=goal{
+                                let goal=[x as f64+0.5,pos[1],z as f64+0.5];
+                                if level.is_loaded(host,goal.map(|v|v.floor()as i32)){motion_target=Some(goal);}
+                            }
+                        }
+                    }
                     // 原版高度：由机身宽度*1.5 半径扫描最高地表（此处用中心±半径5点采样保持性能），
                     // yToStart=min(levelHeight-1, bbox.maxY)，phase<=3 悬停 +10 格，phase>3 悬停 +75 格。
                     let gx = pos[0].floor() as i32;
@@ -7520,10 +7540,13 @@ fn storm_targetable(host:&dyn ServerHost,e:EntityRef,storm_id:u32,phase:u8)->boo
     if e.tags(host).is_none_or(|tags|tags.iter().any(|v|matches!(v.as_str(),"wither_storm"|"ws_core"|"ws_minion"|"ws_infected"|"ws_symbiont"|"ws_symbiont_add"|"ws_cluster"|FRAGMENT_MARK|BOMB_TAG))){return false}
     host.living(e).is_some_and(|l|l.health(host).is_some_and(|hp|hp.is_finite()&&hp>0.))
 }
+fn distraction_protection(id:u32)->chase::Protection{
+    lock(&STORMS).get(&id).map_or(chase::Protection::None,|s|s.chase.protection())
+}
 fn storm_attack_target(host:&mut dyn ServerHost,level:LevelRef,id:u32,phase:u8,apex:[f64;3],range:f64)->Option<[f64;3]>{
     // Avoid player splash damage while the resummoned storm has its
     // source three-minute protection. Mob-only tractor beams still run.
-    if grace_active(id){return None}
+    if grace_active(id)||distraction_protection(id).projectiles(){return None}
     let players=level.online_players(host).unwrap_or_default();
     let player_ids:std::collections::HashSet<_>=players.iter().map(|p|p.entity().id()).collect();
     let mut candidates:Vec<(u32,[f64;3],f64)>=Vec::new();
@@ -7652,7 +7675,7 @@ fn spawn_normal_skull(
     apex: [f64; 3],
     target: [f64; 3],
 ) -> bool {
-    if grace_active(storm_id){return false}
+    if grace_active(storm_id)||distraction_protection(storm_id).projectiles(){return false}
     let owner: Option<u128> = None; // API 暂未向 ServerHost 暴露实体 UUID 读取
     let nbt = storm_skull_nbt(owner, apex, target, 1.05, false, false);
     // 朝目标方向前移 2.2 格再生成，避免无 Owner 的头颅第一 tick 撞进风暴自身碰撞箱。
@@ -7674,7 +7697,7 @@ fn spawn_flaming_skull(
     target: [f64; 3],
     blue: bool,
 ) -> bool {
-    if grace_active(storm_id){return false}
+    if grace_active(storm_id)||distraction_protection(storm_id).projectiles(){return false}
     let owner: Option<u128> = None; // API 暂未向 ServerHost 暴露实体 UUID 读取
     let spd = if blue { 0.8 } else { 0.85 };
     let nbt = storm_skull_nbt(owner, apex, target, spd, blue, true);
@@ -7870,15 +7893,17 @@ fn pull_entities_original(
 
     // 玩家：原版通过牵引光束/头部目标以 0.2 拉向头部；进入头 BB（x±2, y-4..+2, z±2）
     // 会被咬合造成原版 AttackDamage=3.5 伤害，而不是被吸收盒吞噬。
+    let protection=distraction_protection(id);
     if !grace_active(id)&&!beam_geoms.is_empty() {
         for p in &players {
             let pe = p.entity();
+            if protection.player(p.uuid()){continue}
             if !logic::beam_player_eligible(p.is_creative(host),p.is_spectator(host),pe.is_alive(host)){continue}
             let Some(pp) = pe.position(host) else { continue };
             let pid = pe.id();
             if let Some((_,a, _)) = inside_beam([pp[0],pp[1]+0.9,pp[2]]).filter(|(_,a,_)|level.clip(host,*a,[pp[0],pp[1]+0.9,pp[2]],ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border)) {
                 let v = logic::pull_velocity([pp[0],pp[1]+0.9,pp[2]],a,0.2);
-                if pe.set_velocity(host,v){tractor_sickness::pulled(host,*p,now);}
+                if p.set_velocity(host,v){tractor_sickness::pulled(host,*p,now);}
             }
             let mut chomped = None;
             for (slot,beam) in &beam_geoms {
@@ -8003,7 +8028,7 @@ fn pull_entities_original(
         // rays never chase a target; any live eligible mob inside a visible
         // ray is pulled toward its center (original CWSM 3.3).
         if living.is_some(){
-            if mob_budget==0||!mob_beam_eligible(host,other,id,phase){continue}
+            if protection.mobs()||mob_budget==0||!mob_beam_eligible(host,other,id,phase){continue}
             let Some((slot,beam))=visible_mob_beam(host,level,&beam_geoms,ep3,beam_scale)else{continue};
             mob_budget-=1;
             let head_dist=logic::distance_sq(beam.origin,ep3).sqrt();
@@ -8057,6 +8082,7 @@ fn pull_live_mob(host:&mut dyn ServerHost,l:LevelRef,e:EntityRef,p:[f64;3],beam:
 // ray geometry, dimension, native ID+UUID, eligibility and LOS rechecked
 // before every intervening pull. Do not swallow or grow twice.
 fn tick_cached_mob_beam_pulls(host:&mut dyn ServerHost,l:LevelRef,storm:EntityRef,id:u32,stage:u8){
+ if distraction_protection(id).mobs(){if let Some(st)=lock(&STORMS).get_mut(&id){st.beam_contacts.clear();}return}
  let contacts=lock(&STORMS).get(&id).map(|st|st.beam_contacts.clone()).unwrap_or_default();
  if contacts.is_empty(){return}
  let beams:Vec<_>=head_rays(id,stage).into_iter().enumerate().filter_map(|(i,ray)|ray.map(|r|(i,r.beam))).collect();
@@ -9998,7 +10024,7 @@ fn sync_fragment_collapse(host:&mut dyn ServerHost,level:LevelRef,id:u32,ticks:u
     }
 }
 
-fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef, anchor: [f64;3], target: [f64;3], now: u64) -> (Option<HeadRay>, bool) {
+fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef, anchor: [f64;3], target: [f64;3], now: u64, protection:chase::Protection) -> (Option<HeadRay>, bool) {
     let Some(mut beam) = logic::Beam::toward(anchor,target,FRAGMENT_BEAM_LEN) else { return (None,false) };
     let Some(hit) = level.clip(host,anchor,beam.endpoint(),ClipBlock::Collider,ClipFluid::None) else { return (None,false) };
     let clipped=!hit.miss||hit.world_border;
@@ -10010,12 +10036,13 @@ fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef
     let player_ids: Vec<_> = players.iter().map(|p| p.entity().id()).collect();
     for p in players {
         let e=p.entity();
+        if protection.player(p.uuid()){continue}
         if !logic::beam_player_eligible(p.is_creative(host),p.is_spectator(host),e.is_alive(host)){continue}
         let Some(pos) = e.position(host) else { continue };
         let pp = [pos[0],pos[1]+0.9,pos[2]];
         if !logic::tractor_contains_with_length(beam,pp,scale,FRAGMENT_BEAM_LEN)||
             !level.clip(host,anchor,pp,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border){continue}
-        let _ = e.set_velocity(host,logic::pull_velocity(pp,anchor,0.2));
+        let _ = p.set_velocity(host,logic::pull_velocity(pp,anchor,0.2));
         if logic::in_range(pp,anchor,2.5) && now % 10 == 0 {
             let _ = e.hurt(host,"minecraft:mob_attack",3.5,Some(fragment),Some(fragment));
             bite = true;
@@ -10037,7 +10064,7 @@ fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef
         let pp = [pos[0],pos[1]+0.5,pos[2]];
         if !logic::tractor_contains_with_length(beam,pp,scale,FRAGMENT_BEAM_LEN){continue}
         let item=host.item_entity(e).and_then(|i|i.stack(host));
-        if item.is_none()&&!mob_beam_eligible(host,e,fragment.id(),6){continue}
+        if item.is_none()&&(protection.mobs()||!mob_beam_eligible(host,e,fragment.id(),6)){continue}
         budget-=1;
         if !level.clip(host,anchor,pp,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border){continue}
         if let Some(item) = item {
@@ -10083,12 +10110,12 @@ fn tick_fragments(host: &mut dyn ServerHost, now: u64) {
     let fragments: Vec<_> = lock(&FRAGMENTS).iter().map(|(&id, &f)| (id,f)).collect();
     if fragments.is_empty() { return; }
     let parent_ids: Vec<_> = lock(&STORMS).iter().filter(|(_, st)| st.stage >= 13 && st.recovery_ticks == 0 && st.resummon_grace==0 && !st.dying && !st.lethal_pending)
-        .map(|(&id, st)| (id,st.core_id.map(|_| st.core_hp))).collect();
+        .map(|(&id, st)| (id,st.core_id.map(|_| st.core_hp),st.chase.protection())).collect();
     let mut parents = HashMap::new();
-    for (id,core_hp) in parent_ids {
+    for (id,core_hp,protection) in parent_ids {
         if let Some(parent) = host.entity(id) {
             if let (Some(group),Some(level),Some(pos)) = (parent.uuid(host),parent.level(host),parent.position(host)) {
-                parents.insert(group,(level.dimension_id().to_string(),pos,parent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0),core_hp));
+                parents.insert(group,(level.dimension_id().to_string(),pos,parent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0),core_hp,protection));
             }
         }
     }
@@ -10113,7 +10140,7 @@ fn tick_fragments(host: &mut dyn ServerHost, now: u64) {
             }
             None=>{}
         }
-        let Some((dimension, parent_pos, parent_yaw, core_hp)) = parents.get(&identity.group) else {
+        let Some((dimension, parent_pos, parent_yaw, core_hp, protection)) = parents.get(&identity.group) else {
             clear_fragment_clusters(host,id);
             if now % 10 == 0 { sync_fragment(host,level,id,0.0,None,false); }
             continue;
@@ -10146,8 +10173,8 @@ fn tick_fragments(host: &mut dyn ServerHost, now: u64) {
         let _=ent.set_rotation(host,yaw,0.0);
         let anchor=head_anchors(pos,yaw as f64,FRAGMENT_STAGE)[0];
         let target=std::array::from_fn(|i|anchor[i]+dir[i]*FRAGMENT_BEAM_LEN);
-        let (endpoint,mut bite)=fragment_beam(host,level,ent,anchor,target,now);
-        if (now/2+identity.role as u64*20)%50==0 {
+        let (endpoint,mut bite)=fragment_beam(host,level,ent,anchor,target,now,*protection);
+        if !protection.projectiles()&&(now/2+identity.role as u64*20)%50==0 {
             if let Some(aim)=storm_attack_target(host,level,id,6,anchor,72.) {
                 let owner=ent.uuid(host);let nbt=storm_skull_nbt(owner,anchor,aim,0.9,false,false);
                 let _=host.summon(level.dimension_id(),"minecraft:wither_skull",anchor,nbt);

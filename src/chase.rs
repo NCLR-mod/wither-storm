@@ -10,6 +10,29 @@ pub const DURATION: u32 = 12_000;
 pub const SPEED: f64 = 11.45 / 20.;
 pub const RADIUS: i64 = 8;
 const NEAR: f64 = 80.; // Existing phase-four+ horizontal consumption radius.
+// Documented base settings; the original random modifiers are not exposed.
+// The 512-block port bound is intentionally stricter than original 1000+range.
+const WAIT: u32 = 2 * 60 * 20;
+const DISTRACTED: u32 = 25 * 60 * 20;
+const MIN_DISTRACTION: f64 = NEAR + 50.;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Protection {
+    None,
+    Waiting(u128),
+    Distracted,
+}
+impl Protection {
+    pub fn player(self, uuid: u128) -> bool {
+        matches!(self, Self::Distracted) || self == Self::Waiting(uuid)
+    }
+    pub fn mobs(self) -> bool {
+        self == Self::Distracted
+    }
+    // Skull splash cannot be scoped to the chase target in the port.
+    pub fn projectiles(self) -> bool {
+        self != Self::None
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Chase {
@@ -19,6 +42,9 @@ pub struct Chase {
     stationary: u32,
     remaining: u32,
     released: bool,
+    wait: u32,
+    distracted: u32,
+    waypoint: Option<[i32; 2]>,
 }
 impl Chase {
     pub const fn new(phase: u8) -> Self {
@@ -29,10 +55,53 @@ impl Chase {
             stationary: 0,
             remaining: 0,
             released: false,
+            wait: 0,
+            distracted: 0,
+            waypoint: None,
         }
     }
     pub fn active(self) -> bool {
         self.remaining > 0 && self.target.is_some()
+    }
+    pub fn protection(self) -> Protection {
+        if self.distracted > 0 {
+            Protection::Distracted
+        } else if self.wait > 0 {
+            self.target.map_or(Protection::None, Protection::Waiting)
+        } else {
+            Protection::None
+        }
+    }
+    pub fn waiting(self) -> bool {
+        self.wait > 0
+    }
+    pub fn distracted(self) -> bool {
+        self.distracted > 0
+    }
+    pub fn waypoint(self) -> Option<[i32; 2]> {
+        self.waypoint
+    }
+    pub fn set_waypoint(&mut self, p: [i32; 2]) -> bool {
+        if !self.distracted() || !valid_waypoint(p) || self.waypoint.is_some() {
+            return false;
+        }
+        self.waypoint = Some(p);
+        true
+    }
+    fn clear_distraction(&mut self) {
+        self.wait = 0;
+        self.distracted = 0;
+        self.waypoint = None;
+    }
+    fn try_distraction(&mut self, distance: f64) {
+        if distance > logic::FLIGHT_TRACK_RANGE {
+            return;
+        }
+        if distance <= MIN_DISTRACTION {
+            self.wait = WAIT;
+        } else {
+            self.distracted = DISTRACTED;
+        }
     }
     // The state is keyed by real player UUID, not an entity ID which may be
     // reused after death/reconnect. No player, no ticking or force-loading.
@@ -46,6 +115,7 @@ impl Chase {
         let major = phase > self.phase;
         self.phase = phase;
         if major {
+            self.clear_distraction();
             self.remaining = DURATION;
             self.released = false;
         }
@@ -66,6 +136,7 @@ impl Chase {
             if self.target.is_some() && !major {
                 self.remaining = 0;
             }
+            self.clear_distraction();
             self.target = Some(uuid);
             self.anchor = chunk;
             self.stationary = 0;
@@ -83,8 +154,22 @@ impl Chase {
         }
         let started = self.remaining == 0 && self.stationary >= STATIONARY;
         if started {
+            self.clear_distraction();
             self.remaining = DURATION;
             self.released = false;
+        }
+        // Follow the real target for identity and stationarity even while
+        // distracted; a fresh major phase or a new target cancels this state.
+        if self.wait > 0 {
+            self.wait -= 1;
+            if self.wait == 0 && distance > MIN_DISTRACTION {
+                self.distracted = DISTRACTED;
+            }
+        } else if self.distracted > 0 {
+            self.distracted -= 1;
+            if self.distracted == 0 {
+                self.waypoint = None;
+            }
         }
         // Once the chase target leaves the tracked circle, the clock stays
         // released even if the target subsequently stops or comes back.
@@ -101,6 +186,7 @@ impl Chase {
                 self.released = false;
                 self.stationary = 0;
                 self.anchor = chunk;
+                self.try_distraction(distance);
             }
         }
         old.phase != self.phase
@@ -108,9 +194,56 @@ impl Chase {
             || old.anchor != self.anchor
             || old.released != self.released
             || (old.remaining == 0) != (self.remaining == 0)
+            || (old.wait == 0) != (self.wait == 0)
+            || (old.distracted == 0) != (self.distracted == 0)
+            || old.waypoint != self.waypoint
             || major
             || started
     }
+}
+fn valid_waypoint(p: [i32; 2]) -> bool {
+    logic::chunk_for_position([p[0] as f64, 64., p[1] as f64]).is_some()
+}
+// Choose a bounded, loaded, off-target location. No structure search or new
+// chunk tickets. Prefer away from the chase target, but try alternate angles
+// in stepped order to allow loaded terrain near a player. Never walk into a
+// world-border or choose an unloaded cell. The saved goal is not retargeted
+// as the player moves; normal scanning/terrain animation keeps running.
+pub fn choose_waypoint(
+    origin: [f64; 3],
+    target: [f64; 3],
+    seed: u64,
+    mut loaded: impl FnMut([i32; 3]) -> bool,
+) -> Option<[i32; 2]> {
+    if origin.iter().chain(target.iter()).any(|v| !v.is_finite()) {
+        return None;
+    }
+    let away = [origin[0] - target[0], origin[2] - target[2]];
+    let base = away[1].atan2(away[0]);
+    let jitter = (super::rnd01(seed) - 0.5) * 0.9;
+    let sign = if super::rnd64(seed) & 1 == 0 { 1. } else { -1. };
+    for distance in [96., 64., 48.] {
+        for turn in [0., 0.6, -0.6, 1.2, -1.2] {
+            let angle = base + jitter + turn * sign;
+            let p = [
+                (origin[0] + angle.cos() * distance).floor() as i32,
+                (origin[2] + angle.sin() * distance).floor() as i32,
+            ];
+            if !valid_waypoint(p) {
+                continue;
+            }
+            let before = logic::hypot2(origin[0] - target[0], origin[2] - target[2]);
+            let after = logic::hypot2(p[0] as f64 - target[0], p[1] as f64 - target[2]);
+            if after <= before + 16. {
+                continue;
+            }
+            let cell = [p[0], origin[1].floor().clamp(-63., 319.) as i32, p[1]];
+            if loaded(cell) {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 fn within(a: [i32; 2], b: [i32; 2]) -> bool {
     let dx = i64::from(a[0]) - i64::from(b[0]);
@@ -131,6 +264,17 @@ fn encode(s: &Chase) -> Result<Compound, AttachmentError> {
         ("stationary".into(), Tag::Int(s.stationary as i32)),
         ("remaining".into(), Tag::Int(s.remaining as i32)),
         ("released".into(), Tag::Byte(s.released as i8)),
+        ("wait".into(), Tag::Int(s.wait as i32)),
+        ("distracted".into(), Tag::Int(s.distracted as i32)),
+        ("waypoint".into(), Tag::Byte(s.waypoint.is_some() as i8)),
+        (
+            "waypoint_x".into(),
+            Tag::Int(s.waypoint.unwrap_or([0; 2])[0]),
+        ),
+        (
+            "waypoint_z".into(),
+            Tag::Int(s.waypoint.unwrap_or([0; 2])[1]),
+        ),
     ]))
 }
 fn decode(t: &Compound) -> Result<Chase, AttachmentError> {
@@ -157,6 +301,31 @@ fn decode(t: &Compound) -> Result<Chase, AttachmentError> {
         Some(Tag::Byte(1)) => true,
         _ => return Err(wrong()),
     };
+    // Old chase_v1 saves lack all five distraction keys; retain existing
+    // phase, target and countdown. Partial or invalid new state fails closed.
+    let keys = ["wait", "distracted", "waypoint", "waypoint_x", "waypoint_z"];
+    let none = keys.iter().all(|k| !t.contains_key(&(*k).into()));
+    let (wait, distracted, waypoint) = if none {
+        (0, 0, None)
+    } else {
+        let wait = u32::try_from(int("wait")?).map_err(|_| wrong())?;
+        let distracted = u32::try_from(int("distracted")?).map_err(|_| wrong())?;
+        let p = [int("waypoint_x")?, int("waypoint_z")?];
+        let waypoint = match t.get(&"waypoint".into()) {
+            Some(Tag::Byte(0)) if p == [0; 2] => None,
+            Some(Tag::Byte(1)) if valid_waypoint(p) => Some(p),
+            _ => return Err(wrong()),
+        };
+        (wait, distracted, waypoint)
+    };
+    if wait > WAIT
+        || distracted > DISTRACTED
+        || (wait > 0 && distracted > 0)
+        || ((wait > 0 || distracted > 0) && (uuid == 0 || phase < 4 || remaining > 0))
+        || (waypoint.is_some() && distracted == 0)
+    {
+        return Err(wrong());
+    }
     if !logic::valid_chunk(anchor)
         || stationary > STATIONARY
         || remaining > DURATION
@@ -173,6 +342,9 @@ fn decode(t: &Compound) -> Result<Chase, AttachmentError> {
         stationary,
         remaining,
         released,
+        wait,
+        distracted,
+        waypoint,
     })
 }
 static SAVE: AttachmentType<Chase> = AttachmentType {
@@ -286,6 +458,101 @@ mod tests {
         t.insert("x".into(), Tag::Int(i32::MAX));
         assert!(decode(&t).is_err());
     }
+    fn finishing(d: f64) -> Chase {
+        let mut c = Chase::new(4);
+        c.target = Some(1);
+        c.anchor = [0, 0];
+        c.released = true;
+        c.remaining = 1;
+        assert!(c.step(4, target(1, 0, 0, d), 4));
+        c
+    }
+    #[test]
+    fn real_chase_end_wait_and_distance_gate() {
+        let mut c = finishing(80.);
+        assert_eq!(c.wait, WAIT);
+        assert_eq!(c.protection(), Protection::Waiting(1));
+        assert!(c.protection().player(1));
+        assert!(!c.protection().player(2));
+        assert!(!c.protection().mobs());
+        assert!(c.protection().projectiles());
+        for i in 1..WAIT {
+            c.step(4, target(1, 0, 0, 180.), i as u64);
+        }
+        assert_eq!(c.wait, 1);
+        assert!(!c.distracted());
+        assert!(c.step(4, target(1, 0, 0, 180.), WAIT as u64));
+        assert_eq!(c.distracted, DISTRACTED);
+        assert!(c.protection().player(2));
+        assert!(c.protection().mobs());
+        assert!(c.set_waypoint([96, 0]));
+        assert!(!c.set_waypoint([1, 2]));
+        for i in 1..DISTRACTED {
+            c.step(4, target(1, 0, 0, 180.), i as u64);
+        }
+        assert_eq!(c.distracted, 1);
+        c.step(4, target(1, 0, 0, 180.), DISTRACTED as u64);
+        assert_eq!(c.protection(), Protection::None);
+        assert_eq!(c.waypoint(), None);
+        let mut close = finishing(80.);
+        for i in 0..WAIT {
+            close.step(4, target(1, 0, 0, 80.), i as u64);
+        }
+        assert_eq!(close.protection(), Protection::None);
+        assert_eq!(finishing(150.).protection(), Protection::Distracted);
+    }
+    #[test]
+    fn distraction_is_scoped_and_valid_old_saves_load() {
+        let mut c = finishing(180.);
+        assert!(c.set_waypoint([-48, 20]));
+        let old = c;
+        c.step(4, None, 999);
+        assert_eq!(c, old);
+        let data = encode(&c).unwrap();
+        assert_eq!(decode(&data).unwrap(), c);
+        let mut broken = data.clone();
+        broken.insert("wait".into(), Tag::Int(1));
+        assert!(decode(&broken).is_err());
+        broken = data.clone();
+        broken.insert("waypoint_x".into(), Tag::Int(i32::MAX));
+        assert!(decode(&broken).is_err());
+        c.step(5, target(1, 0, 0, 180.), 7);
+        assert!(c.active());
+        assert_eq!(c.protection(), Protection::None);
+        let mut c = finishing(170.);
+        c.step(4, target(2, 0, 0, 170.), 7);
+        assert!(!c.active());
+        assert_eq!(c.protection(), Protection::None);
+        let mut legacy = encode(&Chase::new(4)).unwrap();
+        for k in ["wait", "distracted", "waypoint", "waypoint_x", "waypoint_z"] {
+            legacy.remove(&k.into());
+        }
+        assert_eq!(decode(&legacy).unwrap(), Chase::new(4));
+    }
+    #[test]
+    fn wandering_only_chooses_loaded_away_location() {
+        let origin = [0., 64., 0.];
+        let player = [100., 64., 0.];
+        let mut reads = 0;
+        let p = choose_waypoint(origin, player, 9, |p| {
+            reads += 1;
+            p[0] < -40
+        })
+        .unwrap();
+        assert!(p[0] < -40);
+        assert!(reads <= 15);
+        assert!(logic::hypot2(p[0] as f64 - 100., p[1] as f64) > 116.);
+        reads = 0;
+        assert!(
+            choose_waypoint(origin, player, 9, |_| {
+                reads += 1;
+                false
+            })
+            .is_none()
+        );
+        assert_eq!(reads, 15);
+        assert!(choose_waypoint([f64::NAN, 64., 0.], player, 9, |_| true).is_none());
+    }
     #[derive(Default)]
     struct Store {
         values: HashMap<u32, Attachments>,
@@ -332,5 +599,22 @@ mod tests {
         let mut loaded = SAVE.get_existing(&mut store, h).unwrap().unwrap();
         loaded.step(4, target(8, 9, 0, 50.), 3);
         assert_eq!(loaded.remaining, c.remaining - 1);
+    }
+    #[test]
+    fn distraction_attachment_resumes_saved_goal_and_timer() {
+        let mut store = Store::default();
+        store.values.insert(71, Attachments::default());
+        let mut c = finishing(180.);
+        assert!(c.set_waypoint([48, 64]));
+        let h = Holder::Entity(71);
+        SAVE.set(&mut store, h, c).unwrap();
+        let nbt = store.values[&71].to_nbt();
+        store.values.insert(71, Attachments::from_nbt(nbt));
+        let mut loaded = SAVE.get_existing(&mut store, h).unwrap().unwrap();
+        assert_eq!(loaded, c);
+        loaded.step(4, target(1, 0, 0, 180.), 9);
+        assert_eq!(loaded.distracted, DISTRACTED - 1);
+        assert_eq!(loaded.waypoint(), Some([48, 64]));
+        assert_eq!(loaded.protection(), Protection::Distracted);
     }
 }
