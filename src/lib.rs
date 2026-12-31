@@ -2431,14 +2431,15 @@ fn less_favorable_hunch(name: &str) -> bool {
         || n.contains("stone") || n.contains("gravel") || n.contains("sand") || n.contains("terracotta")
 }
 
-// Collider rays hit terrain underneath non-solid grass and flowers. Probe only
-// the adjacent loaded cell; this does not extend the beam or scan unloaded land.
-fn natural_above(host:&mut dyn ServerHost,level:LevelRef,surface:[i32;3])->Option<[i32;3]>{
+// Collider rays also skip fire. CWSM 3.5 restored picking it up: use
+// actual fire BlockState from the same adjacent loaded cell as foliage.
+// Do not extend the collision ray or scan unloaded land.
+fn preferred_surface_above(host:&mut dyn ServerHost,level:LevelRef,surface:[i32;3])->Option<[i32;3]>{
     let p=[surface[0],surface[1].checked_add(1)?,surface[2]];
     if p[1]<=-63||p[1]>=319||!level.is_loaded(host,p){return None}
     let key=level.block(host,p)?;
     let name=key.id(host);
-    if logic::natural_vegetation(&name)&&!cluster_blacklisted(&name,false)&&is_exposed(host,level,p){Some(p)}else{None}
+    if logic::surface_pickup_preferred(&name)&&!cluster_blacklisted(&name,false)&&is_exposed(host,level,p){Some(p)}else{None}
 }
 
 fn eat_cluster_at(
@@ -2485,12 +2486,12 @@ fn eat_cluster_at(
         if sname.ends_with("air") || sname == "minecraft:water" { continue; }
         let mut cy = surf_y;
         let mut cname = sname;
-        if let Some(p)=natural_above(host,level,[cx,surf_y,cz]){
+        if let Some(p)=preferred_surface_above(host,level,[cx,surf_y,cz]){
             if let Some(k)=level.block(host,p){cy=p[1];cname=k.id(host);}
         }
-        // Prefer actual natural foliage over burying the sample beneath it.
+        // Keep exposed foliage/fire instead of burying the sample beneath it.
         // Ordinary material retains the existing random-depth search.
-        if radius <= 1.0 && !logic::natural_vegetation(&cname) {
+        if radius <= 1.0 && !logic::surface_pickup_preferred(&cname) {
             let depth = ((rnd01(seed ^ 0xa53c) * 11.0) as i32).clamp(0, 10);
             let ry = (surf_y - depth).max(-64);
             if ry != surf_y {
@@ -2890,7 +2891,7 @@ fn beam_pickup_original(
         if !level.is_loaded(host,base)||level.block(host,base).map(|k|k.id(host).ends_with("air")).unwrap_or(true){next_cds[hi]=pickup_cd_for(phase,false,rnd);continue}
         // 命中点附近采样：phase<=3 偏移 ±1；phase>3 偏移 ±2.25（单位球内随机取整）。
         let scatter = if phase <= 3 { 1.0 } else { 2.25 };
-        let mut chosen=natural_above(host,level,base);
+        let mut chosen=preferred_surface_above(host,level,base);
         let mut fallback:Option<([i32;3],u64)>=None;
         let mut visited = Vec::with_capacity(10);
         for attempt in 0..10u64 {
@@ -2924,7 +2925,7 @@ fn beam_pickup_original(
                     .unwrap_or(false)
             });
             if exposed{
-                if logic::natural_vegetation(&name){chosen=Some(cand);break}
+                if logic::surface_pickup_preferred(&name){chosen=Some(cand);break}
                 if fallback.is_none(){fallback=Some((cand,attempt));}
             }
         }
@@ -10159,7 +10160,7 @@ fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef
     }
     // Small bounded block cluster at the ray impact, independent of the main storm's progression.
     if now % 20 == 0 && !hit.miss && !hit.world_border && lock(&CLUSTERS).len() < MAX_CLUSTER_DISPLAYS {
-        let bp = natural_above(host,level,hit.block).unwrap_or(hit.block);
+        let bp = preferred_surface_above(host,level,hit.block).unwrap_or(hit.block);
         if bp[1] > -63 && bp[1] < 319 && level.is_loaded(host,bp) {
             if let Some(key) = level.block(host,bp) {
                 let name = key.id(host).to_string();

@@ -1768,6 +1768,29 @@ pub fn natural_vegetation(name:&str)->bool{
         "pink_petals"|"flowering_azalea"|"azalea"|"spore_blossom"|
         "short_dry_grass"|"tall_dry_grass"|"wildflowers"|"cactus_flower")
 }
+/// CWSM 3.5 restored fire as a pickable block. It has no collider, like
+/// the surface foliage above a collider-ray hit, but is not vegetation.
+/// Do not include lit solid blocks, fluids, or lookalike custom IDs.
+pub fn surface_pickup_preferred(name:&str)->bool{
+    natural_vegetation(name)||matches!(name,"minecraft:fire"|"minecraft:soul_fire")
+}
+#[test]fn original_fire_pickup_uses_surface_without_reclassifying_nature(){
+    let mut intake=TerrainIntake::default();
+    for n in ["minecraft:fire","minecraft:soul_fire"]{
+        assert!(surface_pickup_preferred(n));
+        assert!(!natural_vegetation(n));
+        intake.record(false,natural_vegetation(n));
+        intake.record(true,natural_vegetation(n));
+    }
+    assert_eq!(intake,TerrainIntake{removed:2,growth:2});
+    for n in ["minecraft:short_grass","minecraft:oak_leaves","minecraft:poppy"]{
+        assert!(surface_pickup_preferred(n));
+        assert!(natural_vegetation(n));
+    }
+    for n in ["minecraft:air","minecraft:water","minecraft:lava","minecraft:campfire","minecraft:soul_campfire","minecraft:torch","minecraft:magma_block","minecraft:fire_coral","other:fire"]{
+        assert!(!surface_pickup_preferred(n),"{n}");
+    }
+}
 #[test]fn original_natural_intake_keeps_visuals_without_growth(){
     let mut c=TerrainIntake::default();
     c.record(false,false);c.record(false,true);assert_eq!(c,TerrainIntake::default());
