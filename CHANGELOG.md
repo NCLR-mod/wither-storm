@@ -1,3 +1,6 @@
+## 1.64.70-preview
+- Restore single-amulet lock/unlock in the crafting grid and dynamic type-tracking upgrade. Preserve four existing bindings, lock state, selected color, and other item components. Reject repeated type upgrades and unrelated ingredients; native crafting consumes one per occupied cell. No new controls or assets.
+
 ## 1.64.65-preview
 - Restore the original phase-4+ main storm movement target priority for players carrying an Amulet (nearest carrier first). Check hotbar, backpack and offhand in the same authoritative inventory read already used for command-block tool checks every four ticks. UUID-keyed snapshot is rebuilt and cleared when inactive, so dropping or moving the amulet out of the inventory revokes priority; no stale IDs or external-container tracking.
 - Restrict selection to live same-dimension non-spectator players inside the existing 512-block flight range, preserve resummon grace, ordinary nearest fallback, terrain flight and existing chunk tickets. The attack/impact nearest player remains independent and actual scan rays continue their random slow scan. Native tests cover phase threshold, nearest carrier, removal, slot layout, range, grace, ties and invalid positions. Device behavior pending.

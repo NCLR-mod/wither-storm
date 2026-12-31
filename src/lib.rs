@@ -5694,6 +5694,7 @@ impl Hooks for WitherStormMod {
         r.item_part(formidi, FormidiBlade);
         let amulet = r.item_key("wither_storm:amulet");
         r.item_part(amulet, amulet::Part);
+        amulet::register_recipes(r, amulet);
         let phasometer = r.item_key("wither_storm:phasometer");
         r.item_part(phasometer, phasometer::PhasometerPart);
         let stew = r.item_key("wither_storm:golden_apple_stew");

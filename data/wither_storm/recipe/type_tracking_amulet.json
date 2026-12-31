@@ -1,16 +1,3 @@
 {
-  "type": "minecraft:crafting_shapeless",
-  "ingredients": [
-    "minecraft:chorus_fruit",
-    "minecraft:ender_eye",
-    "wither_storm:amulet"
-  ],
-  "result": {
-    "id": "wither_storm:amulet",
-    "components": {
-      "minecraft:custom_data": {
-        "TrackEntityTypes": 1
-      }
-    }
-  }
+  "type": "wither_storm:amulet_track_types"
 }
