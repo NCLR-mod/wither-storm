@@ -15,6 +15,7 @@ mod phasometer;
 mod amulet;
 mod chase;
 mod sickened;
+mod server_config;
 mod sickened_eggs;
 mod cluster_audio;
 mod emergency;
@@ -5559,6 +5560,14 @@ fn refresh_held_items(host: &mut dyn ServerHost) {
 
 #[mod_api::horizon_mod]
 impl Hooks for WitherStormMod {
+    fn register_configs(&self,_:HostSide<'_>,event:&mut RegisterConfigsEvent<'_>){server_config::register(event);}
+    fn config_loading(&self,side:HostSide<'_>,event:&mut ConfigLoadingEvent<'_>){
+        if matches!(side,HostSide::Server(_)){server_config::loading(event.config);}
+    }
+    fn config_reloading(&self,side:HostSide<'_>,event:&mut ConfigReloadingEvent<'_>){
+        if matches!(side,HostSide::Server(_)){server_config::reloading(event.config);}
+    }
+    fn config_unloading(&self,_:&mut dyn ServerHost,event:&mut ConfigUnloadingEvent<'_>){server_config::unloading(event.config);}
     fn compute_fov_modifier(&self,host:&dyn ClientHost,event:&mut ComputeFovModifierEvent<'_>){
         if phasometer::client_scoping(host){event.modifier=0.1;}
     }
@@ -6015,6 +6024,7 @@ impl Hooks for WitherStormMod {
         event.commands.push(Command::op("witherstorm stage <stage:integer>", 2));
         event.commands.push(Command::op("witherstorm kill", 2));
         event.commands.push(Command::op("witherstorm status", 2));
+        event.commands.push(Command::op("witherstorm config",2));
         event.commands.push(Command::op("witherstorm diag", 2));
         event.commands.push(Command::op("witherstorm consume <amount:integer>", 2));
         event.commands.push(Command::op("witherstorm taint <radius:integer>", 2));
@@ -6038,6 +6048,10 @@ impl Hooks for WitherStormMod {
                 .map(|(id, s)| (*id, s.stage, s.bar_id.clone(), s.consumed))
         };
         match sub {
+            "config" => {
+                let r=server_config::current();
+                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,server_config::FILE)));
+            }
             "symbiont" => {
                 let mut done = false;
                 if let Some(p) = host.players().server_players().first().copied() {
@@ -6414,10 +6428,9 @@ impl Hooks for WitherStormMod {
         if let Some(e)=host.entity(event.entity){tractor_sickness::forget(host,e);}
         // A dying player retains the infection, but the lost max-health is reset.
         if let Some(player) = host.players().server_players().iter().find(|p| p.entity().id()==event.entity).copied() {
-            if let Some(mut state)=read_player_sickness(host,player) {
-                if state.active() {
-                    state.loss=0;state.pulse=0;
-                    if save_player_sickness(host,player,state) {
+            if let Some(state)=read_player_sickness(host,player) {
+                if let Some((state,restore))=server_config::death_sickness(server_config::current(),state){
+                    if save_player_sickness(host,player,state)&&restore {
                         if let Some(l)=host.living(player.entity()) { let _=l.set_attribute_base(host,"minecraft:max_health",state.base); }
                     }
                 }
@@ -7687,7 +7700,9 @@ fn swallow_living(host:&mut dyn ServerHost,storm:EntityRef,e:EntityRef,living:Op
     if e.is_alive(host)!=Some(false)&&!l.health(host).is_some_and(|v|v.is_finite()&&v<=0.){return false}
     if let (Some(vmax),Some(sl))=(max,host.living(storm)){
         if let (Some(cur),Some(smax))=(sl.health(host),sl.max_health(host)){
-            let _=sl.set_health(host,(cur+vmax*0.5).min(smax));
+            if let Some(hp)=server_config::chomp_health(server_config::current(),cur,smax,vmax){
+                let _=sl.set_health(host,hp);
+            }
         }
     }
     true
