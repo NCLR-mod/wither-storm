@@ -9,6 +9,15 @@ pub const STATIONARY: u32 = 36_000;
 pub const DURATION: u32 = 12_000;
 pub const SPEED: f64 = 11.45 / 20.;
 pub const RADIUS: i64 = 8;
+// Public default-config comments: targetRunawayAttemptMinutes=2,
+// targetRunawayAttemptsRequired=5, minutesTillRunawayAttemptDiminish=16.
+// https://github.com/Yorunina/No-Flesh-Within-Chest/blob/main/defaultconfigs/witherstormmod-server.toml
+// The original Java implementation is not available; this is an independent
+// bounded reproduction of the documented timers. Count only outside an
+// ongoing chase/distraction to avoid resetting either existing state.
+const RUNAWAY_STAY: u32 = 2 * 60 * 20;
+const RUNAWAY_LIMIT: u8 = 5;
+const RUNAWAY_DECAY: u32 = 16 * 60 * 20;
 const NEAR: f64 = 80.; // Existing phase-four+ horizontal consumption radius.
 // Documented base settings; the original random modifiers are not exposed.
 // The 512-block port bound is intentionally stricter than original 1000+range.
@@ -45,6 +54,8 @@ pub struct Chase {
     wait: u32,
     distracted: u32,
     waypoint: Option<[i32; 2]>,
+    attempts: u8,
+    decay: u32,
 }
 impl Chase {
     pub const fn new(phase: u8) -> Self {
@@ -58,6 +69,8 @@ impl Chase {
             wait: 0,
             distracted: 0,
             waypoint: None,
+            attempts: 0,
+            decay: 0,
         }
     }
     pub fn active(self) -> bool {
@@ -88,6 +101,10 @@ impl Chase {
         self.waypoint = Some(p);
         true
     }
+    fn clear_attempts(&mut self) {
+        self.attempts = 0;
+        self.decay = 0;
+    }
     fn clear_distraction(&mut self) {
         self.wait = 0;
         self.distracted = 0;
@@ -115,6 +132,7 @@ impl Chase {
         let major = phase > self.phase;
         self.phase = phase;
         if major {
+            self.clear_attempts();
             self.clear_distraction();
             self.remaining = DURATION;
             self.released = false;
@@ -136,6 +154,7 @@ impl Chase {
             if self.target.is_some() && !major {
                 self.remaining = 0;
             }
+            self.clear_attempts();
             self.clear_distraction();
             self.target = Some(uuid);
             self.anchor = chunk;
@@ -143,7 +162,23 @@ impl Chase {
             self.released = false;
         }
         let left = !within(self.anchor, chunk);
+        let mut runaway_started = false;
+        let normal = self.remaining == 0 && self.wait == 0 && self.distracted == 0;
         if left {
+            self.decay = 0;
+            // A real departure after at least two loaded minutes is one
+            // attempt, not every boundary crossing or every walking tick.
+            if normal && self.stationary >= RUNAWAY_STAY {
+                self.attempts = self.attempts.saturating_add(1);
+                if self.attempts >= RUNAWAY_LIMIT {
+                    self.clear_attempts();
+                    self.remaining = DURATION;
+                    // This departure already fulfills the leave-radius
+                    // precondition. Spend the first tick on the NEXT step.
+                    self.released = true;
+                    runaway_started = true;
+                }
+            }
             self.anchor = chunk;
             self.stationary = 0;
             if self.remaining > 0 {
@@ -151,9 +186,18 @@ impl Chase {
             }
         } else {
             self.stationary = self.stationary.saturating_add(1).min(STATIONARY);
+            if normal && self.attempts > 0 {
+                self.decay += 1;
+                if self.decay >= RUNAWAY_DECAY {
+                    self.attempts -= 1;
+                    self.decay = 0;
+                }
+            }
         }
-        let started = self.remaining == 0 && self.stationary >= STATIONARY;
-        if started {
+        let stationary_started = self.remaining == 0 && self.stationary >= STATIONARY;
+        let started = stationary_started || runaway_started;
+        if stationary_started {
+            self.clear_attempts();
             self.clear_distraction();
             self.remaining = DURATION;
             self.released = false;
@@ -197,6 +241,7 @@ impl Chase {
             || (old.wait == 0) != (self.wait == 0)
             || (old.distracted == 0) != (self.distracted == 0)
             || old.waypoint != self.waypoint
+            || old.attempts != self.attempts
             || major
             || started
     }
@@ -264,6 +309,8 @@ fn encode(s: &Chase) -> Result<Compound, AttachmentError> {
         ("stationary".into(), Tag::Int(s.stationary as i32)),
         ("remaining".into(), Tag::Int(s.remaining as i32)),
         ("released".into(), Tag::Byte(s.released as i8)),
+        ("attempts".into(), Tag::Byte(s.attempts as i8)),
+        ("attempt_decay".into(), Tag::Int(s.decay as i32)),
         ("wait".into(), Tag::Int(s.wait as i32)),
         ("distracted".into(), Tag::Int(s.distracted as i32)),
         ("waypoint".into(), Tag::Byte(s.waypoint.is_some() as i8)),
@@ -318,6 +365,22 @@ fn decode(t: &Compound) -> Result<Chase, AttachmentError> {
         };
         (wait, distracted, waypoint)
     };
+    // .66/.67 have neither runaway field. Partial/corrupt additions fail
+    // closed, preserving the existing attachment's strict decoder.
+    let (attempts, decay) = match (t.get(&"attempts".into()), t.get(&"attempt_decay".into())) {
+        (None, None) => (0, 0),
+        (Some(Tag::Byte(a)), Some(Tag::Int(d))) if *a >= 0 && *d >= 0 => (*a as u8, *d as u32),
+        _ => return Err(wrong()),
+    };
+    if attempts >= RUNAWAY_LIMIT
+        || decay >= RUNAWAY_DECAY
+        || (attempts == 0 && decay != 0)
+        || (attempts != 0
+            && (uuid == 0 || phase < 4 || remaining > 0 || wait > 0 || distracted > 0))
+        || decay > stationary
+    {
+        return Err(wrong());
+    }
     if wait > WAIT
         || distracted > DISTRACTED
         || (wait > 0 && distracted > 0)
@@ -345,6 +408,8 @@ fn decode(t: &Compound) -> Result<Chase, AttachmentError> {
         wait,
         distracted,
         waypoint,
+        attempts,
+        decay,
     })
 }
 static SAVE: AttachmentType<Chase> = AttachmentType {
@@ -524,7 +589,15 @@ mod tests {
         assert!(!c.active());
         assert_eq!(c.protection(), Protection::None);
         let mut legacy = encode(&Chase::new(4)).unwrap();
-        for k in ["wait", "distracted", "waypoint", "waypoint_x", "waypoint_z"] {
+        for k in [
+            "wait",
+            "distracted",
+            "waypoint",
+            "waypoint_x",
+            "waypoint_z",
+            "attempts",
+            "attempt_decay",
+        ] {
             legacy.remove(&k.into());
         }
         assert_eq!(decode(&legacy).unwrap(), Chase::new(4));
@@ -601,6 +674,33 @@ mod tests {
         assert_eq!(loaded.remaining, c.remaining - 1);
     }
     #[test]
+    fn native_save_preserves_runaway_count_and_partial_decay() {
+        let mut store = Store::default();
+        store.values.insert(81, Attachments::default());
+        store.values.insert(82, Attachments::default());
+        let h = Holder::Entity(81);
+        let mut c = Chase::new(4);
+        for i in 0..RUNAWAY_STAY {
+            c.step(4, target(7, 0, 0, 40.), i as u64);
+        }
+        c.step(4, target(7, 9, 0, 40.), 3000);
+        for i in 0..RUNAWAY_DECAY - 1 {
+            c.step(4, target(7, 9, 0, 40.), i as u64);
+        }
+        assert_eq!((c.attempts, c.decay), (1, RUNAWAY_DECAY - 1));
+        SAVE.set(&mut store, h, c).unwrap();
+        let nbt = store.values[&81].to_nbt();
+        store.values.insert(81, Attachments::from_nbt(nbt));
+        let mut loaded = SAVE.get_existing(&mut store, h).unwrap().unwrap();
+        assert_eq!(loaded, c);
+        assert_eq!(
+            SAVE.get_existing(&mut store, Holder::Entity(82)).unwrap(),
+            None
+        );
+        assert!(loaded.step(4, target(7, 9, 0, 40.), 12345));
+        assert_eq!((loaded.attempts, loaded.decay), (0, 0));
+    }
+    #[test]
     fn distraction_attachment_resumes_saved_goal_and_timer() {
         let mut store = Store::default();
         store.values.insert(71, Attachments::default());
@@ -616,5 +716,113 @@ mod tests {
         assert_eq!(loaded.distracted, DISTRACTED - 1);
         assert_eq!(loaded.waypoint(), Some([48, 64]));
         assert_eq!(loaded.protection(), Protection::Distracted);
+    }
+}
+
+#[cfg(test)]
+mod runaway_tests {
+    use super::*;
+    fn t(id: u128, x: i32) -> Option<(u128, [i32; 2], f64)> {
+        Some((id, [x, 0], 40.))
+    }
+    fn stay(c: &mut Chase, id: u128, x: i32, n: u32) {
+        for i in 0..n {
+            c.step(4, t(id, x), u64::from(i));
+        }
+    }
+    #[test]
+    fn five_qualified_departures_trigger_full_chase_not_boundary_spam() {
+        let mut c = Chase::new(4);
+        stay(&mut c, 1, 0, RUNAWAY_STAY - 1);
+        c.step(4, t(1, 9), 5000);
+        assert_eq!(c.attempts, 0);
+        let mut at = 9;
+        for attempt in 1..=RUNAWAY_LIMIT {
+            stay(&mut c, 1, at, RUNAWAY_STAY);
+            at += 9;
+            assert!(c.step(4, t(1, at), 6000));
+            if attempt < RUNAWAY_LIMIT {
+                assert_eq!(c.attempts, attempt);
+                assert!(!c.active());
+                at += 9;
+                c.step(4, t(1, at), 6001);
+                assert_eq!(c.attempts, attempt);
+            }
+        }
+        assert_eq!(c.attempts, 0);
+        assert!(c.active() && c.released);
+        assert_eq!(c.remaining, DURATION);
+        c.step(4, t(1, at), 6002);
+        assert_eq!(c.remaining, DURATION - 1);
+    }
+    #[test]
+    fn decay_is_continuous_loaded_stationarity_and_pauses_without_target() {
+        let mut c = Chase::new(4);
+        stay(&mut c, 1, 0, RUNAWAY_STAY);
+        c.step(4, t(1, 9), 1);
+        stay(&mut c, 1, 9, RUNAWAY_DECAY - 1);
+        assert_eq!((c.attempts, c.decay), (1, RUNAWAY_DECAY - 1));
+        let old = c;
+        c.step(4, None, 1_000_000);
+        assert_eq!(c, old);
+        assert!(c.step(4, t(1, 9), 1_000_001));
+        assert_eq!((c.attempts, c.decay), (0, 0));
+        // Moving within the original circle counts as staying; departure
+        // resets decay. Entering a new target's circle cannot inherit it.
+        c = Chase::new(4);
+        stay(&mut c, 1, 0, RUNAWAY_STAY);
+        c.step(4, t(1, 9), 1);
+        stay(&mut c, 1, 16, 100);
+        assert_eq!(c.decay, 100);
+        c.step(4, t(1, 18), 2);
+        assert_eq!((c.attempts, c.decay), (1, 0));
+        c.step(4, t(2, 18), 3);
+        assert_eq!((c.attempts, c.decay), (0, 0));
+    }
+    #[test]
+    fn legacy_and_new_attachment_codecs_reject_partial_or_invalid_state() {
+        let mut c = Chase::new(4);
+        stay(&mut c, 1, 0, RUNAWAY_STAY);
+        c.step(4, t(1, 9), 1);
+        stay(&mut c, 1, 9, 120);
+        let saved = encode(&c).unwrap();
+        assert_eq!(decode(&saved).unwrap(), c);
+        let mut bad = saved.clone();
+        bad.remove(&"attempt_decay".into());
+        assert!(decode(&bad).is_err());
+        bad = saved.clone();
+        bad.insert("attempts".into(), Tag::Byte(5));
+        assert!(decode(&bad).is_err());
+        bad = saved.clone();
+        bad.insert("attempt_decay".into(), Tag::Int(RUNAWAY_DECAY as i32));
+        assert!(decode(&bad).is_err());
+        bad = saved.clone();
+        bad.remove(&"attempt_decay".into());
+        bad.remove(&"attempts".into());
+        let old = decode(&bad).unwrap();
+        assert_eq!((old.attempts, old.decay), (0, 0));
+        assert_eq!(old.stationary, c.stationary);
+        let mut loaded = decode(&saved).unwrap();
+        loaded.step(5, t(1, 9), 9000);
+        assert_eq!((loaded.attempts, loaded.decay), (0, 0));
+        assert!(loaded.active());
+    }
+    #[test]
+    fn existing_chase_and_distraction_are_not_restarted_by_runaway_attempts() {
+        let mut c = Chase::new(3);
+        c.step(4, t(1, 0), 0);
+        stay(&mut c, 1, 0, RUNAWAY_STAY);
+        c.step(4, t(1, 9), 1);
+        assert_eq!(c.attempts, 0);
+        assert!(c.released);
+        assert_eq!(c.remaining, DURATION - 1);
+        c = Chase::new(4);
+        c.target = Some(1);
+        c.wait = WAIT;
+        // Last tick of waiting, already stationary: never count during wait.
+        c.stationary = RUNAWAY_STAY;
+        c.step(4, t(1, 9), 2);
+        assert_eq!(c.attempts, 0);
+        assert_eq!(c.wait, WAIT - 1);
     }
 }
