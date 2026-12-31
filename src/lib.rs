@@ -15,6 +15,7 @@ mod phasometer;
 mod amulet;
 mod chase;
 mod sickened;
+mod sickened_eggs;
 mod emergency;
 mod tractor_sickness;
 mod beacon_ritual;
@@ -5698,6 +5699,7 @@ impl Hooks for WitherStormMod {
 
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         { let mut d = lock(&DIAG); d.reg_start = CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed); }
+        sickened_eggs::register(r);
         ambience::register(r);
         beacon_visual::register(r);
         let token = r

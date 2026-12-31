@@ -1,3 +1,6 @@
+## 1.64.73-preview
+- Restore all 18 original sickened spawn egg IDs and creative entries, including sickened snow golem, by using the existing persistent sickness tag and native summon path. Survival uses a strict hand transaction; creative retains the egg. All target body cells must be loaded and collision-free. NCLR uses existing vanilla species egg artwork and tagged vanilla mobs, not original separate entity models. iOS gameplay pending.
+
 ## 1.64.72-preview
 - Restore the original CWSM 3.5 Command Block passive spawning in the Bowels (author changelog: https://github.com/nonamecrackers2/cwsm-update-info/blob/main/1.19.4-3.5-changelog.md). Only inter-wave ready windows, actual live core and owner, completed loaded arena, nearby survival/adventure player, non-peaceful. Conservative NCLR adaptation: one attempt per 200 ticks per owner, six total loaded owner core mobs including the main wave, four existing sickened variants, native clearance and player distance checks. No extra wave progress, no force-loading, no new IDs, no changes to prior boss encounters or resource files. Exact original random timing and species weights are not documented here; iOS gameplay acceptance pending.
 

@@ -97,6 +97,24 @@
     "wither_storm:tainted_zombie_sitting",
     "wither_storm:tainted_zombie_wall",
     "wither_storm:tainted_zombie_lying",
-    "wither_storm:withered_phlegm_block"
+    "wither_storm:withered_phlegm_block",
+    "wither_storm:sickened_bee_spawn_egg",
+    "wither_storm:sickened_cat_spawn_egg",
+    "wither_storm:sickened_chicken_spawn_egg",
+    "wither_storm:sickened_cow_spawn_egg",
+    "wither_storm:sickened_creeper_spawn_egg",
+    "wither_storm:sickened_iron_golem_spawn_egg",
+    "wither_storm:sickened_mushroom_cow_spawn_egg",
+    "wither_storm:sickened_parrot_spawn_egg",
+    "wither_storm:sickened_phantom_spawn_egg",
+    "wither_storm:sickened_pig_spawn_egg",
+    "wither_storm:sickened_pillager_spawn_egg",
+    "wither_storm:sickened_skeleton_spawn_egg",
+    "wither_storm:sickened_snow_golem_spawn_egg",
+    "wither_storm:sickened_spider_spawn_egg",
+    "wither_storm:sickened_villager_spawn_egg",
+    "wither_storm:sickened_vindicator_spawn_egg",
+    "wither_storm:sickened_wolf_spawn_egg",
+    "wither_storm:sickened_zombie_spawn_egg"
   ]
 }
