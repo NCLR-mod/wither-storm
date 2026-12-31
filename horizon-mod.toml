@@ -1,7 +1,7 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.71-preview"
-description = "凋零风暴 1.64.67-preview，追逐结束分心、安全保护、原始随机扫描"
+version = "1.64.72-preview"
+description = "凋零风暴原版腹腔命令方块被动召唤"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "both"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "fcaa12ef763aa78110b44e5aac6a7937c34f558ce97929cbc1806789a1cd475877efdf32edababe1b039588077deab46fbc396b65a62bff2d36f95d94f2f258f"
+sha512 = "5c39a1cba5f02b55d307c1d96cc96f5b49c11ebee6984a31a54a8e3bf68efdb437070d80e98f2284a19069776980223a062ae9c177703542c5703d221a81bfed"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

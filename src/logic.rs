@@ -243,6 +243,26 @@ impl CoreCheckpoint {
         Some(c)
     }
 }
+// CWSM 3.5 documents passive Command Block summons, not exact rates.
+ // Conservative port bounds: one attempt per 200 ticks, no extra waves,
+ // six loaded owner mobs total, including previously spawned wave mobs.
+pub const CORE_PASSIVE_CAP:usize=6;
+pub fn core_passive_due(now:u64,owner:u128,checkpoint:CoreCheckpoint,hp:f32)->bool{
+    owner!=0&&checkpoint.ready&&checkpoint.wave<=3&&hp.is_finite()&&hp>0.
+        &&now%200==(owner as u64)%200
+}
+pub fn core_passive_room(loaded_count:usize)->bool{loaded_count<CORE_PASSIVE_CAP}
+pub fn core_passive_kind(seed:u64)->&'static str{
+    ["minecraft:zombie","minecraft:skeleton","minecraft:spider","minecraft:creeper"][(seed%4) as usize]
+}
+pub fn core_passive_player_near(center:[f64;3],p:[f64;3])->bool{
+    center.iter().chain(p.iter()).all(|v|v.is_finite())&&arena_at(center)==arena_at(p)&&in_range(center,p,44.)
+}
+pub fn core_passive_spacing(sp:[f64;3],players:&[[f64;3]],occupied:&[[f64;3]])->bool{
+    sp.iter().all(|v|v.is_finite())&&!players.is_empty()
+        &&players.iter().all(|p|p.iter().all(|v|v.is_finite())&&!in_range(sp,*p,5.))
+        &&occupied.iter().all(|p|p.iter().all(|v|v.is_finite())&&!in_range(sp,*p,2.))
+}
 pub const CORE_GUARD_COUNT:u8=3;
 impl CoreCheckpoint {
     pub fn guard_defeated(&self,slot:u8)->bool { slot<CORE_GUARD_COUNT && self.defeated_guards&(1<<slot)!=0 }
@@ -1930,4 +1950,26 @@ pub fn resummon_grace_step(ticks:u32)->u32{ticks.min(RESUMMON_GRACE_TICKS).satur
  assert!(flight_horizontal_mode(10,Some([34.001,0.]),fast,true)[0]<=0.0010000001);
  assert_eq!(flight_horizontal_mode(8,d,[0.;2],true),flight_horizontal(8,d,[0.;2]));
  assert_eq!(flight_horizontal_mode(10,d,normal,false),flight_horizontal(10,d,normal));
+}
+
+#[test]fn passive_core_summons_never_advance_scripted_waves(){
+ let mut f=CoreCheckpoint::initial();let copy=f;
+ assert!(core_passive_due(201,1,f,100.));assert_eq!(f,copy);
+ assert!(!core_passive_due(200,1,f,100.));assert!(!core_passive_due(201,0,f,100.));
+ for hp in [0.,-1.,f32::NAN,f32::INFINITY]{assert!(!core_passive_due(201,1,f,hp));}
+ f.begin(1);assert!(!core_passive_due(201,1,f,75.));f.ready=true;
+ assert!(core_passive_due(201,1,f,75.));
+ assert!(core_passive_room(5));assert!(!core_passive_room(6));assert!(!core_passive_room(999));
+ for i in 0..4{assert_eq!(core_passive_kind(i),core_passive_kind(i+4))}
+ assert_ne!(core_passive_kind(0),core_passive_kind(1));
+}
+#[test]fn passive_core_spawn_uses_same_arena_and_safe_spacing(){
+ let c=[264.5,141.,520.5];assert!(core_passive_player_near(c,[264.,128.,542.]));
+ assert!(!core_passive_player_near(c,[264.,128.,650.]));assert!(!core_passive_player_near(c,[f64::NAN;3]));
+ let s=[275.,128.,522.];
+ assert!(core_passive_spacing(s,&[[265.,128.,522.]],&[]));
+ assert!(!core_passive_spacing(s,&[[274.,128.,522.]],&[]));
+ assert!(!core_passive_spacing(s,&[[265.,128.,522.]],&[[275.,128.,523.]]));
+ assert!(!core_passive_spacing(s,&[],&[]));
+ assert!(!core_passive_spacing(s,&[[f64::NAN;3]],&[]));
 }

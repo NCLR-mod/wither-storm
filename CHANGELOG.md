@@ -1,3 +1,6 @@
+## 1.64.72-preview
+- Restore the original CWSM 3.5 Command Block passive spawning in the Bowels (author changelog: https://github.com/nonamecrackers2/cwsm-update-info/blob/main/1.19.4-3.5-changelog.md). Only inter-wave ready windows, actual live core and owner, completed loaded arena, nearby survival/adventure player, non-peaceful. Conservative NCLR adaptation: one attempt per 200 ticks per owner, six total loaded owner core mobs including the main wave, four existing sickened variants, native clearance and player distance checks. No extra wave progress, no force-loading, no new IDs, no changes to prior boss encounters or resource files. Exact original random timing and species weights are not documented here; iOS gameplay acceptance pending.
+
 ## 1.64.70-preview
 - Restore single-amulet lock/unlock in the crafting grid and dynamic type-tracking upgrade. Preserve four existing bindings, lock state, selected color, and other item components. Reject repeated type upgrades and unrelated ingredients; native crafting consumes one per occupied cell. No new controls or assets.
 

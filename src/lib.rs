@@ -4568,6 +4568,65 @@ fn tick_core_symbiont(host:&mut dyn ServerHost,level:LevelRef,storm_id:u32,uuid:
         }
     }
 }
+// Passive summons are distinct from the scripted wave checkpoint. Count real
+// loaded owner mobs, including wave mobs; never create a second wave or mutate
+// its persisted progress. Only spawn in a completed, fully loaded arena.
+fn tick_core_passive(host:&mut dyn ServerHost,level:LevelRef,core:EntityRef,storm_id:u32,uuid:u128,owner:&str,base:[f64;3],arena:Arena,f:CoreFight,hp:f32,now:u64){
+    if !logic::core_passive_due(now,uuid,f,hp)||victory_status(uuid).is_some(){return}
+    if !level.difficulty(host).is_some_and(|v|v!="peaceful"&&v!="minecraft:peaceful"){return}
+    if !core.tags(host).is_some_and(|t|t.iter().any(|v|v=="ws_core")&&t.iter().any(|v|v==owner)){return}
+    if !lock(&STORMS).get(&storm_id).is_some_and(|s|s.stage>=15&&s.hole_open&&!s.dying&&!s.lethal_pending&&s.core_id==Some(core.id())){return}
+    let Some(root)=host.entity(storm_id).filter(|e|e.uuid(host)==Some(uuid)&&e.is_alive(host)==Some(true))else{return};
+    if storm_arena(host,root)!=arena{return}
+    let Some(players)=level.online_players(host)else{return};
+    let mut positions=Vec::new();let mut any_target=false;
+    for p in players{
+        let e=p.entity();
+        if e.level(host)!=Some(level)||e.is_alive(host)!=Some(true){continue}
+        let Some(pos)=e.position(host)else{return};
+        if !pos.iter().all(|v|v.is_finite()){return}
+        if arena_at(pos)!=arena{continue}
+        if sym_player_eligible(host,p,level)&&logic::core_passive_player_near(base,pos){any_target=true;}
+        if positions.len()>=64{return}
+        positions.push(pos);
+    }
+    if !any_target{return}
+    // The largest generated dome spans x=-26..42/z=-18..50 relative to arena.
+    // If any of its chunks is absent, the mob census is incomplete. Wait rather
+    // than force-loading chunks or creating accumulating mobs through unloads.
+    for x in -2..=2{for z in -2..=3{
+        if !level.is_loaded(host,[arena[0]+16*x+8,128,arena[1]+16*z+8]){return}
+    }}
+    if !bowels_marker(host,level,arena_block(BOWELS_DONE_MARKER,arena))||!bowels_marker(host,level,arena_block(PODIUM_DONE_MARKER,arena)){return}
+    let Some(ents)=level.all_entities(host)else{return};
+    let mut count=0;let mut occupied=Vec::new();
+    for e in ents{
+        if e.is_alive(host)==Some(false){continue}
+        if e.tags(host).is_some_and(|t|t.iter().any(|v|v=="ws_core_mob")&&t.iter().any(|v|v==owner)){
+            count+=1;if !logic::core_passive_room(count){return}
+        }
+        if !host.living(e).is_some(){continue}
+        if let Some(p)=e.position(host).filter(|p|logic::in_range(base,*p,24.)){
+            if occupied.len()>=128{return}occupied.push(p);
+        }
+    }
+    let seed=rnd64(now^(uuid as u64)^((uuid>>64) as u64));
+    let angle=((seed>>16)%360)as f64*std::f64::consts::TAU/360.;
+    let kind=logic::core_passive_kind(seed);
+    let Some(sp)=logic::core_spawn_candidates(base,angle,10.).into_iter().take(12).find_map(|[x,z]|{
+        let p=core_spawn_clearance(host,level,x,z,3)?;
+        let clear=level.has_collisions(host,[p[0]-0.75,p[1]+0.01,p[2]-0.75,p[0]+0.75,p[1]+2.5,p[2]+0.75])==Some(false);
+        (clear&&logic::core_passive_spacing(p,&positions,&occupied)).then_some(p)
+    })else{return};
+    let mut nbt=Compound::new();
+    nbt.insert("Tags".into(),Tag::List(vec![Tag::String("ws_core_mob".into()),Tag::String("ws_core_passive".into()),Tag::String("ws_sickened".into()),Tag::String(owner.into()),Tag::String(format!("ws_parent_{storm_id}").as_str().into())]));
+    nbt.insert("PersistenceRequired".into(),Tag::Byte(1));
+    if let Some(eid)=host.summon(BOWELS_DIM,kind,sp,nbt){
+        if let Some(e)=host.entity(eid){sickened::refresh_spawned_environment(host,e);}
+        send_particles(host,level,1,[sp[0],sp[1]+0.6,sp[2]],[0.5,0.7,0.5],0.15,10);
+    }
+}
+
 fn tick_core_fight(host: &mut dyn ServerHost, storm_id: u32, core_id: u32) {
     let Some(core)=host.entity(core_id) else{return}; // unloaded is not dead
     let (Some(level),Some(cpos))=(core.level(host),core.position(host)) else{return};
@@ -4584,6 +4643,7 @@ fn tick_core_fight(host: &mut dyn ServerHost, storm_id: u32, core_id: u32) {
     if f.ready || sym_nearest_player(host,level,cpos,100.0).is_none() {
         lock(&CORE_SYM_MISSING).remove(&storm_id);
         if f.ready{
+            tick_core_passive(host,level,core,storm_id,uuid,&owner,base,arena,f,hp,now);
             tick_core_defense(host,level,core,f,now,&owner);
             if f.symbiote_defeated{tick_core_symbiont(host,level,storm_id,uuid,base,&mut f,now);}
         }
