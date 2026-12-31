@@ -16,6 +16,7 @@ mod amulet;
 mod chase;
 mod sickened;
 mod sickened_eggs;
+mod cluster_audio;
 mod emergency;
 mod tractor_sickness;
 mod beacon_ritual;
@@ -2536,6 +2537,11 @@ fn eat_cluster_at(
             for (bp, _name, st) in samples.iter().take(if radius > 2.0 { 6 } else { 2 }) {
                 send_block_particles(host, level, [bp[0] as f64 + 0.5, bp[1] as f64 + 0.5, bp[2] as f64 + 0.5], *st, if radius > 2.0 { 8 } else { 4 });
             }
+            // The source added small-cluster break audio in CWSM 3.5.
+            // A successful native removal is the only sound trigger.
+            if let Some((bp, _, st))=samples.first() {
+                cluster_audio::small_break(host,level,bp.map(|v|v as f64+0.5),*st,intake.removed);
+            }
             let horizontal = ((rx * rx + rz * rz) as f64).sqrt();
             let center = samples.first().map(|(bp, _, _)| [bp[0] as f64 + 0.5, bp[1] as f64 + 0.5, bp[2] as f64 + 0.5]).unwrap_or([0.0; 3]);
             let sample = samples.first().map(|(_, n, st)| (n.clone(), *st));
@@ -2739,6 +2745,9 @@ fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, id: u32, _age: u6
             if job.removed > 0 {
                 let sample_name = job.first_name.clone().unwrap_or(job.sample_name);
                 let _ = spawn_cluster_display(host, level, job.center, job.id, 0, &sample_name, job.head,&job.voxels);
+                if let Some(state)=job.first_state {
+                    cluster_audio::small_break(host,level,job.first_pos.map(|v|v as f64+0.5),state,job.removed);
+                }
                 if job.is_beam {
                     if let Some(st) = lock(&STORMS).get_mut(&job.id) { st.eat_anim = 14; }
                 }
@@ -10157,7 +10166,10 @@ fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef
                         let p = bp.map(|v| v as f64+0.5);
                         let voxels:Vec<_>=state.into_iter().map(|st|(bp,st)).collect();
                         let _ = spawn_cluster_display(host,level,p,fragment.id(),1,&name,0,&voxels);
-                        if let Some(st) = state { send_block_particles(host,level,p,st,4); }
+                        if let Some(st) = state {
+                            send_block_particles(host,level,p,st,4);
+                            cluster_audio::small_break(host,level,p,st,1);
+                        }
                     }
                 }
             }
