@@ -4,6 +4,50 @@
 use super::*;
 
 const FIELD_RADIUS: f64 = 24.0;
+const AWARENESS_BONUS: f64 = 8.0;
+const AWARENESS_ID: &str = "wither_storm:sickened_awareness";
+// CWSM 3.5 increased the awareness radius of most sickened mobs. The
+// changelog does not publish numeric values or the exact exceptions.
+// NCLR adaptation: 24 -> 32 blocks for standard converted field mobs;
+// leave flying phantom and the two golem templates' unusual AI alone.
+// Never boost scripted bowels creatures or mere incubating infection.
+fn awareness_kind(kind:&str)->bool {
+    logic::sickened_kind(kind) && !matches!(kind,"minecraft:phantom"|"minecraft:iron_golem"|"minecraft:snow_golem")
+}
+pub(crate) fn awareness_radius(kind:&str,tags:&[String])->f64 {
+    if awareness_kind(kind)&&field(tags){FIELD_RADIUS+AWARENESS_BONUS}else{FIELD_RADIUS}
+}
+#[derive(Debug,PartialEq,Eq)]
+enum AwarenessChange{Keep,Set,Remove}
+fn awareness_change(modifiers:&[AttributeModifier],enabled:bool)->AwarenessChange{
+    let Ok(id)=Identifier::parse(AWARENESS_ID)else{return AwarenessChange::Keep};
+    let existing=modifiers.iter().find(|v|v.id==id);
+    match (enabled,existing){
+        (true,Some(v)) if v.amount==AWARENESS_BONUS&&v.operation==AttributeOperation::AddValue=>AwarenessChange::Keep,
+        (true,_)=>AwarenessChange::Set,
+        (false,Some(_))=>AwarenessChange::Remove,
+        (false,None)=>AwarenessChange::Keep,
+    }
+}
+fn awareness_modifier(host:&mut dyn ServerHost,e:EntityRef,enabled:bool){
+    let Some(l)=host.living(e)else{return};
+    let attr="minecraft:follow_range";
+    let Some(modifiers)=l.attribute_modifiers(host,attr)else{return};
+    let Ok(id)=Identifier::parse(AWARENESS_ID)else{return};
+    match awareness_change(&modifiers,enabled){
+        AwarenessChange::Set=>{let _=l.replace_attribute_modifier(host,attr,AttributeModifier::new(id,AWARENESS_BONUS,AttributeOperation::AddValue),ModifierLifetime::Transient);}
+        AwarenessChange::Remove=>{let _=l.remove_attribute_modifier(host,attr,&id);}
+        AwarenessChange::Keep=>{}
+    }
+}
+// One attribute lookup on supported kinds during the existing 100-tick
+// scan. No extra entity scan, no base overwrite or saved permanent boost.
+pub(crate) fn refresh_awareness(host:&mut dyn ServerHost,e:EntityRef,kind:&str,tags:&[String]){
+    if awareness_kind(kind){awareness_modifier(host,e,field(tags));}
+}
+pub(crate) fn clear_awareness(host:&mut dyn ServerHost,e:EntityRef){
+    if e.kind(host).is_some_and(|k|awareness_kind(&k.id(host))){awareness_modifier(host,e,false);}
+}
 const MAX_FIELD_SEARCHES: usize = 32;
 const MAX_CANDIDATES: usize = 96;
 const KILL_HEAL: f32 = 3.0; // NCLR approximation, upstream public changelog gives no value.
@@ -98,8 +142,8 @@ pub(crate) fn refresh_environment(host: &mut dyn ServerHost, e: EntityRef, kind:
 }
 pub(crate) fn refresh_spawned_environment(host: &mut dyn ServerHost, e: EntityRef) {
     let Some(kind) = e.kind(host).map(|k| k.id(host)) else { return };
-    if vulnerable_variant(&kind).is_none()&&!sprint_animal(&kind) { return; }
-    if let Some(tags) = e.tags(host) { refresh_environment(host, e, &kind, &tags); refresh_animal_speed(host,e,&kind,&tags); }
+    if vulnerable_variant(&kind).is_none()&&!sprint_animal(&kind)&&!awareness_kind(&kind) { return; }
+    if let Some(tags) = e.tags(host) { refresh_environment(host, e, &kind, &tags); refresh_animal_speed(host,e,&kind,&tags); refresh_awareness(host,e,&kind,&tags); }
 }
 pub(crate) fn clear_environment(host: &mut dyn ServerHost, e: EntityRef) {
     let holder = Holder::Entity(e.id());
@@ -369,11 +413,11 @@ pub(crate) fn clear_obsolete_wither_target(host: &mut dyn ServerHost, entity: En
 // bounded local box for ordinary mobs; never do a second whole-level scan.
 pub(crate) fn field_target(
     host: &dyn ServerHost, level: LevelRef, e: EntityRef, pos: [f64;3],
-    now: u64, budget: &mut usize,
+    now: u64, budget: &mut usize, radius:f64,
 ) -> Option<(EntityRef, [f64;3])> {
     if *budget >= MAX_FIELD_SEARCHES { return None }
     *budget += 1;
-    let mut ents = level.entities_in(host, pos.map(|v| v-FIELD_RADIUS), pos.map(|v| v+FIELD_RADIUS))?;
+    let mut ents = level.entities_in(host, pos.map(|v| v-radius), pos.map(|v| v+radius))?;
     if ents.is_empty() { return None }
     // Rotate the bounded sample in dense areas instead of always selecting
     // the first entities returned by the engine.
@@ -384,7 +428,7 @@ pub(crate) fn field_target(
             host.mob(*other).is_some() && ordinary_target(host,*other) &&
             host.living(*other).is_some_and(|l| !l.is_tamed(host).unwrap_or(false)))
         .filter_map(|other| other.position(host).map(|p| (other,p)))
-        .filter(|(_,p)| logic::in_range(pos,*p,FIELD_RADIUS))
+        .filter(|(_,p)| logic::in_range(pos,*p,radius))
         .min_by(|a,b| logic::distance_sq(pos,a.1).total_cmp(&logic::distance_sq(pos,b.1)))
 }
 
@@ -865,4 +909,30 @@ fn original_sickened_alert_is_same_species_and_bounded(){
     assert!(!alert_distance([0.,0.,0.],[16.,0.,0.],[49.,0.,0.]));
     let a=Alert{source:1,source_uuid:2,target:3,target_uuid:4,kind:"minecraft:bee".into(),dim:"minecraft:overworld".into(),at:10};
     assert!(alert_fresh(&a,18));assert!(!alert_fresh(&a,19));assert!(!alert_fresh(&a,9));
+}
+
+#[test]fn awareness_field_radius_is_bounded_and_scoped(){
+    let tag=vec![SICKENED_TAG.to_string()];
+    let scripted=vec![SICKENED_TAG.to_string(),"ws_core_mob".to_string()];
+    for kind in ["minecraft:zombie","minecraft:cow","minecraft:pillager","minecraft:villager","minecraft:cat","minecraft:parrot"]{
+        assert_eq!(awareness_radius(kind,&tag),32.);
+        assert_eq!(awareness_radius(kind,&scripted),24.);
+        assert_eq!(awareness_radius(kind,&["ws_infected".into()]),24.);
+        assert!(logic::in_range([0.;3],[31.,0.,0.],awareness_radius(kind,&tag)));
+        assert!(!logic::in_range([0.;3],[33.,0.,0.],awareness_radius(kind,&tag)));
+    }
+    for kind in ["minecraft:player","minecraft:wither","minecraft:phantom","minecraft:iron_golem","minecraft:snow_golem"]{
+        assert_eq!(awareness_radius(kind,&tag),24.);
+    }
+    assert_eq!(MAX_FIELD_SEARCHES,32);assert_eq!(MAX_CANDIDATES,96);
+}
+#[test]fn awareness_modifier_is_idempotent_and_cure_does_not_touch_other_modifiers(){
+    let native=AttributeModifier::new(Identifier::parse("other:bonus").unwrap(),4.,AttributeOperation::AddValue);
+    let valid=AttributeModifier::new(Identifier::parse(AWARENESS_ID).unwrap(),8.,AttributeOperation::AddValue);
+    let wrong=AttributeModifier::new(Identifier::parse(AWARENESS_ID).unwrap(),0.5,AttributeOperation::AddMultipliedTotal);
+    assert_eq!(awareness_change(&[native.clone()],true),AwarenessChange::Set);
+    assert_eq!(awareness_change(&[native.clone(),valid.clone()],true),AwarenessChange::Keep);
+    assert_eq!(awareness_change(&[native.clone(),valid],false),AwarenessChange::Remove);
+    assert_eq!(awareness_change(&[native.clone(),wrong],true),AwarenessChange::Set);
+    assert_eq!(awareness_change(&[native],false),AwarenessChange::Keep);
 }

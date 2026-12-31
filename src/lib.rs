@@ -8224,6 +8224,7 @@ fn cure_mob_sickness(host:&mut dyn ServerHost,e:EntityRef,tags:&[String]){
     tractor_sickness::forget(host,e);
     sickened::clear_environment(host,e);
     sickened::cure_animal_speed(host,e);
+    sickened::clear_awareness(host,e);
     let _=l.set_attribute_base(host,"minecraft:max_health",state.base);
     for t in tags.iter().filter(|t|t.starts_with("ws_mx_")||matches!(t.as_str(),"ws_infected"|SICKENED_TAG)){let _=e.remove_tag(host,t);}
     if e.tags(host).is_some_and(|t|!t.iter().any(|v|v==SICKENED_TAG||v=="ws_infected")){sickened::clear_villager_trade(host,e);}
@@ -8279,14 +8280,16 @@ fn tick_sickness(host:&mut dyn ServerHost,now:u64){
             sickened::clear_obsolete_wither_target(host,e,&kind_id,&tags);
             sickened::refresh_environment(host,e,&kind_id,&tags);
             sickened::refresh_animal_speed(host,e,&kind_id,&tags);
+            sickened::refresh_awareness(host,e,&kind_id,&tags);
             if tags.iter().any(|t|t==SICKENED_TAG){
                 if let Some(glow)=host.effect_key("minecraft:glowing"){let _=l.add_effect(host,&ActiveEffect::new(glow,120,0,false,false,false));}
                 if let Some(mob)=host.mob(e){
                     let field_mob=sickened::field(&tags);
+                    let awareness=sickened::awareness_radius(&kind_id,&tags);
                     let target=players.iter().filter(|p|!p.is_creative(host).unwrap_or(true)&&!p.is_spectator(host).unwrap_or(true)&&p.entity().is_alive(host)==Some(true)&&p.entity().level(host).map(|lv|lv.dimension_id()==level.dimension_id()).unwrap_or(false))
-                        .filter_map(|p|p.entity().position(host).map(|pp|(p.entity(),pp))).filter(|(_,pp)|logic::in_range(pos,*pp,24.))
+                        .filter_map(|p|p.entity().position(host).map(|pp|(p.entity(),pp))).filter(|(_,pp)|logic::in_range(pos,*pp,awareness))
                         .min_by(|a,b|logic::distance_sq(pos,a.1).total_cmp(&logic::distance_sq(pos,b.1)))
-                        .or_else(||if field_mob {sickened::field_target(host,level,e,pos,now,&mut field_budget)}else{None});
+                        .or_else(||if field_mob {sickened::field_target(host,level,e,pos,now,&mut field_budget,awareness)}else{None});
                     if field_mob {sickened::track(host,e,target.map(|(t,_)|t),now);}
                     if let Some((target,pp))=target{
                         if let Some(tl)=host.living(target){let _=mob.set_target(host,Some(tl));}
