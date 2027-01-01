@@ -85,7 +85,7 @@ pub(super) fn convert(h:&mut dyn ServerHost,l:LevelRef,owner:EntityRef,source:En
   || source.level(h)!=Some(l) || owner.level(h)!=Some(l)
   || source.is_alive(h)!=Some(true) || owner.is_alive(h)!=Some(true){return false}
  let Some(bp)=logic::cluster_probe_cell(pos,l.height(h))else{return false};
- if !l.is_loaded(h,bp)||!lock(&BUDGET).take(now){return false}
+ if !l.is_loaded(h,bp)||symbiont_arena::snapshot(h,l).point(pos,0.9)||!lock(&BUDGET).take(now){return false}
  let Some(src_uuid)=source.uuid(h)else{return false};
  let Some(owner_uuid)=owner.uuid(h)else{return false};
  let Some(data)=source.nbt(h)else{return false};

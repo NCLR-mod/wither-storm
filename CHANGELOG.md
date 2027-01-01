@@ -1,3 +1,6 @@
+## 1.64.83-preview
+- Restore CWSM 3.3 cluster-free terrain near living Withered Symbionts. The original radius is not published; the port uses a conservative 24-block radius, including candidate extents and queued cell rechecks. Native same-dimension UUID validation, no added chunk scans, no change to spells or player attacks. See ORIGINAL_SYMBIONT_ARENA_PREVIEW83.md.
+
 ## 1.64.82-preview
 - Restore documented CWSM 3.5 issue #2015: actual native projectile owner/target and scoped causing-entity marker prevent Symbiont friendly attacks during vulnerable phases. Preserve player attacks/deflections and admin kill. Impact gate only activates for two tracked Symbionts (or existing listeners). Native 188 tests; iOS pending. See ORIGINAL_SYMBIONT_FRIENDLY_PREVIEW82.md.
 

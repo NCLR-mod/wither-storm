@@ -25,6 +25,7 @@ mod tractor_sickness;
 mod beacon_ritual;
 mod symbiont_reward;
 mod symbiont_friendly;
+mod symbiont_arena;
 mod models;
 mod structures;
 mod symbiont_model;
@@ -2458,6 +2459,7 @@ fn eat_cluster_at(
     radius: f64,
     small: bool,
 ) -> (logic::TerrainIntake, f64, [f64; 3], Option<(String, BlockState)>) {
+    let arena=symbiont_arena::snapshot(host,level);
     let _ = small;
     let base_x = pos[0].floor() as i32;
     let base_z = pos[2].floor() as i32;
@@ -2522,7 +2524,7 @@ fn eat_cluster_at(
         } else if cluster_blacklisted(&cname, false) {
             continue;
         }
-        if !is_exposed(host, level, [cx, cy, cz]) { continue; }
+        if arena.block([cx,cy,cz]) || !is_exposed(host, level, [cx, cy, cz]) { continue; }
         let mut intake = logic::TerrainIntake::default();
         let mut samples: Vec<([i32; 3], String, BlockState)> = Vec::new();
         if radius <= 1.0 {
@@ -2663,6 +2665,7 @@ fn queue_large_cluster(
     radius: f64,
 ) -> u64 {
     if lock(&BLOCK_JOBS).len() >= MAX_BLOCK_JOBS { return 0; }
+    let arena=symbiont_arena::snapshot(host,level);
     let base_x = pos[0].floor() as i32;
     let base_z = pos[2].floor() as i32;
     let center_y = ((pos[1] + 4.0).floor() as i32).min(318);
@@ -2690,6 +2693,7 @@ fn queue_large_cluster(
         let name = key.id(host).to_string();
         if name.ends_with("air") || name == "minecraft:water" || cluster_blacklisted(&name, false) { continue; }
         if !is_exposed(host, level, [bx, by, bz]) { continue; }
+        if arena.cluster([bx,by,bz],radius) {continue}
         let mut candidates = sphere_positions([bx, by, bz], radius, true);
         // 表层优先删除：从球体上方往下挖，玩家能立刻看到地面被撕开并吸走，而不是先挖看不见的球底。
         candidates.sort_by_key(|p| -p[1]);
@@ -2707,6 +2711,7 @@ fn queue_large_cluster(
 fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, id: u32, _age: u64, phase: u8) -> logic::TerrainIntake {
     // 后期进度倍率已提高，物理删块数相应下降：phase4-5 每 tick 8 块、phase6 每 tick 5 块、phase7 每 tick 4 块，
     // 保持进化速度不变的同时把区块重建/方块更新压力降 50%~75%。
+    let arena=symbiont_arena::snapshot(host,level);
     let mut budget = logic::block_job_budget(phase);
     let mut intake = logic::TerrainIntake::default();
     loop {
@@ -2721,7 +2726,7 @@ fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, id: u32, _age: u6
                 budget -= 1;
                 let bp = job.candidates[job.idx];
                 job.idx += 1;
-                if bp[1] <= -63 || bp[1] >= 319 || !level.is_loaded(host, bp) { continue; }
+                if arena.block(bp) || bp[1] <= -63 || bp[1] >= 319 || !level.is_loaded(host, bp) { continue; }
                 let Some(key) = level.block(host, bp) else { continue };
                 let name = key.id(host).to_string();
                 if cluster_blacklisted(&name, false) { continue; }
@@ -2879,6 +2884,7 @@ fn beam_pickup_original(
     };
     // Do not perform raycasts or try terrain candidates against a saturated queue.
     if lock(&BLOCK_JOBS).len() >= MAX_BLOCK_JOBS || !cds.iter().enumerate().any(|(hi,&cd)| cd == 0 && head_beam_active(stage, hi, injury[hi], dying)) { return 0; }
+    let arena=symbiont_arena::snapshot(host,level);
     let rays=head_rays(id,stage);
     let mut next_cds = cds;
     let mut touched = false;
@@ -2895,7 +2901,7 @@ fn beam_pickup_original(
         if !level.is_loaded(host,base)||level.block(host,base).map(|k|k.id(host).ends_with("air")).unwrap_or(true){next_cds[hi]=pickup_cd_for(phase,false,rnd);continue}
         // 命中点附近采样：phase<=3 偏移 ±1；phase>3 偏移 ±2.25（单位球内随机取整）。
         let scatter = if phase <= 3 { 1.0 } else { 2.25 };
-        let mut chosen=preferred_surface_above(host,level,base);
+        let mut chosen=preferred_surface_above(host,level,base).filter(|p|!arena.block(*p));
         let mut fallback:Option<([i32;3],u64)>=None;
         let mut visited = Vec::with_capacity(10);
         for attempt in 0..10u64 {
@@ -2917,7 +2923,7 @@ fn beam_pickup_original(
             if visited.contains(&cand) { continue; }
             visited.push(cand);
             if cand[1] <= -63 || cand[1] >= 319 { continue; }
-            if !level.is_loaded(host, cand) { continue; }
+            if arena.block(cand) || !level.is_loaded(host, cand) { continue; }
             let Some(key) = level.block(host, cand) else { continue };
             let name = key.id(host).to_string();
             if cluster_blacklisted(&name, false) { continue; }
@@ -2943,6 +2949,7 @@ fn beam_pickup_original(
                 _ => 1.5 + 1.25 * r1,
             }
         };
+        if arena.cluster(center,radius){next_cds[hi]=pickup_cd_for(phase,false,rnd);continue}
         let center_name = level.block(host, center).map(|k| k.id(host).to_string()).unwrap_or_else(|| "minecraft:stone".into());
         if lock(&BLOCK_JOBS).len() >= MAX_BLOCK_JOBS { next_cds[hi] = pickup_cd_for(phase, false, rnd); continue; }
         let candidates = if radius > 0.0 {
@@ -5623,6 +5630,7 @@ impl Hooks for WitherStormMod {
         sickened::reset();
         tractor_sickness::reset();
         falling_cluster::reset();
+        symbiont_arena::reset();
         emergency::reset();
         let states:Vec<_>=lock(&STORMS).iter().map(|(id,st)|(*id,st.consumed,st.recovery_ticks,st.resummon_grace,st.hole_open,st.hole_timer,st.hole_need,st.dying||st.lethal_pending,st.death_ticks,st.chase)).collect();
         for (id,consumed,recovery,grace,open,elapsed,need,dying,death_tick,chase_state) in states {
@@ -6633,7 +6641,7 @@ impl Hooks for WitherStormMod {
         sickened::flush(host,now);
         symbiont_reward::flush(host,now);
         emergency::tick(host,now);
-        if now%20==0{prune_defender_parts(host);}
+        if now%20==0{prune_defender_parts(host);symbiont_arena::prune(host);}
         process_altar_cleanup(host);
         if now%5==0 {bowels_update_holds(host);}
         bowels_ensure(host);
@@ -10248,7 +10256,7 @@ fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef
     // Small bounded block cluster at the ray impact, independent of the main storm's progression.
     if now % 20 == 0 && !hit.miss && !hit.world_border && lock(&CLUSTERS).len() < MAX_CLUSTER_DISPLAYS {
         let bp = preferred_surface_above(host,level,hit.block).unwrap_or(hit.block);
-        if bp[1] > -63 && bp[1] < 319 && level.is_loaded(host,bp) {
+        if bp[1] > -63 && bp[1] < 319 && level.is_loaded(host,bp) && !symbiont_arena::snapshot(host,level).block(bp) {
             if let Some(key) = level.block(host,bp) {
                 let name = key.id(host).to_string();
                 if !cluster_blacklisted(&name,false) && !name.starts_with("wither_storm:") && !matches!(name.as_str(),"minecraft:tnt" | "minecraft:nether_portal" | "minecraft:end_gateway") {

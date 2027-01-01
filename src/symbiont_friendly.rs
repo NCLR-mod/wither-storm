@@ -21,6 +21,7 @@ static OWNER:AttachmentType<u128>=AttachmentType{
 pub(crate) fn mark(h:&mut dyn ServerHost,e:EntityRef){
     if !e.kind(h).is_some_and(|k|k.id(h)==SYMBIONT_TYPE){return}
     let Some(uuid)=e.known_uuid(h).filter(|u|*u!=0)else{return};
+    super::symbiont_arena::observe(e.id(),uuid);
     let holder=Holder::Entity(e.id());
     if OWNER.get_existing(h,holder).ok().flatten()!=Some(uuid){let _=OWNER.set(h,holder,uuid);}
 }
