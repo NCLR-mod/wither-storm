@@ -21,6 +21,7 @@ mod sickened_eggs;
 mod cluster_audio;
 mod falling_cluster;
 mod victory_store;
+mod village_hero;
 mod emergency;
 mod tractor_sickness;
 mod beacon_ritual;
@@ -5652,6 +5653,7 @@ impl Hooks for WitherStormMod {
         let reward_tick=*lock(&TICK_COUNTER);
         symbiont_reward::flush(host,reward_tick);
         symbiont_reward::clear();
+        village_hero::clear();
         let sym:Vec<_>=lock(&SYMBIONTS).drain().collect();
         for (id,st) in sym {if let Some(e)=host.entity(id){sym_save_checkpoint(host,e,&st);}}
         let cores:Vec<_>=lock(&CORE_FIGHTS).drain().collect();
@@ -6441,6 +6443,7 @@ impl Hooks for WitherStormMod {
     fn living_death_post(&self,host:&mut dyn ServerHost,event:&mut LivingDeathPostEvent<'_>){
         let reward_tick=*lock(&TICK_COUNTER);
         symbiont_reward::finish(host,event,reward_tick);
+        village_hero::finish(host,event,reward_tick);
         sickened::finish(host,event);
     }
 
@@ -6646,6 +6649,7 @@ impl Hooks for WitherStormMod {
         flush_defender_damage(host);
         sickened::flush(host,now);
         symbiont_reward::flush(host,now);
+        village_hero::prune(now);
         emergency::tick(host,now);
         if now%20==0{prune_defender_parts(host);symbiont_arena::prune(host);}
         process_altar_cleanup(host);
@@ -6914,7 +6918,12 @@ impl Hooks for WitherStormMod {
                 if let Some(bar)=host.boss_bar(&dying_bar_id){let _=bar.set_value(host,(health_fraction*100.0).round() as i32);}
                 if next_ticks>=logic::COLLAPSE_TICKS{
                     // Reaches existing living_death once; no independent loot-spawn path.
-                    let _=ent.hurt(host,"minecraft:out_of_world",100000.0,None,None);
+                    // The visit to a real village is captured only for this internal
+                    // terminal collapse call, and consumed by the actual death post.
+                    village_hero::prepare(host,ent,level,pos,ground,now);
+                    if ent.hurt(host,"minecraft:out_of_world",100000.0,None,None)!=Some(true){
+                        village_hero::cancel(id);
+                    }
                 }
                 continue;
             }
