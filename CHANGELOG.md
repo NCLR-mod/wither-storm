@@ -1,3 +1,6 @@
+## 1.64.86-preview
+- Restore original configurable flaming skull launch speed (0.5 to 8.0), independent of normal skulls. Native Motion, strict config lifecycle and legacy defaults. See ORIGINAL_FLAMING_SKULL_SPEED_PREVIEW86.md.
+
 ## 1.64.84-preview
 - Restore CWSM 3.3 underground storm audio suppression using native loaded local player sky light and solid-floor heightmap; only storm effects, no music, no other players or terrain changes. Documented adaptation thresholds and iOS pending. See ORIGINAL_CAVE_AUDIO_PREVIEW84.md.
 

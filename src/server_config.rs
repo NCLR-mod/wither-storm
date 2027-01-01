@@ -1,22 +1,30 @@
 //! CWSM server-side gameplay toggles, loaded by NCLR's native config lifecycle.
 //! Keep current gameplay defaults; never read files or parse text in a mob tick.
 use mod_api::*;
-use std::sync::atomic::{AtomicU8,Ordering};
+use std::sync::atomic::{AtomicU64,Ordering};
 const ID:&str="wither_storm";
 pub const FILE:&str="wither_storm-server.toml";
-const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n# Carrying a storm amulet overrides ordinary movement targeting.\namuletOverride = true\n# Permit attacking the Wither Storm heads.\ncanAttackHeads = true\n# Convert ordinary falling blocks caught in a real tractor beam to clusters (off by default, as in original 3.5).\nconvertFallingBlocks = false\n";
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool,pub amulet_override:bool,pub can_attack_heads:bool,pub convert_falling_blocks:bool}
-const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true,amulet_override:true,can_attack_heads:true,convert_falling_blocks:false};
-static RULES:AtomicU8=AtomicU8::new(31);
+const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n# Carrying a storm amulet overrides ordinary movement targeting.\namuletOverride = true\n# Permit attacking the Wither Storm heads.\ncanAttackHeads = true\n# Convert ordinary falling blocks caught in a real tractor beam to clusters (off by default, as in original 3.5).\nconvertFallingBlocks = false\n# Original CWSM flaming skull initial speed multiplier (0.5 to 8.0).\nflamingSkullSpeedModifier = 1.0\n";
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool,pub amulet_override:bool,pub can_attack_heads:bool,pub convert_falling_blocks:bool,pub flaming_skull_speed_modifier:f32}
+const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true,amulet_override:true,can_attack_heads:true,convert_falling_blocks:false,flaming_skull_speed_modifier:1.0};
+static RULES:AtomicU64=AtomicU64::new(((1.0f32.to_bits() as u64)<<32)|31);
 impl Rules{
  fn bits(self)->u8{self.heal_from_chomp as u8 | ((self.keep_sickness_on_death as u8)<<1) | ((self.tractor_beams_remove_fluids as u8)<<2) | ((self.amulet_override as u8)<<3) | ((self.can_attack_heads as u8)<<4) | ((self.convert_falling_blocks as u8)<<5)}
- fn from_bits(v:u8)->Self{Self{heal_from_chomp:v&1!=0,keep_sickness_on_death:v&2!=0,tractor_beams_remove_fluids:v&4!=0,amulet_override:v&8!=0,can_attack_heads:v&16!=0,convert_falling_blocks:v&32!=0}}
+ fn from_bits(v:u8)->Self{Self{heal_from_chomp:v&1!=0,keep_sickness_on_death:v&2!=0,tractor_beams_remove_fluids:v&4!=0,amulet_override:v&8!=0,can_attack_heads:v&16!=0,convert_falling_blocks:v&32!=0,flaming_skull_speed_modifier:1.0}}
 }
-pub fn current()->Rules{Rules::from_bits(RULES.load(Ordering::Relaxed))}
-fn replace(r:Rules){RULES.store(r.bits(),Ordering::Relaxed)}
+pub fn current()->Rules{
+ let packed=RULES.load(Ordering::Relaxed);
+ Rules{flaming_skull_speed_modifier:f32::from_bits((packed>>32) as u32),..Rules::from_bits(packed as u8)}
+}
+fn replace(r:Rules){RULES.store(((r.flaming_skull_speed_modifier.to_bits() as u64)<<32)|u64::from(r.bits()),Ordering::Relaxed)}
+pub fn flaming_skull_speed(r:Rules,blue:bool)->f64{
+ let multiplier=r.flaming_skull_speed_modifier;
+ let multiplier=if multiplier.is_finite()&&(0.5..=8.0).contains(&multiplier){multiplier}else{1.0};
+ (if blue{0.8}else{0.85})*f64::from(multiplier)
+}
 fn parse(text:&str)->Option<Rules>{
- // Explicitly support the small flat boolean TOML subset that this mod writes.
+ // Explicitly support the small flat boolean/numeric TOML subset that this mod writes.
  // Reject duplicate, malformed and unknown entries rather than partially applying
  // a file or accidentally matching a value inside someone else's section.
  if text.len()>4096{return None}
@@ -24,6 +32,16 @@ fn parse(text:&str)->Option<Rules>{
  for raw in text.trim_start_matches('\u{feff}').lines(){
   let line=raw.split('#').next()?.trim();if line.is_empty(){continue}
   let (key,value)=line.split_once('=')?;
+  if key.trim()=="flamingSkullSpeedModifier"{
+   if seen&64!=0{return None}
+   let raw=value.trim();
+   // Reject nonnumeric TOML values, NaN/inf, and out-of-range numbers.
+   if raw.is_empty()||!raw.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'.'|b'+'|b'-'|b'e'|b'E')){return None}
+   let speed=raw.parse::<f64>().ok()?;
+   if !(0.5..=8.0).contains(&speed){return None}
+   r.flaming_skull_speed_modifier=speed as f32;
+   seen|=64;continue
+  }
   let v=match value.trim(){"true"=>true,"false"=>false,_=>return None};
   let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},"tractorBeamsRemoveFluids"=>{r.tractor_beams_remove_fluids=v;4},"amuletOverride"=>{r.amulet_override=v;8},"canAttackHeads"=>{r.can_attack_heads=v;16},"convertFallingBlocks"=>{r.convert_falling_blocks=v;32},_=>return None};
   if seen&bit!=0{return None}seen|=bit;
@@ -120,6 +138,23 @@ mod tests{
   assert_eq!(next(enabled,ID,ConfigKind::Server,FILE,"convertFallingBlocks=false",Event::Reload),DEFAULT);
   assert_eq!(next(enabled,ID,ConfigKind::Server,FILE,"",Event::Unload),DEFAULT);
   assert!(parse("convertFallingBlocks=true\nconvertFallingBlocks=false").is_none());
+ }
+ #[test]fn original_flaming_skull_modifier_bounds_and_independent_reload(){
+  assert_eq!(parse("healFromChomp=false").unwrap().flaming_skull_speed_modifier,1.0);
+  let min=parse("flamingSkullSpeedModifier=0.5").unwrap();
+  let max=parse("flamingSkullSpeedModifier=8").unwrap();
+  assert_eq!(flaming_skull_speed(DEFAULT,false),0.85);
+  assert_eq!(flaming_skull_speed(DEFAULT,true),0.8);
+  assert_eq!(flaming_skull_speed(min,false),0.425);
+  assert_eq!(flaming_skull_speed(max,true),6.4);
+  for bad in ["0.499999999","8.00000001","NaN","inf","true",r#""2.0""#,"2.0.0","0","-1","1e100","1
+flamingSkullSpeedModifier=2"]{
+   let s=format!("flamingSkullSpeedModifier={bad}");assert!(parse(&s).is_none(),"{bad}");assert_eq!(next(max,ID,ConfigKind::Server,FILE,&s,Event::Reload),max);
+  }
+  let mixed=parse("flamingSkullSpeedModifier=2.5
+canAttackHeads=false").unwrap();
+  assert!(!mixed.can_attack_heads);assert_eq!(mixed.flaming_skull_speed_modifier,2.5);
+  assert_eq!(next(max,ID,ConfigKind::Server,FILE,"",Event::Unload),DEFAULT);
  }
  #[test]fn original_half_max_health_and_opt_out(){
   assert_eq!(chomp_health(DEFAULT,70.,100.,20.),Some(80.));assert_eq!(chomp_health(DEFAULT,95.,100.,20.),Some(100.));

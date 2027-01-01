@@ -1,0 +1,5 @@
+# Original flaming skull speed modifier, preview .86
+
+Source: CWSM author 3.3 update notes, pinned changelog Git blob d9a957f9f2a5802d545ad63b9833b9d5124e1a19. Original 1.19.4 language resource tree d3f145d73b7f00de9312697e1f06d023500a6c19, lang/en_us.json blob 2d4121db473fc68035445980d6311869a9cd1d2f; keys gui.witherstormmod.config.flamingSkullSpeedModifier.description/title document range 0.5–8.0. Default 1.0 preserves existing port base speeds.
+
+Native config lifecycle accepts this finite bounded numeric setting, defaults legacy files to 1, keeps last valid reload, and atomically publishes all rules. Both flaming projectile variants use the configured launch speed for the actual native wither skull Motion NBT, preserving direction/tracking/blue flag. Ordinary skulls and symbiont projectiles are unchanged. No per-tick workload or resource changes. This is the port's launch-speed adaptation, not an assertion that native wither skull acceleration exactly matches Java custom projectiles. iOS flight validation pending.

@@ -7822,7 +7822,7 @@ fn spawn_flaming_skull(
 ) -> bool {
     if grace_active(storm_id)||distraction_protection(storm_id).projectiles(){return false}
     let owner: Option<u128> = None; // API 暂未向 ServerHost 暴露实体 UUID 读取
-    let spd = if blue { 0.8 } else { 0.85 };
+    let spd = server_config::flaming_skull_speed(server_config::current(),blue);
     let nbt = storm_skull_nbt(owner, apex, target, spd, blue, true);
     let mut dir = [target[0]-apex[0], target[1]-apex[1], target[2]-apex[2]];
     let dl = (dir[0]*dir[0] + dir[1]*dir[1] + dir[2]*dir[2]).sqrt().max(0.001);
@@ -10691,4 +10691,26 @@ fn h2_mouth_packet_with_no_beam_and_legacy_h1(){
         let packet=format!("{base},H2,{slots},{bad}");
         assert!(parse_mouth_masks(&packet.split(',').collect::<Vec<_>>()).is_err());
     }
+}
+
+#[cfg(test)]
+mod flaming_skull_speed_tests {
+ use super::*;
+ #[test]
+ fn actual_native_motion_scales_without_changing_normal_skulls(){
+  let mut r=server_config::current();
+  r.flaming_skull_speed_modifier=2.0;
+  for (blue,expected) in [(false,1.7),(true,1.6)] {
+   let n=storm_skull_nbt(None,[0.,0.,0.],[3.,4.,0.],server_config::flaming_skull_speed(r,blue),blue,true);
+   let Some(Tag::List(v))=n.get(&"Motion".into()) else{panic!("missing native Motion")};
+   let get=|i:usize|match &v[i]{Tag::Double(bits)=>f64::from_bits(*bits),_=>panic!("non-double Motion")};
+   let speed=(get(0).powi(2)+get(1).powi(2)+get(2).powi(2)).sqrt();
+   assert!((speed-expected).abs()<1e-12);
+   assert!((get(0)/get(1)-0.75).abs()<1e-12);
+   assert_eq!(n.contains_key(&"dangerous".into()),blue);
+  }
+  let n=storm_skull_nbt(None,[0.,0.,0.],[0.,0.,1.],1.05,false,false);
+  assert_eq!(n.get(&"Motion".into()),Some(&Tag::List(vec![Tag::Double(0),Tag::Double(0),Tag::Double(1.05f64.to_bits())])));
+  assert!(!n.contains_key(&"Tags".into()));
+ }
 }
