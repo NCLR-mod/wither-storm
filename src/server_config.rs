@@ -4,14 +4,14 @@ use mod_api::*;
 use std::sync::atomic::{AtomicU8,Ordering};
 const ID:&str="wither_storm";
 pub const FILE:&str="wither_storm-server.toml";
-const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n";
+const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n";
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool}
-const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true};
-static RULES:AtomicU8=AtomicU8::new(3);
+pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool}
+const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true};
+static RULES:AtomicU8=AtomicU8::new(7);
 impl Rules{
- fn bits(self)->u8{self.heal_from_chomp as u8 | ((self.keep_sickness_on_death as u8)<<1)}
- fn from_bits(v:u8)->Self{Self{heal_from_chomp:v&1!=0,keep_sickness_on_death:v&2!=0}}
+ fn bits(self)->u8{self.heal_from_chomp as u8 | ((self.keep_sickness_on_death as u8)<<1) | ((self.tractor_beams_remove_fluids as u8)<<2)}
+ fn from_bits(v:u8)->Self{Self{heal_from_chomp:v&1!=0,keep_sickness_on_death:v&2!=0,tractor_beams_remove_fluids:v&4!=0}}
 }
 pub fn current()->Rules{Rules::from_bits(RULES.load(Ordering::Relaxed))}
 fn replace(r:Rules){RULES.store(r.bits(),Ordering::Relaxed)}
@@ -25,7 +25,7 @@ fn parse(text:&str)->Option<Rules>{
   let line=raw.split('#').next()?.trim();if line.is_empty(){continue}
   let (key,value)=line.split_once('=')?;
   let v=match value.trim(){"true"=>true,"false"=>false,_=>return None};
-  let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},_=>return None};
+  let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},"tractorBeamsRemoveFluids"=>{r.tractor_beams_remove_fluids=v;4},_=>return None};
   if seen&bit!=0{return None}seen|=bit;
  }
  Some(r)
@@ -36,7 +36,15 @@ fn next(current:Rules,id:&str,kind:ConfigKind,file:&str,text:&str,event:Event)->
  if id!=ID||kind!=ConfigKind::Server||file!=FILE{return current}
  match event{Event::Load=>parse(text).unwrap_or(DEFAULT),Event::Reload=>parse(text).unwrap_or(current),Event::Unload=>DEFAULT}
 }
-fn apply(c:&ConfigFile,event:Event){replace(next(current(),&c.mod_id,c.kind,&c.file,&c.text,event));}
+fn apply(c:&ConfigFile,event:Event){
+ if c.mod_id!=ID||c.kind!=ConfigKind::Server||c.file!=FILE{return}
+ let rules=next(current(),&c.mod_id,c.kind,&c.file,&c.text,event);
+ replace(rules);
+ // Discard unfinished old rays immediately, including off/on reloads between ticks.
+ if !rules.tractor_beams_remove_fluids||matches!(event,Event::Unload|Event::Load){
+  super::cancel_fluid_jobs();
+ }
+}
 pub fn loading(c:&ConfigFile){apply(c,Event::Load);}
 pub fn reloading(c:&ConfigFile){apply(c,Event::Reload);}
 pub fn unloading(c:&ConfigFile){apply(c,Event::Unload);}
@@ -60,13 +68,13 @@ mod tests{
  use super::*;
  #[test]fn config_defaults_and_strict_booleans(){
   assert_eq!(parse(DEFAULT_TEXT),Some(DEFAULT));
-  assert_eq!(parse("\u{feff} # test\nhealFromChomp = false # comment\r\nkeepWitherSicknessOnDeath = true"),Some(Rules{heal_from_chomp:false,keep_sickness_on_death:true}));
-  assert_eq!(parse("keepWitherSicknessOnDeath=false"),Some(Rules{heal_from_chomp:true,keep_sickness_on_death:false}));
+  assert_eq!(parse("\u{feff} # test\nhealFromChomp = false # comment\r\nkeepWitherSicknessOnDeath = true"),Some(Rules{heal_from_chomp:false,keep_sickness_on_death:true,..DEFAULT}));
+  assert_eq!(parse("keepWitherSicknessOnDeath=false"),Some(Rules{heal_from_chomp:true,keep_sickness_on_death:false,..DEFAULT}));
   for bad in ["healFromChomp=true\nhealFromChomp=false","healFromChomp=1","healFromChomp=\"false\"","[other]\nhealFromChomp=false","other=true","healFromChomp=false trailing"]{assert!(parse(bad).is_none(),"{bad}")}
-  assert!(parse(&" ".repeat(4097)).is_none());for i in 0..4{assert_eq!(Rules::from_bits(i).bits(),i);}
+  assert!(parse(&" ".repeat(4097)).is_none());for i in 0..8{assert_eq!(Rules::from_bits(i).bits(),i);}
  }
  #[test]fn scoped_config_lifecycle_preserves_last_good_reload(){
-  let off=Rules{heal_from_chomp:false,keep_sickness_on_death:false};
+  let off=Rules{heal_from_chomp:false,keep_sickness_on_death:false,..DEFAULT};
   let both_off="healFromChomp=false\nkeepWitherSicknessOnDeath=false";
   assert_eq!(next(DEFAULT,ID,ConfigKind::Server,FILE,both_off,Event::Load),off);
   assert_eq!(next(off,ID,ConfigKind::Server,FILE,"healFromChomp=broken",Event::Reload),off);
@@ -79,6 +87,15 @@ mod tests{
    assert_eq!(next(off,id,kind,file,"",Event::Unload),off);
   }
   let c=Config::new(ID,ConfigKind::Server,DEFAULT_TEXT);assert_eq!((c.mod_id.as_str(),c.kind,c.file.as_str()),(ID,ConfigKind::Server,FILE));assert_eq!(parse(&c.default),Some(DEFAULT));
+ }
+ #[test]fn original_tractor_fluid_switch_and_legacy_files(){
+  let off=Rules{tractor_beams_remove_fluids:false,..DEFAULT};
+  assert_eq!(parse("tractorBeamsRemoveFluids=false"),Some(off));
+  assert_eq!(parse("healFromChomp=true\nkeepWitherSicknessOnDeath=true"),Some(DEFAULT));
+  assert_eq!(next(DEFAULT,ID,ConfigKind::Server,FILE,"tractorBeamsRemoveFluids=false",Event::Reload),off);
+  assert_eq!(next(off,ID,ConfigKind::Server,FILE,"tractorBeamsRemoveFluids=1",Event::Reload),off);
+  assert_eq!(next(off,ID,ConfigKind::Server,FILE,"tractorBeamsRemoveFluids=true",Event::Reload),DEFAULT);
+  assert!(parse("tractorBeamsRemoveFluids=false\ntractorBeamsRemoveFluids=true").is_none());
  }
  #[test]fn original_half_max_health_and_opt_out(){
   assert_eq!(chomp_health(DEFAULT,70.,100.,20.),Some(80.));assert_eq!(chomp_health(DEFAULT,95.,100.,20.),Some(100.));

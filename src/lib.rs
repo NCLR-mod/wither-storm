@@ -6050,7 +6050,7 @@ impl Hooks for WitherStormMod {
         match sub {
             "config" => {
                 let r=server_config::current();
-                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,server_config::FILE)));
+                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,server_config::FILE)));
             }
             "symbiont" => {
                 let mut done = false;
@@ -7479,7 +7479,7 @@ impl Hooks for WitherStormMod {
                         bowels_tick(host, level, pos, stage, id);
                     }
                     // 原版 phase>3 牵引光束会从地表/水体中抽水抽岩浆（每 5 tick 处理一次）。
-                    if stage >= 9 {
+                    if stage >= 9 && server_config::current().tractor_beams_remove_fluids {
                         if age % 40 == 0 && !lock(&FLUID_JOBS).contains_key(&id) {
                             let yaw = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
                             queue_fluid_from_look(host, level, id, pos, yaw, stage, age);
@@ -8344,10 +8344,19 @@ fn tick_sickness(host:&mut dyn ServerHost,now:u64){
 /// 原版 WitherStormEntity.removeFluidFromLook：phase>3 时每根激活的光束沿视线命中方块/流体后，
 /// 在命中点 13×13×13 内清掉水/岩浆（仅 y>63 的原版 tractorBeamFluidRemovalHeight 默认值）。
 // Keep the original 9^3 search volume but amortize host calls and block writes.
-struct FluidJob { center: [i32;3], cursor: usize, air: BlockState }
+struct FluidJob { center: [i32;3], cursor: usize, air: BlockState, owner_uuid:u128, dimension:String }
 static FLUID_JOBS: LazyLock<Mutex<HashMap<u32, FluidJob>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+fn cancel_fluid_jobs(){lock(&FLUID_JOBS).clear();}
+
+fn fluid_job_matches(job_owner:u128,job_dim:&str,current_owner:Option<u128>,current_dim:&str)->bool{
+ current_owner==Some(job_owner)&&job_dim==current_dim
+}
+
 fn queue_fluid_from_look(host: &mut dyn ServerHost, level: LevelRef, id: u32, _pos: [f64; 3], _body_yaw: f64, stage: u8, age: u64) {
+    if !server_config::current().tractor_beams_remove_fluids{return}
+    let Some(owner_uuid)=host.entity(id).and_then(|e|e.uuid(host))else{return};
+    let dimension=level.dimension_id().to_string();
     let pick=((age/40) as usize)%active_head_slots(stage);
     let Some(ray)=head_rays(id,stage)[pick] else{return};
     let Some(hit)=level.clip(host,ray.beam.origin,ray.beam.endpoint(),ClipBlock::Collider,ClipFluid::Any) else{return};
@@ -8362,11 +8371,13 @@ fn queue_fluid_from_look(host: &mut dyn ServerHost, level: LevelRef, id: u32, _p
         if !matches!(key.id(host).as_str(),"minecraft:air" | "minecraft:cave_air" | "minecraft:void_air") { return None; }
         level.block_state(host,bp)
     }) else { return; };
-    lock(&FLUID_JOBS).insert(id,FluidJob{center:hp,cursor:0,air});
+    lock(&FLUID_JOBS).insert(id,FluidJob{center:hp,cursor:0,air,owner_uuid,dimension});
 }
 
 fn tick_fluid_job(host: &mut dyn ServerHost, level: LevelRef, id: u32) {
     let Some(mut job) = lock(&FLUID_JOBS).remove(&id) else { return };
+    if !server_config::current().tractor_beams_remove_fluids{return}
+    if !fluid_job_matches(job.owner_uuid,&job.dimension,host.entity(id).and_then(|e|e.uuid(host)),level.dimension_id()){return}
     let mut writes = 0;
     for _ in 0..24 {
         if writes >= 4 { break; }
@@ -10441,6 +10452,13 @@ fn adopt_storms(host: &mut dyn ServerHost) {
 #[cfg(test)]
 mod head_slot_tests {
     use super::*;
+    #[test]
+    fn fluid_jobs_cannot_cross_entity_reuse_or_dimensions(){
+        assert!(fluid_job_matches(123,"minecraft:overworld",Some(123),"minecraft:overworld"));
+        assert!(!fluid_job_matches(123,"minecraft:overworld",Some(124),"minecraft:overworld"));
+        assert!(!fluid_job_matches(123,"minecraft:overworld",Some(123),"minecraft:the_nether"));
+        assert!(!fluid_job_matches(123,"minecraft:overworld",None,"minecraft:overworld"));
+    }
     #[test]
     fn injured_head_animates_without_shaking_other_heads() {
         let id=u32::MAX-21;
