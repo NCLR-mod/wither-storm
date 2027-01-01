@@ -19,6 +19,7 @@ mod server_config;
 mod sickened_eggs;
 mod cluster_audio;
 mod falling_cluster;
+mod victory_store;
 mod emergency;
 mod tractor_sickness;
 mod beacon_ritual;
@@ -5651,6 +5652,7 @@ impl Hooks for WitherStormMod {
         lock(&BOWELS_PLANS).clear();lock(&PODIUM_READY).clear();
         lock(&SUM_NEXT_CHECK).clear();
         lock(&PENDING_BLASTS).clear();
+        load_victories(host);
         lock(&FRAGMENTS).clear();lock(&VICTORY_HISTORY).clear();
         let clusters:Vec<_>=lock(&CLUSTERS).drain().collect();
         for (cid,cluster) in clusters{if let Some(e)=cluster_entity(host,cid,cluster){let _=e.discard(host);}}
@@ -6642,8 +6644,10 @@ impl Hooks for WitherStormMod {
         let has_player = host.players().server_players().first().is_some();
         let first_player_tick = has_player && !ADOPT_PLAYER_SEEN.swap(true, std::sync::atomic::Ordering::Relaxed);
         if !has_player { ADOPT_PLAYER_SEEN.store(false, std::sync::atomic::Ordering::Relaxed); }
-        if first_player_tick || now % 20 == 0 {
+        if now == 1 || first_player_tick || now % 20 == 0 {
             load_victories(host);
+        }
+        if first_player_tick || now % 20 == 0 {
             adopt_storms(host);
             adopt_primed_bombs(host);
             adopt_fragments(host);
@@ -8586,21 +8590,38 @@ fn saved_victories(data:&Compound)->Vec<logic::VictoryRecord>{
     }
     out
 }
-fn load_victories(host:&dyn ServerHost){
+// Load the native dimension-owned ledger even with no online players.
+fn refresh_victories(host:&mut dyn ServerHost,new:Option<logic::VictoryRecord>){
+    let disk=victory_store::read(host.attachments());
+    let mut legacy=Vec::new();
     for p in host.players().server_players(){
         if let Some(data)=p.persistent_data(host){
-            let mut history=lock(&VICTORY_HISTORY);
-            for r in saved_victories(&data){logic::merge_victory(&mut history,r);}
+            legacy=victory_store::merge_older(&legacy,&saved_victories(&data));
         }
     }
+    let prior=match &disk {
+        Ok(Some(saved))=>victory_store::merge_older(&legacy,saved),
+        _=>legacy,
+    };
+    let merged={
+        let mut history=lock(&VICTORY_HISTORY);
+        let mut merged=victory_store::merge_older(&prior,&history);
+        if let Some(r)=new{logic::merge_victory(&mut merged,r);}
+        *history=merged.clone();
+        merged
+    };
+    // No mutex across native host calls. Failure leaves the fallback intact.
+    let _=victory_store::write_if_changed(host.attachments(),&disk,&merged);
 }
+fn load_victories(host:&mut dyn ServerHost){refresh_victories(host,None);}
 fn victory_status(owner:u128)->Option<logic::VictoryStatus>{
     lock(&VICTORY_HISTORY).iter().find(|r|r.owner==owner).map(|r|r.status)
 }
 fn record_victory(host:&mut dyn ServerHost,owner:u128,status:logic::VictoryStatus){
     if owner==0{return}
     let r=logic::VictoryRecord{owner,status};
-    logic::merge_victory(&mut lock(&VICTORY_HISTORY),r);
+    refresh_victories(host,Some(r));
+    let r=logic::VictoryRecord{owner,status:victory_status(owner).unwrap_or(status)};
     for p in host.players().server_players().to_vec(){
         if let Some(mut data)=p.persistent_data(host){
             let mut records=saved_victories(&data);logic::merge_victory(&mut records,r);

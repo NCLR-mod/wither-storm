@@ -1,3 +1,6 @@
+
+## 1.64.81-preview
+- Keep terminal storm-group victory records in the native active dimension's persistent attachment and preserve legacy player history. Bounded 64 records; no terminal downgrade or overwrite of malformed typed data. Loads before restoration/adoption and flushes on existing victory events and server stop. Foundation for pet restoration, not yet pet respawning. No gameplay or resource changes. Native 185 tests passed; iOS save/restart pending. See ORIGINAL_VICTORY_STORAGE_PREVIEW81.md.
 ## 1.64.80-preview
 - Restore the original opt-in falling-block to tractor cluster conversion for native ordinary falling sand/gravel/concrete powder. Default OFF, full state and identity guard, bounded four attempts, transactionally replace source with a real exact cluster carrier; no new scanning, no block entity replacement or extra drops. Main mass counts once, fragment carries no root mass. See ORIGINAL_FALLING_CLUSTER_PREVIEW80.md; iOS acceptance pending.
 

@@ -1,6 +1,6 @@
 id = "wither_storm"
 name = "凋零风暴"
-version = "1.64.80-preview"
+version = "1.64.81-preview"
 description = "凋零风暴原版腹腔命令方块被动召唤"
 authors = ["NCLR mods"]
 api = "0.2"
@@ -9,5 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 128
 
 [wasm]
-sha512 = "373e4996bca14a2e8b3d857c1c48ccbb7c89c2ac8ab10abeccebd3060a1b04fad543259625dd4b3504073bef053c775a1af9078ab3b5b9ffd9c330b7d83154a3"
+sha512 = "bf8754abb353feea80500cf6bcebddac32755d894fde8ed13b0b9a1955037b6b782b4392a38516d38f70b381cdee5e210134f01cb768994acba40e45effb5a03"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
