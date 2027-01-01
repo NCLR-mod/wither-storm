@@ -18,6 +18,7 @@ mod sickened;
 mod server_config;
 mod sickened_eggs;
 mod cluster_audio;
+mod falling_cluster;
 mod emergency;
 mod tractor_sickness;
 mod beacon_ritual;
@@ -5615,6 +5616,7 @@ impl Hooks for WitherStormMod {
         lock(&BEACON_NODES).clear();
         sickened::reset();
         tractor_sickness::reset();
+        falling_cluster::reset();
         emergency::reset();
         let states:Vec<_>=lock(&STORMS).iter().map(|(id,st)|(*id,st.consumed,st.recovery_ticks,st.resummon_grace,st.hole_open,st.hole_timer,st.hole_need,st.dying||st.lethal_pending,st.death_ticks,st.chase)).collect();
         for (id,consumed,recovery,grace,open,elapsed,need,dying,death_tick,chase_state) in states {
@@ -6050,7 +6052,7 @@ impl Hooks for WitherStormMod {
         match sub {
             "config" => {
                 let r=server_config::current();
-                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,server_config::FILE)));
+                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | convertFallingBlocks = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,r.convert_falling_blocks,server_config::FILE)));
             }
             "symbiont" => {
                 let mut done = false;
@@ -8057,6 +8059,23 @@ fn pull_entities_original(
         let dz = op[2] - pos[2];
         if (dx*dx+dz*dz>search_r*search_r||dy.abs()>search_y+60.)&&inside_beam([op[0],op[1]+0.5,op[2]]).is_none(){continue}
         let Some(kind)=other.kind(host).map(|k|k.id(host)) else{continue};
+        // Falling entities have their own default-off conversion route.
+        // Only a visible currently-scanned beam may absorb an existing block;
+        // the broad search radius alone never deletes one.
+        if kind=="minecraft:falling_block" {
+            if server_config::current().convert_falling_blocks {
+                let ep=[op[0],op[1]+0.5,op[2]];
+                if let Some((slot,a,_))=inside_beam(ep) {
+                    if level.clip(host,a,ep,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border)
+                        && falling_cluster::convert(host,level,storm,other,op,slot as i8,now) {
+                        // Main-storm terrain mass is accounted once at the
+                        // committed removal; carrier count remains zero.
+                        gained=gained.saturating_add(1);
+                    }
+                }
+            }
+            continue
+        }
         if kind=="minecraft:block_display"||logic::storm_ignores_mob(&kind,phase){continue;}
         if other.tags(host).map(|t| t.iter().any(|x| x == "wither_storm" || x == FRAGMENT_MARK || x == "ws_core" || x == "ws_minion" || x == "ws_infected" || x == "ws_flaming_skull" || x == "ws_cluster")).unwrap_or(false) { continue; }
         let living = host.living(other);
@@ -10171,6 +10190,13 @@ fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef
         let Some(pos) = e.position(host) else { continue };
         let pp = [pos[0],pos[1]+0.5,pos[2]];
         if !logic::tractor_contains_with_length(beam,pp,scale,FRAGMENT_BEAM_LEN){continue}
+        if e.kind(host).is_some_and(|k|k.id(host)=="minecraft:falling_block") {
+            if server_config::current().convert_falling_blocks
+                && level.clip(host,anchor,pp,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border) {
+                let _=falling_cluster::convert(host,level,fragment,e,pos,0,now);
+            }
+            continue
+        }
         let item=host.item_entity(e).and_then(|i|i.stack(host));
         if item.is_none()&&(protection.mobs()||!mob_beam_eligible(host,e,fragment.id(),6)){continue}
         budget-=1;

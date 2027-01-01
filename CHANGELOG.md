@@ -1,3 +1,6 @@
+## 1.64.80-preview
+- Restore the original opt-in falling-block to tractor cluster conversion for native ordinary falling sand/gravel/concrete powder. Default OFF, full state and identity guard, bounded four attempts, transactionally replace source with a real exact cluster carrier; no new scanning, no block entity replacement or extra drops. Main mass counts once, fragment carries no root mass. See ORIGINAL_FALLING_CLUSTER_PREVIEW80.md; iOS acceptance pending.
+
 ## 1.64.73-preview
 - Restore all 18 original sickened spawn egg IDs and creative entries, including sickened snow golem, by using the existing persistent sickness tag and native summon path. Survival uses a strict hand transaction; creative retains the egg. All target body cells must be loaded and collision-free. NCLR uses existing vanilla species egg artwork and tagged vanilla mobs, not original separate entity models. iOS gameplay pending.
 

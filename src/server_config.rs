@@ -4,14 +4,14 @@ use mod_api::*;
 use std::sync::atomic::{AtomicU8,Ordering};
 const ID:&str="wither_storm";
 pub const FILE:&str="wither_storm-server.toml";
-const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n# Carrying a storm amulet overrides ordinary movement targeting.\namuletOverride = true\n# Permit attacking the Wither Storm heads.\ncanAttackHeads = true\n";
+const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n# Carrying a storm amulet overrides ordinary movement targeting.\namuletOverride = true\n# Permit attacking the Wither Storm heads.\ncanAttackHeads = true\n# Convert ordinary falling blocks caught in a real tractor beam to clusters (off by default, as in original 3.5).\nconvertFallingBlocks = false\n";
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool,pub amulet_override:bool,pub can_attack_heads:bool}
-const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true,amulet_override:true,can_attack_heads:true};
+pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool,pub amulet_override:bool,pub can_attack_heads:bool,pub convert_falling_blocks:bool}
+const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true,amulet_override:true,can_attack_heads:true,convert_falling_blocks:false};
 static RULES:AtomicU8=AtomicU8::new(31);
 impl Rules{
- fn bits(self)->u8{self.heal_from_chomp as u8 | ((self.keep_sickness_on_death as u8)<<1) | ((self.tractor_beams_remove_fluids as u8)<<2) | ((self.amulet_override as u8)<<3) | ((self.can_attack_heads as u8)<<4)}
- fn from_bits(v:u8)->Self{Self{heal_from_chomp:v&1!=0,keep_sickness_on_death:v&2!=0,tractor_beams_remove_fluids:v&4!=0,amulet_override:v&8!=0,can_attack_heads:v&16!=0}}
+ fn bits(self)->u8{self.heal_from_chomp as u8 | ((self.keep_sickness_on_death as u8)<<1) | ((self.tractor_beams_remove_fluids as u8)<<2) | ((self.amulet_override as u8)<<3) | ((self.can_attack_heads as u8)<<4) | ((self.convert_falling_blocks as u8)<<5)}
+ fn from_bits(v:u8)->Self{Self{heal_from_chomp:v&1!=0,keep_sickness_on_death:v&2!=0,tractor_beams_remove_fluids:v&4!=0,amulet_override:v&8!=0,can_attack_heads:v&16!=0,convert_falling_blocks:v&32!=0}}
 }
 pub fn current()->Rules{Rules::from_bits(RULES.load(Ordering::Relaxed))}
 fn replace(r:Rules){RULES.store(r.bits(),Ordering::Relaxed)}
@@ -25,7 +25,7 @@ fn parse(text:&str)->Option<Rules>{
   let line=raw.split('#').next()?.trim();if line.is_empty(){continue}
   let (key,value)=line.split_once('=')?;
   let v=match value.trim(){"true"=>true,"false"=>false,_=>return None};
-  let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},"tractorBeamsRemoveFluids"=>{r.tractor_beams_remove_fluids=v;4},"amuletOverride"=>{r.amulet_override=v;8},"canAttackHeads"=>{r.can_attack_heads=v;16},_=>return None};
+  let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},"tractorBeamsRemoveFluids"=>{r.tractor_beams_remove_fluids=v;4},"amuletOverride"=>{r.amulet_override=v;8},"canAttackHeads"=>{r.can_attack_heads=v;16},"convertFallingBlocks"=>{r.convert_falling_blocks=v;32},_=>return None};
   if seen&bit!=0{return None}seen|=bit;
  }
  Some(r)
@@ -71,7 +71,7 @@ mod tests{
   assert_eq!(parse("\u{feff} # test\nhealFromChomp = false # comment\r\nkeepWitherSicknessOnDeath = true"),Some(Rules{heal_from_chomp:false,keep_sickness_on_death:true,..DEFAULT}));
   assert_eq!(parse("keepWitherSicknessOnDeath=false"),Some(Rules{heal_from_chomp:true,keep_sickness_on_death:false,..DEFAULT}));
   for bad in ["healFromChomp=true\nhealFromChomp=false","healFromChomp=1","healFromChomp=\"false\"","[other]\nhealFromChomp=false","other=true","healFromChomp=false trailing"]{assert!(parse(bad).is_none(),"{bad}")}
-  assert!(parse(&" ".repeat(4097)).is_none());for i in 0..32{assert_eq!(Rules::from_bits(i).bits(),i);}
+  assert!(parse(&" ".repeat(4097)).is_none());for i in 0..64{assert_eq!(Rules::from_bits(i).bits(),i);}
  }
  #[test]fn scoped_config_lifecycle_preserves_last_good_reload(){
   let off=Rules{heal_from_chomp:false,keep_sickness_on_death:false,..DEFAULT};
@@ -109,6 +109,17 @@ mod tests{
   }
   assert_eq!(next(both,ID,ConfigKind::Server,FILE,DEFAULT_TEXT,Event::Reload),DEFAULT);
   assert_eq!(next(both,ID,ConfigKind::Server,FILE,"",Event::Unload),DEFAULT);
+ }
+ #[test]fn falling_conversion_is_opt_in_and_independent(){
+  assert!(!DEFAULT.convert_falling_blocks);
+  let enabled=Rules{convert_falling_blocks:true,..DEFAULT};
+  assert_eq!(parse("convertFallingBlocks=true"),Some(enabled));
+  assert_eq!(parse("amuletOverride=false\ncanAttackHeads=false"),Some(Rules{amulet_override:false,can_attack_heads:false,..DEFAULT}));
+  assert_eq!(next(DEFAULT,ID,ConfigKind::Server,FILE,"convertFallingBlocks=true",Event::Reload),enabled);
+  assert_eq!(next(enabled,ID,ConfigKind::Server,FILE,"convertFallingBlocks=bad",Event::Reload),enabled);
+  assert_eq!(next(enabled,ID,ConfigKind::Server,FILE,"convertFallingBlocks=false",Event::Reload),DEFAULT);
+  assert_eq!(next(enabled,ID,ConfigKind::Server,FILE,"",Event::Unload),DEFAULT);
+  assert!(parse("convertFallingBlocks=true\nconvertFallingBlocks=false").is_none());
  }
  #[test]fn original_half_max_health_and_opt_out(){
   assert_eq!(chomp_health(DEFAULT,70.,100.,20.),Some(80.));assert_eq!(chomp_health(DEFAULT,95.,100.,20.),Some(100.));
