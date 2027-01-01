@@ -1,3 +1,6 @@
+## 1.64.84-preview
+- Restore CWSM 3.3 underground storm audio suppression using native loaded local player sky light and solid-floor heightmap; only storm effects, no music, no other players or terrain changes. Documented adaptation thresholds and iOS pending. See ORIGINAL_CAVE_AUDIO_PREVIEW84.md.
+
 ## 1.64.83-preview
 - Restore CWSM 3.3 cluster-free terrain near living Withered Symbionts. The original radius is not published; the port uses a conservative 24-block radius, including candidate extents and queued cell rechecks. Native same-dimension UUID validation, no added chunk scans, no change to spells or player attacks. See ORIGINAL_SYMBIONT_ARENA_PREVIEW83.md.
 

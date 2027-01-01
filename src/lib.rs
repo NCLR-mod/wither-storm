@@ -9,6 +9,7 @@
 
 mod logic;
 mod ambience;
+mod cave_audio;
 mod beacon_visual;
 mod beacon_sound;
 mod phasometer;
@@ -5682,6 +5683,7 @@ impl Hooks for WitherStormMod {
         lock(&CLIENT_CLUSTER_SHAPES).clear();
         lock(&STORM_ANIM).clear();
         ambience::client_reset();
+        cave_audio::reset();
         amulet::reset();
         beacon_visual::client_reset();
         *lock(&SHAKE_CLIENT) = (0, 0, 0.0);
@@ -5690,6 +5692,7 @@ impl Hooks for WitherStormMod {
 
     fn client_level_unload(&self,_host:&mut dyn ClientHost,_event:&mut ClientLevelUnloadEvent<'_>){
         ambience::client_reset();
+        cave_audio::reset();
         amulet::reset();
         beacon_visual::client_reset();
         lock(&CLIENT_STORMS).clear();
@@ -5884,6 +5887,7 @@ impl Hooks for WitherStormMod {
 
     fn client_tick_post(&self,host:&mut dyn ClientHost,_event:&mut ClientTickPostEvent){
         let now=CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
+        cave_audio::tick(host,now);
         let storm_states:Vec<_>={
             let mut map=lock(&CLIENT_STORMS);
             for st in map.values_mut(){st.hurt=st.hurt.saturating_sub(1);for f in &mut st.head_flash {*f=f.saturating_sub(1);}}
@@ -5908,6 +5912,8 @@ impl Hooks for WitherStormMod {
         }
         let mut sh=lock(&SHAKE_CLIENT);if sh.0>0{sh.0-=1;}
     }
+
+    fn play_sound(&self,_context:&dyn LoopContext,event:&mut PlaySoundEvent<'_>){cave_audio::play(event);}
 
     fn compute_sky_color(&self,_host:&dyn ClientHost,event:&mut ComputeSkyColorEvent<'_>){
         *event.rgb=ambience::tint(*event.rgb,ambience::SKY,ambience::blend(event.partial));
