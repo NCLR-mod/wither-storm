@@ -1,3 +1,6 @@
+## 1.64.87-preview
+- Restore original per-head flaming-skull roar interval server configuration (1 to 100 seconds); validate pair, preserve existing defaults and native attack gating. See ORIGINAL_ROAR_INTERVAL_PREVIEW87.md.
+
 ## 1.64.86-preview
 - Restore original configurable flaming skull launch speed (0.5 to 8.0), independent of normal skulls. Native Motion, strict config lifecycle and legacy defaults. See ORIGINAL_FLAMING_SKULL_SPEED_PREVIEW86.md.
 

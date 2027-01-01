@@ -5063,7 +5063,7 @@ impl ItemPart for StormCore {
         setup_boss_bar(host, &bar_id, 0, &[player_ref]);
         lock(&STORMS).insert(
             id,
-            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, resummon_grace: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, chase: chase::Chase::new(0), hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+            ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.clone(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, resummon_grace: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, chase: chase::Chase::new(0), hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: server_config::initial_roar_cooldowns(server_config::current(),id as u64), pickup_cd: [0; 3], shake: 0 },
         );
         lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
         if burst {
@@ -6075,7 +6075,7 @@ impl Hooks for WitherStormMod {
         match sub {
             "config" => {
                 let r=server_config::current();
-                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | convertFallingBlocks = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,r.convert_falling_blocks,server_config::FILE)));
+                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | convertFallingBlocks = {} | flamingSkullSpeedModifier = {} | minimumRoarInterval = {} | maximumRoarInterval = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,r.convert_falling_blocks,r.flaming_skull_speed_modifier,r.min_roar_seconds,r.max_roar_seconds,server_config::FILE)));
             }
             "symbiont" => {
                 let mut done = false;
@@ -7048,13 +7048,9 @@ impl Hooks for WitherStormMod {
                         st.head_need[i]=if healed[i] {head_hit_requirement(STAGE_PHASE[st.stage.min(16) as usize],rnd64(st.age.wrapping_mul(31) ^ (id as u64)<<12 ^ i as u64))} else {0};
                     }
                     st.head_atk_cd[i] = st.head_atk_cd[i].saturating_sub(1);
-                    if !head_beam_active(st.stage,i,st.head_injury[i],st.dying){continue}
-                    st.head_roar_cd[i] = st.head_roar_cd[i].saturating_sub(1);
-                    if st.head_roar_cd[i] == 0 {
-                        let jitter = ((id as u64).wrapping_mul(53).wrapping_add(st.age.wrapping_mul(29)).wrapping_add(i as u64 * 11) % 600) as u16;
-                        st.head_roar_cd[i] = 400 + jitter;
-                        head_roar_ready[i] = true;
-                    }
+                    let eligible=head_beam_active(st.stage,i,st.head_injury[i],st.dying);
+                    let seed=(id as u64).wrapping_mul(53).wrapping_add(st.age.wrapping_mul(29)).wrapping_add(i as u64 * 11);
+                    head_roar_ready[i]=server_config::advance_roar(server_config::current(),&mut st.head_roar_cd[i],eligible,seed);
                 }
                 (st.stage, st.age, changed, st.bar_id.clone(), took_hit, roar_started, head_roar_ready, healed)
             };
@@ -9402,7 +9398,7 @@ fn try_altar_summon(host: &mut dyn ServerHost, level: LevelRef, dimension: &str,
     setup_boss_bar(host, &bar_id, 0, &bar_players);
     lock(&STORMS).insert(
         id,
-        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, resummon_grace: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, chase: chase::Chase::new(0), hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: [260, 360, 440], pickup_cd: [0; 3], shake: 0 },
+        ServerStorm { stage: 0, age: 0, bar_id, last_hp: 1.0, dimension: dimension.to_string(), look_yaw: 0.0, look_pitch: 0.0, consumed: 0, tagged_consumed: 0, final_torn: false, dying: false, death_ticks: 0, recovery_ticks: 0, resummon_grace: 0, lethal_pending: false, core_id: None, hurt: 0, core_hp: 0.0, head_roar: [0;3], next_roar: 120, head_bite: [0;3], eat_anim: 0, evolve_anim: 0, vx: 0.0, vy: 0.0, vz: 0.0, target_id: None, last_target_pos: None, head_rays: [None;3], beam_contacts:Vec::new(), head_ray_stage: 255, chase: chase::Chase::new(0), hole_open: false, hole_timer: 0, hole_need: 0, shot_cd: 20, head_injury: [0; 3], head_hits: [0; 3], head_need: [0; 3], head_atk_cd: [0; 3], head_roar_cd: server_config::initial_roar_cooldowns(server_config::current(),id as u64), pickup_cd: [0; 3], shake: 0 },
     );
     lock(&CLIENT_STORMS).insert(id, ClientStorm::default());
     sync_stage(host, id, 0, level);

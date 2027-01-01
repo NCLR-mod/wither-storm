@@ -4,20 +4,38 @@ use mod_api::*;
 use std::sync::atomic::{AtomicU64,Ordering};
 const ID:&str="wither_storm";
 pub const FILE:&str="wither_storm-server.toml";
-const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n# Carrying a storm amulet overrides ordinary movement targeting.\namuletOverride = true\n# Permit attacking the Wither Storm heads.\ncanAttackHeads = true\n# Convert ordinary falling blocks caught in a real tractor beam to clusters (off by default, as in original 3.5).\nconvertFallingBlocks = false\n# Original CWSM flaming skull initial speed multiplier (0.5 to 8.0).\nflamingSkullSpeedModifier = 1.0\n";
+const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n# Carrying a storm amulet overrides ordinary movement targeting.\namuletOverride = true\n# Permit attacking the Wither Storm heads.\ncanAttackHeads = true\n# Convert ordinary falling blocks caught in a real tractor beam to clusters (off by default, as in original 3.5).\nconvertFallingBlocks = false\n# Original CWSM flaming skull initial speed multiplier (0.5 to 8.0).\nflamingSkullSpeedModifier = 1.0\n# Per-head flaming-skull roar interval in seconds (1 to 100; minimum <= maximum).\nminimumRoarInterval = 20\nmaximumRoarInterval = 50\n";
 #[derive(Clone,Copy,Debug,PartialEq)]
-pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool,pub amulet_override:bool,pub can_attack_heads:bool,pub convert_falling_blocks:bool,pub flaming_skull_speed_modifier:f32}
-const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true,amulet_override:true,can_attack_heads:true,convert_falling_blocks:false,flaming_skull_speed_modifier:1.0};
-static RULES:AtomicU64=AtomicU64::new(((1.0f32.to_bits() as u64)<<32)|31);
+pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool,pub amulet_override:bool,pub can_attack_heads:bool,pub convert_falling_blocks:bool,pub flaming_skull_speed_modifier:f32,pub min_roar_seconds:u8,pub max_roar_seconds:u8}
+const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true,amulet_override:true,can_attack_heads:true,convert_falling_blocks:false,flaming_skull_speed_modifier:1.0,min_roar_seconds:20,max_roar_seconds:50};
+static RULES:AtomicU64=AtomicU64::new(((1.0f32.to_bits() as u64)<<32)|(50<<16)|(20<<8)|31);
 impl Rules{
  fn bits(self)->u8{self.heal_from_chomp as u8 | ((self.keep_sickness_on_death as u8)<<1) | ((self.tractor_beams_remove_fluids as u8)<<2) | ((self.amulet_override as u8)<<3) | ((self.can_attack_heads as u8)<<4) | ((self.convert_falling_blocks as u8)<<5)}
- fn from_bits(v:u8)->Self{Self{heal_from_chomp:v&1!=0,keep_sickness_on_death:v&2!=0,tractor_beams_remove_fluids:v&4!=0,amulet_override:v&8!=0,can_attack_heads:v&16!=0,convert_falling_blocks:v&32!=0,flaming_skull_speed_modifier:1.0}}
+ fn from_bits(v:u8)->Self{Self{heal_from_chomp:v&1!=0,keep_sickness_on_death:v&2!=0,tractor_beams_remove_fluids:v&4!=0,amulet_override:v&8!=0,can_attack_heads:v&16!=0,convert_falling_blocks:v&32!=0,flaming_skull_speed_modifier:1.0,min_roar_seconds:20,max_roar_seconds:50}}
 }
-pub fn current()->Rules{
- let packed=RULES.load(Ordering::Relaxed);
- Rules{flaming_skull_speed_modifier:f32::from_bits((packed>>32) as u32),..Rules::from_bits(packed as u8)}
+fn pack(r:Rules)->u64{((r.flaming_skull_speed_modifier.to_bits() as u64)<<32)|(u64::from(r.max_roar_seconds)<<16)|(u64::from(r.min_roar_seconds)<<8)|u64::from(r.bits())}
+fn unpack(p:u64)->Rules{Rules{flaming_skull_speed_modifier:f32::from_bits((p>>32) as u32),min_roar_seconds:(p>>8) as u8,max_roar_seconds:(p>>16) as u8,..Rules::from_bits(p as u8)}}
+pub fn current()->Rules{unpack(RULES.load(Ordering::Relaxed))}
+fn replace(r:Rules){RULES.store(pack(r),Ordering::Relaxed)}
+/// Preserve the legacy 400..999 tick distribution at the default pair.
+/// Explicit custom settings select all ticks in the inclusive range.
+pub fn roar_interval(r:Rules,seed:u64)->u16{
+ let (min,max)=if (1..=100).contains(&r.min_roar_seconds)&&(r.min_roar_seconds..=100).contains(&r.max_roar_seconds){(r.min_roar_seconds,r.max_roar_seconds)}else{(20,50)};
+ let lo=u16::from(min)*20;let hi=u16::from(max)*20;
+ let width=if (min,max)==(20,50){hi-lo}else{hi-lo+1};
+ lo+(seed%u64::from(width)) as u16
 }
-fn replace(r:Rules){RULES.store(((r.flaming_skull_speed_modifier.to_bits() as u64)<<32)|u64::from(r.bits()),Ordering::Relaxed)}
+pub fn initial_roar_cooldowns(r:Rules,seed:u64)->[u16;3]{
+ if (r.min_roar_seconds,r.max_roar_seconds)==(20,50){return [260,360,440]}
+ std::array::from_fn(|i|roar_interval(r,super::rnd64(seed.wrapping_add(i as u64))))
+}
+/// Only an active, uninjured head can advance its attack timer.
+pub fn advance_roar(r:Rules,cd:&mut u16,eligible:bool,seed:u64)->bool{
+ if !eligible{return false}
+ *cd=cd.saturating_sub(1);
+ if *cd!=0{return false}
+ *cd=roar_interval(r,seed);true
+}
 pub fn flaming_skull_speed(r:Rules,blue:bool)->f64{
  let multiplier=r.flaming_skull_speed_modifier;
  let multiplier=if multiplier.is_finite()&&(0.5..=8.0).contains(&multiplier){multiplier}else{1.0};
@@ -28,7 +46,7 @@ fn parse(text:&str)->Option<Rules>{
  // Reject duplicate, malformed and unknown entries rather than partially applying
  // a file or accidentally matching a value inside someone else's section.
  if text.len()>4096{return None}
- let mut r=DEFAULT;let mut seen=0u8;
+ let mut r=DEFAULT;let mut seen=0u16;
  for raw in text.trim_start_matches('\u{feff}').lines(){
   let line=raw.split('#').next()?.trim();if line.is_empty(){continue}
   let (key,value)=line.split_once('=')?;
@@ -42,11 +60,19 @@ fn parse(text:&str)->Option<Rules>{
    r.flaming_skull_speed_modifier=speed as f32;
    seen|=64;continue
   }
+  if matches!(key.trim(),"minimumRoarInterval"|"maximumRoarInterval"){
+   let min=key.trim()=="minimumRoarInterval";let bit=if min{128}else{256};
+   if seen&bit!=0{return None}
+   let raw=value.trim();if raw.is_empty()||!raw.bytes().all(|c|c.is_ascii_digit()){return None}
+   let seconds=raw.parse::<u8>().ok()?;if !(1..=100).contains(&seconds){return None}
+   if min{r.min_roar_seconds=seconds}else{r.max_roar_seconds=seconds}
+   seen|=bit;continue
+  }
   let v=match value.trim(){"true"=>true,"false"=>false,_=>return None};
   let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},"tractorBeamsRemoveFluids"=>{r.tractor_beams_remove_fluids=v;4},"amuletOverride"=>{r.amulet_override=v;8},"canAttackHeads"=>{r.can_attack_heads=v;16},"convertFallingBlocks"=>{r.convert_falling_blocks=v;32},_=>return None};
   if seen&bit!=0{return None}seen|=bit;
  }
- Some(r)
+ (r.min_roar_seconds<=r.max_roar_seconds).then_some(r)
 }
 pub fn register(event:&mut RegisterConfigsEvent<'_>){event.configs.push(Config::new(ID,ConfigKind::Server,DEFAULT_TEXT));}
 #[derive(Clone,Copy)]enum Event{Load,Reload,Unload}
@@ -155,6 +181,28 @@ flamingSkullSpeedModifier=2"]{
 canAttackHeads=false").unwrap();
   assert!(!mixed.can_attack_heads);assert_eq!(mixed.flaming_skull_speed_modifier,2.5);
   assert_eq!(next(max,ID,ConfigKind::Server,FILE,"",Event::Unload),DEFAULT);
+ }
+ #[test]fn roar_config_bounds_legacy_and_atomic_pack(){
+  assert_eq!(unpack(pack(DEFAULT)),DEFAULT);
+  assert_eq!(parse("flamingSkullSpeedModifier=2").unwrap().min_roar_seconds,20);
+  let custom=parse("minimumRoarInterval=1\nmaximumRoarInterval=100\nflamingSkullSpeedModifier=2.5\ncanAttackHeads=false").unwrap();
+  assert_eq!((custom.min_roar_seconds,custom.max_roar_seconds),(1,100));
+  assert_eq!(unpack(pack(custom)),custom);
+  for bad in ["minimumRoarInterval=0","maximumRoarInterval=101","minimumRoarInterval=60","maximumRoarInterval=19","minimumRoarInterval=5.5","minimumRoarInterval=true","minimumRoarInterval=20\nminimumRoarInterval=21","maximumRoarInterval=20\nmaximumRoarInterval=21"]{
+   assert!(parse(bad).is_none(),"{bad}");assert_eq!(next(custom,ID,ConfigKind::Server,FILE,bad,Event::Reload),custom);
+  }
+  assert_eq!(next(custom,ID,ConfigKind::Server,FILE,"",Event::Unload),DEFAULT);
+ }
+ #[test]fn per_head_roar_interval_uses_real_tick_count_and_eligibility(){
+  for seed in 0..1800{assert_eq!(roar_interval(DEFAULT,seed),400+(seed%600) as u16);}
+  assert_eq!(initial_roar_cooldowns(DEFAULT,99),[260,360,440]);
+  let fixed=parse("minimumRoarInterval=3\nmaximumRoarInterval=3").unwrap();
+  assert_eq!(initial_roar_cooldowns(fixed,99),[60;3]);let mut head=[60,30,1];
+  for t in 0..59{assert!(!advance_roar(fixed,&mut head[0],true,t));assert!(!advance_roar(fixed,&mut head[1],false,t));}
+  assert!(advance_roar(fixed,&mut head[0],true,59));assert_eq!(head,[60,30,1]);
+  assert!(advance_roar(fixed,&mut head[2],true,5));assert_eq!(head,[60,30,60]);
+  let r=parse("minimumRoarInterval=1\nmaximumRoarInterval=100").unwrap();
+  assert_eq!(roar_interval(r,0),20);assert_eq!(roar_interval(r,1980),2000);
  }
  #[test]fn original_half_max_health_and_opt_out(){
   assert_eq!(chomp_health(DEFAULT,70.,100.,20.),Some(80.));assert_eq!(chomp_health(DEFAULT,95.,100.,20.),Some(100.));

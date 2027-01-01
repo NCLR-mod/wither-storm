@@ -1,0 +1,7 @@
+# Original per-head roar interval configuration, preview .87
+
+Source: author 3.3 changelog blob d9a957f9f2a5802d545ad63b9833b9d5124e1a19 and original language tree d3f145d73b7f00de9312697e1f06d023500a6c19, en_us.json blob 2d4121db473fc68035445980d6311869a9cd1d2f. minimumRoarInterval/maximumRoarInterval each accept 1–100 seconds; the description explicitly ties this to individual heads roaring and firing flaming skulls.
+
+The authoritative server config accepts validated integer seconds, minimum <= maximum; equal values give a fixed interval. Legacy config retains 20–50 seconds, the port's original 400..999-tick distribution and staggered initial values. Custom ranges include both endpoints; initial summon and emergency transformation use the configured range. The existing per-head beam-active/injury gates and actual native projectile spawn remain; ordinary skulls, ambient-only roar and retaliation are unchanged. Reload publishes the full validated rules atomically; a currently counting-down attack completes its existing interval and uses the new range for its next one. Invalid reload keeps last valid settings. /witherstorm config reports both intervals and prior speed value. These are port defaults, not a claim of exact Java defaults or timing while the entity is unloaded. Device gameplay pending.
+
+Cave rumble block falling and redstone mutation remain pending a safe native block transaction; no imitation or unsafe deletion/spawn was added.

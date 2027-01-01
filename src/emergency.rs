@@ -33,7 +33,7 @@ fn apply_state(st:&mut ServerStorm,p:Plan,hp:f32){
     st.last_hp=hp;st.hurt=0;st.evolve_anim=34;st.shake=20;
     st.head_injury=[0;3];st.head_hits=[0;3];st.head_need=[0;3];
     st.head_atk_cd=[0;3];st.head_bite=[0;3];st.head_roar=[45,0,0];
-    st.head_roar_cd=[260,360,440];st.next_roar=120;
+    st.head_roar_cd=server_config::initial_roar_cooldowns(server_config::current(),st.age);st.next_roar=120;
     st.head_rays=[None;3];st.beam_contacts.clear();st.head_ray_stage=255;st.last_target_pos=None;
     st.pickup_cd=[0;3];
 }
