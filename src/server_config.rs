@@ -4,14 +4,14 @@ use mod_api::*;
 use std::sync::atomic::{AtomicU8,Ordering};
 const ID:&str="wither_storm";
 pub const FILE:&str="wither_storm-server.toml";
-const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n";
+const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n# Carrying a storm amulet overrides ordinary movement targeting.\namuletOverride = true\n# Permit attacking the Wither Storm heads.\ncanAttackHeads = true\n";
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool}
-const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true};
-static RULES:AtomicU8=AtomicU8::new(7);
+pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool,pub amulet_override:bool,pub can_attack_heads:bool}
+const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true,amulet_override:true,can_attack_heads:true};
+static RULES:AtomicU8=AtomicU8::new(31);
 impl Rules{
- fn bits(self)->u8{self.heal_from_chomp as u8 | ((self.keep_sickness_on_death as u8)<<1) | ((self.tractor_beams_remove_fluids as u8)<<2)}
- fn from_bits(v:u8)->Self{Self{heal_from_chomp:v&1!=0,keep_sickness_on_death:v&2!=0,tractor_beams_remove_fluids:v&4!=0}}
+ fn bits(self)->u8{self.heal_from_chomp as u8 | ((self.keep_sickness_on_death as u8)<<1) | ((self.tractor_beams_remove_fluids as u8)<<2) | ((self.amulet_override as u8)<<3) | ((self.can_attack_heads as u8)<<4)}
+ fn from_bits(v:u8)->Self{Self{heal_from_chomp:v&1!=0,keep_sickness_on_death:v&2!=0,tractor_beams_remove_fluids:v&4!=0,amulet_override:v&8!=0,can_attack_heads:v&16!=0}}
 }
 pub fn current()->Rules{Rules::from_bits(RULES.load(Ordering::Relaxed))}
 fn replace(r:Rules){RULES.store(r.bits(),Ordering::Relaxed)}
@@ -25,7 +25,7 @@ fn parse(text:&str)->Option<Rules>{
   let line=raw.split('#').next()?.trim();if line.is_empty(){continue}
   let (key,value)=line.split_once('=')?;
   let v=match value.trim(){"true"=>true,"false"=>false,_=>return None};
-  let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},"tractorBeamsRemoveFluids"=>{r.tractor_beams_remove_fluids=v;4},_=>return None};
+  let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},"tractorBeamsRemoveFluids"=>{r.tractor_beams_remove_fluids=v;4},"amuletOverride"=>{r.amulet_override=v;8},"canAttackHeads"=>{r.can_attack_heads=v;16},_=>return None};
   if seen&bit!=0{return None}seen|=bit;
  }
  Some(r)
@@ -71,7 +71,7 @@ mod tests{
   assert_eq!(parse("\u{feff} # test\nhealFromChomp = false # comment\r\nkeepWitherSicknessOnDeath = true"),Some(Rules{heal_from_chomp:false,keep_sickness_on_death:true,..DEFAULT}));
   assert_eq!(parse("keepWitherSicknessOnDeath=false"),Some(Rules{heal_from_chomp:true,keep_sickness_on_death:false,..DEFAULT}));
   for bad in ["healFromChomp=true\nhealFromChomp=false","healFromChomp=1","healFromChomp=\"false\"","[other]\nhealFromChomp=false","other=true","healFromChomp=false trailing"]{assert!(parse(bad).is_none(),"{bad}")}
-  assert!(parse(&" ".repeat(4097)).is_none());for i in 0..8{assert_eq!(Rules::from_bits(i).bits(),i);}
+  assert!(parse(&" ".repeat(4097)).is_none());for i in 0..32{assert_eq!(Rules::from_bits(i).bits(),i);}
  }
  #[test]fn scoped_config_lifecycle_preserves_last_good_reload(){
   let off=Rules{heal_from_chomp:false,keep_sickness_on_death:false,..DEFAULT};
@@ -96,6 +96,19 @@ mod tests{
   assert_eq!(next(off,ID,ConfigKind::Server,FILE,"tractorBeamsRemoveFluids=1",Event::Reload),off);
   assert_eq!(next(off,ID,ConfigKind::Server,FILE,"tractorBeamsRemoveFluids=true",Event::Reload),DEFAULT);
   assert!(parse("tractorBeamsRemoveFluids=false\ntractorBeamsRemoveFluids=true").is_none());
+ }
+ #[test]fn original_target_and_head_switches_are_independent_and_legacy_safe(){
+  let legacy="healFromChomp=false\nkeepWitherSicknessOnDeath=false\ntractorBeamsRemoveFluids=false";
+  assert_eq!(parse(legacy),Some(Rules{heal_from_chomp:false,keep_sickness_on_death:false,tractor_beams_remove_fluids:false,..DEFAULT}));
+  let amulet=Rules{amulet_override:false,..DEFAULT};let heads=Rules{can_attack_heads:false,..DEFAULT};
+  assert_eq!(parse("amuletOverride=false"),Some(amulet));assert_eq!(parse("canAttackHeads=false"),Some(heads));
+  let both=Rules{amulet_override:false,can_attack_heads:false,..DEFAULT};
+  assert_eq!(next(DEFAULT,ID,ConfigKind::Server,FILE,"amuletOverride=false\ncanAttackHeads=false",Event::Reload),both);
+  for invalid in ["amuletOverride=0","canAttackHeads=false\ncanAttackHeads=true","canAttackHeads=invalid"]{
+   assert!(parse(invalid).is_none());assert_eq!(next(both,ID,ConfigKind::Server,FILE,invalid,Event::Reload),both);
+  }
+  assert_eq!(next(both,ID,ConfigKind::Server,FILE,DEFAULT_TEXT,Event::Reload),DEFAULT);
+  assert_eq!(next(both,ID,ConfigKind::Server,FILE,"",Event::Unload),DEFAULT);
  }
  #[test]fn original_half_max_health_and_opt_out(){
   assert_eq!(chomp_health(DEFAULT,70.,100.,20.),Some(80.));assert_eq!(chomp_health(DEFAULT,95.,100.,20.),Some(100.));

@@ -6050,7 +6050,7 @@ impl Hooks for WitherStormMod {
         match sub {
             "config" => {
                 let r=server_config::current();
-                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,server_config::FILE)));
+                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,server_config::FILE)));
             }
             "symbiont" => {
                 let mut done = false;
@@ -7255,7 +7255,7 @@ impl Hooks for WitherStormMod {
                             if e.level(host)!=Some(level)||e.is_alive(host)!=Some(true){return None}
                             Some(logic::FlightCandidate{id:e.id(),pos:e.position(host)?,amulet:carriers.contains(&p.uuid())})
                         });
-                    let (chosen,ordinary)=logic::flight_targets(phase_now,resummon_grace,pos,candidates);
+                    let (chosen,ordinary)=logic::flight_targets(phase_now,resummon_grace,server_config::current().amulet_override,pos,candidates);
                     let target_id_now=chosen.map(|p|p.id);
                     let mut motion_target=chosen.map(|p|p.pos);
                     let shot_target=ordinary.map(|p|p.pos);
@@ -7809,6 +7809,9 @@ fn valid_head_requirement(phase:u8,need:u8)->bool {
     if phase>3 {(3..=5).contains(&need)} else {(1..=2).contains(&need)}
 }
 fn head_hit_flash(cd:u16)->u8 {cd.saturating_sub(4).min(8) as u8}
+fn can_attack_head(enabled:bool,stage:u8,head_idx:usize)->bool{
+    enabled&&STAGE_PHASE[stage.min(16) as usize]>1&&head_idx<active_head_slots(stage)
+}
 fn injure_head_hit(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -7822,7 +7825,7 @@ fn injure_head_hit(
     let phase = STAGE_PHASE[stage.min(16) as usize];
     // 牵引光束已激活的阶段（phase>1，即 stage>=4）都可以用箭/三叉戟/雪球等击中头部使其受伤熄火，
     // 给前期被烈焰头颅压制的玩家提供反制手段。
-    if phase <= 1 || head_idx>=active_head_slots(stage) { return; }
+    if !can_attack_head(server_config::current().can_attack_heads,stage,head_idx) { return; }
     let mut injured_now = false;
     let (look_yaw,look_pitch) = {
         let mut map = lock(&STORMS);
@@ -8012,8 +8015,12 @@ fn pull_entities_original(
     }
     // 原版 CheckForHeadHit：箭/三叉戟/雪球/蛋/末影珍珠命中激活光束的头部时计数受伤；
     // 满次数后头部进入 180/720 tick 受伤状态并吐出蓝色火焰凋灵头颅。
+    // The original option disables the contact scan, not projectile flight.
+    // Never discard an otherwise untouched arrow simply because head attacks
+    // are disabled. Native ordinary body damage (early phases) is unchanged.
     let mut proj_hits: Vec<(usize, u32, [f64; 3])> = Vec::new();
-    for other in &ents {
+    let attack_heads=server_config::current().can_attack_heads;
+    for other in if attack_heads {ents.as_slice()} else {&[]} {
         let Some(kind) = other.kind(host) else { continue };
         let kid = kind.id(host);
         let short = kid.strip_prefix("minecraft:").unwrap_or(&kid);
@@ -10452,6 +10459,15 @@ fn adopt_storms(host: &mut dyn ServerHost) {
 #[cfg(test)]
 mod head_slot_tests {
     use super::*;
+    #[test]
+    fn head_attack_option_never_opens_an_inactive_slot(){
+        for stage in 0..=16{
+            for slot in 0..5{
+                assert!(!can_attack_head(false,stage,slot));
+                assert_eq!(can_attack_head(true,stage,slot),STAGE_PHASE[stage as usize]>1&&slot<active_head_slots(stage));
+            }
+        }
+    }
     #[test]
     fn fluid_jobs_cannot_cross_entity_reuse_or_dimensions(){
         assert!(fluid_job_matches(123,"minecraft:overworld",Some(123),"minecraft:overworld"));

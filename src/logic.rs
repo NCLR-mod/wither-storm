@@ -1430,7 +1430,7 @@ pub struct FlightCandidate {
 /// independent ordinary nearest player as well, so changing the flight
 /// target cannot change other attack/impact selection.
 pub fn flight_targets(
-    phase:u8, grace:bool, origin:[f64;3],
+    phase:u8, grace:bool, amulet_override:bool, origin:[f64;3],
     candidates:impl IntoIterator<Item=FlightCandidate>,
 )->(Option<FlightCandidate>,Option<FlightCandidate>){
     if grace||origin.iter().any(|v|!v.is_finite()){return (None,None)}
@@ -1444,7 +1444,7 @@ pub fn flight_targets(
         let d=hypot2(c.pos[0]-origin[0],c.pos[2]-origin[2]);
         if !d.is_finite()||d>FLIGHT_TRACK_RANGE{continue}
         offer(&mut nearest,c,d);
-        if phase>=4&&c.amulet{offer(&mut carrier,c,d);}
+        if amulet_override&&phase>=4&&c.amulet{offer(&mut carrier,c,d);}
     }
     (carrier.or(nearest).map(|(p,_)|p),nearest.map(|(p,_)|p))
 }
@@ -1466,14 +1466,20 @@ mod ultimate_target_tests{
         let near=candidate(1,5.,0.,false);let far=candidate(2,80.,0.,true);
         let farther=candidate(3,100.,0.,true);
         let origin=[0.,64.,0.];
-        assert_eq!(flight_targets(3,false,origin,[far,farther,near]),(Some(near),Some(near)));
-        assert_eq!(flight_targets(4,false,origin,[far,farther,near]),(Some(far),Some(near)));
-        assert_eq!(flight_targets(7,false,origin,[farther,near,far]),(Some(far),Some(near)));
+        assert_eq!(flight_targets(3,false,true,origin,[far,farther,near]),(Some(near),Some(near)));
+        assert_eq!(flight_targets(4,false,true,origin,[far,farther,near]),(Some(far),Some(near)));
+        // Actual selection with the source option off: no distant priority,
+        // ordinary attack target is identical and restoring it reacts immediately.
+        assert_eq!(flight_targets(4,false,false,origin,[far,farther,near]),(Some(near),Some(near)));
+        assert_eq!(flight_targets(7,false,false,origin,[farther,near,far]),(Some(near),Some(near)));
+        assert_eq!(flight_targets(4,true,false,origin,[near,far]),(None,None));
+        assert_eq!(flight_targets(4,false,true,origin,[far,near]),(Some(far),Some(near)));
+        assert_eq!(flight_targets(7,false,true,origin,[farther,near,far]),(Some(far),Some(near)));
         // Dropping / moving the item out of carried inventory, or changing
         // dimensions/leaving the player list, must revoke priority.
         let dropped=FlightCandidate{amulet:false,..far};
-        assert_eq!(flight_targets(4,false,origin,[near,dropped]),(Some(near),Some(near)));
-        assert_eq!(flight_targets(4,false,origin,[near]),(Some(near),Some(near)));
+        assert_eq!(flight_targets(4,false,true,origin,[near,dropped]),(Some(near),Some(near)));
+        assert_eq!(flight_targets(4,false,true,origin,[near]),(Some(near),Some(near)));
     }
     #[test]
     fn grace_range_nan_and_equal_distances_are_bounded(){
@@ -1482,13 +1488,13 @@ mod ultimate_target_tests{
         let bad=candidate(0,f64::NAN,0.,true);
         let far=candidate(4,513.,0.,true);
         let normal=candidate(3,22.,0.,false);
-        assert_eq!(flight_targets(4,true,origin,[a,b]),(None,None));
-        assert_eq!(flight_targets(4,false,origin,[bad,far,normal]),(Some(normal),Some(normal)));
-        assert_eq!(flight_targets(4,false,origin,[b,a]),(Some(a),Some(a)));
-        assert_eq!(flight_targets(4,false,origin,[far]),(None,None));
-        assert_eq!(flight_targets(4,false,[f64::NAN,0.,0.],[a]),(None,None));
+        assert_eq!(flight_targets(4,true,true,origin,[a,b]),(None,None));
+        assert_eq!(flight_targets(4,false,true,origin,[bad,far,normal]),(Some(normal),Some(normal)));
+        assert_eq!(flight_targets(4,false,true,origin,[b,a]),(Some(a),Some(a)));
+        assert_eq!(flight_targets(4,false,true,origin,[far]),(None,None));
+        assert_eq!(flight_targets(4,false,true,[f64::NAN,0.,0.],[a]),(None,None));
         let boundary=candidate(5,512.,0.,true);
-        assert_eq!(flight_targets(4,false,origin,[boundary,normal]),(Some(boundary),Some(normal)));
+        assert_eq!(flight_targets(4,false,true,origin,[boundary,normal]),(Some(boundary),Some(normal)));
     }
 }
 

@@ -1,0 +1,10 @@
+# Original server targeting and head-attack options (1.64.79-preview)
+
+Source: official CWSM 1.19.4 language repository tree d3f145d73b7f00de9312697e1f06d023500a6c19, lang/en_us.json blob 2d4121db473fc68035445980d6311869a9cd1d2f.
+The source describes amuletOverride and canAttackHeads. Their exact upstream default definitions are not public in this tree; preserve the previous port's enabled behavior for both.
+- Native server configuration is authoritative. Old three-key files retain both enabled. Malformed/duplicate values fail atomically on reload, with last-good values retained. World unload resets both to port defaults.
+- When amuletOverride is false, ordinary nearest-player movement target is used even when another player carries the amulet. The existing 512-block bound, phase gating, offhand/backpack lookup, grace, chase and independent nearest attack selection remain intact. No change to random head scanning or the item's binding/readout.
+- When canAttackHeads is false, the head contact loop is bypassed; projectile entities are not discarded by this loop, and ordinary body hits no longer increment the separate head hit counter, flash, trigger retaliatory skulls or initiate head injury. Existing injuries and timers expire normally. Early body health combat, skull attacks unrelated to injury, the core encounter and fragments remain unchanged.
+- /witherstorm config reports the actual five booleans. This is the existing native flat server config adaptation, not a restoration of the original Forge config UI.
+- This does not implement original pet respawn (issue #2093), which requires complete lossless native entity data capture and durable transactional recovery, or exact potion immunity; neither is approximated by cloning pets or broad damage immunity.
+- Native regression covers independent option toggles, old config compatibility, invalid reloads and active head slot eligibility; flight selection tests exercise far carrier vs near ordinary player with both options. Device gameplay acceptance remains pending.
