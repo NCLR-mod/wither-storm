@@ -24,6 +24,7 @@ mod emergency;
 mod tractor_sickness;
 mod beacon_ritual;
 mod symbiont_reward;
+mod symbiont_friendly;
 mod models;
 mod structures;
 mod symbiont_model;
@@ -3462,7 +3463,7 @@ fn spawn_symbiont(
         half_limit: !non_boss, bar_id, last_hp: max_hp,
         summon_cd: 0, summon_left: 0, ambient_cd: 50 + (seed % 80) as u16, added_bar_players: 0, smash:None,
     };
-    if let Some(e)=host.entity(sid){sym_save_checkpoint(host,e,&st);}
+    if let Some(e)=host.entity(sid){symbiont_friendly::mark(host,e);sym_save_checkpoint(host,e,&st);}
     lock(&SYMBIONTS).insert(sid, st);
     play_sound(host, level, "wither_storm:withered_symbiont_spawn", [pos[0], pos[1] + 1.5, pos[2]], 2.5, if non_boss { 1.15 } else { 0.9 });
     send_particles(host, level, 1, [pos[0], pos[1] + 1.5, pos[2]], [0.8, 1.2, 0.8], 0.25, 30);
@@ -3488,13 +3489,16 @@ fn sym_projectile(
         Tag::Double(v[0].to_bits()), Tag::Double(v[1].to_bits()), Tag::Double(v[2].to_bits()),
     ]));
     if kind.contains("wither_skull") && blue { nbt.insert("dangerous".into(), Tag::Byte(1)); }
-    if let Some(u)=boss.uuid(host){
-        nbt.insert("Owner".into(),Tag::IntArray(vec![(u>>96) as i32,(u>>64) as i32,(u>>32) as i32,u as i32]));
-    }
+    let Some(u)=boss.uuid(host).filter(|u|*u!=0)else{return};
+    nbt.insert("Owner".into(),Tag::IntArray(vec![(u>>96) as i32,(u>>64) as i32,(u>>32) as i32,u as i32]));
     nbt.insert("HasBeenShot".into(),Tag::Byte(1));
     if let Some(d) = extra_damage { nbt.insert("damage".into(), Tag::Double(d.to_bits())); }
     nbt.insert("Tags".into(), Tag::List(vec![Tag::String("ws_symbiont_proj".into())]));
-    let _ = host.summon(dim, kind, from, nbt);
+    if let Some(id)=host.summon(dim,kind,from,nbt){if let Some(e)=host.entity(id){
+        let owned=host.projectile(e).is_some_and(|p|p.owner(host)==Some(boss)||p.set_owner(host,Some(boss)));
+        // A refused native owner must not leave a stray newly spawned shot.
+        if !owned{let _=e.discard(host);}
+    }}
 }
 
 /// 释放一个共生体法术（对应原版 WitheredSymbiontSpellTypes 的 10 个技能）。
@@ -3892,6 +3896,7 @@ fn adopt_symbionts(host: &mut dyn ServerHost, now: u64) {
         let Some(ents) = level.all_entities(host) else { continue };
         for e in ents {
             if !e.kind(host).map(|k|k.id(host)==SYMBIONT_TYPE).unwrap_or(false){continue}
+            symbiont_friendly::mark(host,e);
             let Some(tags) = e.tags(host) else { continue };
             let storm_id=sym_parent_id(host,&tags,&storm_ids);
             if storm_id!=0 && sym_parent_uuid(&tags).is_none(){
@@ -6254,10 +6259,11 @@ impl Hooks for WitherStormMod {
     }
 
     fn hears_projectile_impacts(&self,_host:&dyn Host,event:&mut HearsProjectileImpactsEvent){
-        event.hears|=sickened::hears_arrows()||!lock(&SYM_ORBIT).is_empty()||lock(&STORMS).values().any(|s|s.stage>=15&&s.hole_open&&!s.dying&&!s.lethal_pending);
+        event.hears|=sickened::hears_arrows()||symbiont_friendly::needs_impacts(lock(&SYMBIONTS).len())||!lock(&SYM_ORBIT).is_empty()||lock(&STORMS).values().any(|s|s.stage>=15&&s.hole_open&&!s.dying&&!s.lethal_pending);
     }
     fn projectile_launch(&self,host:&mut dyn ServerHost,event:&mut ProjectileLaunchEvent<'_>){sickened::arrow_launch(host,event);}
     fn projectile_impact(&self,host:&mut dyn ServerHost,event:&mut ProjectileImpactEvent<'_>)->Flow{
+        if symbiont_friendly::blocks_impact(host,event){return Flow::Cancel}
         if event.kind=="minecraft:arrow"{sickened::arrow_impact(host,event);return Flow::Continue}
         if event.kind=="minecraft:shulker_bullet"{return sym_orbit_impact(host,event)}
         if event.cancelled||event.kind!="minecraft:ender_pearl"||event.owner==0||event.dimension==BOWELS_DIM{return Flow::Continue}
@@ -6294,10 +6300,11 @@ impl Hooks for WitherStormMod {
     }
 
     fn entity_join_level(&self,host:&mut dyn ServerHost,event:&mut EntityJoinLevelEvent<'_>)->Flow{
-        if let Some(e)=host.entity(event.entity){sickened::refresh_spawned_environment(host,e);}
+        if let Some(e)=host.entity(event.entity){sickened::refresh_spawned_environment(host,e);symbiont_friendly::mark(host,e);}
         Flow::Continue
     }
     fn living_incoming_damage(&self,level:&mut dyn LevelRandomHost,event:&mut LivingIncomingDamageEvent<'_>)->Flow{
+        if symbiont_friendly::blocks_damage(level,event.kind,event.source.causing,event.source.damage_type){return Flow::Cancel}
         if sickened::environment_blocks(level,event.entity,event.kind,event.source.damage_type){return Flow::Cancel}
         let id=event.entity as u32;
         if event.kind==FLIGHT_CLUSTER_TYPE{return Flow::Cancel;}
@@ -6333,10 +6340,10 @@ impl Hooks for WitherStormMod {
         }
         // 原版凋零共生体：ATTACKING/SUMMONING 阶段完全无敌（m_6469_），只有 VULNERABLE 可受伤；
         // Boss 模式半血前受伤不会越过 50% 阈值（shouldNotGoOverHalfHealth）。
-        let sym_damage={let m=lock(&SYMBIONTS);m.get(&id).cloned().map(|sy|(sy,event.source.causing>0&&m.contains_key(&(event.source.causing as u32))))};
-        if let Some((sy,friendly))=sym_damage {
+        let sym_damage=if event.kind==SYMBIONT_TYPE{lock(&SYMBIONTS).get(&id).cloned()}else{None};
+        if let Some(sy)=sym_damage {
             if bypass { return; }
-            if friendly||sy.stage != 2 {
+            if sy.stage != 2 {
                 event.container.set_new_damage(0.0);
                 event.container.set_post_attack_invulnerability_ticks(8);
                 return;

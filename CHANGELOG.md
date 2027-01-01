@@ -1,3 +1,5 @@
+## 1.64.82-preview
+- Restore documented CWSM 3.5 issue #2015: actual native projectile owner/target and scoped causing-entity marker prevent Symbiont friendly attacks during vulnerable phases. Preserve player attacks/deflections and admin kill. Impact gate only activates for two tracked Symbionts (or existing listeners). Native 188 tests; iOS pending. See ORIGINAL_SYMBIONT_FRIENDLY_PREVIEW82.md.
 
 ## 1.64.81-preview
 - Keep terminal storm-group victory records in the native active dimension's persistent attachment and preserve legacy player history. Bounded 64 records; no terminal downgrade or overwrite of malformed typed data. Loads before restoration/adoption and flushes on existing victory events and server stop. Foundation for pet restoration, not yet pet respawning. No gameplay or resource changes. Native 185 tests passed; iOS save/restart pending. See ORIGINAL_VICTORY_STORAGE_PREVIEW81.md.
