@@ -5576,12 +5576,12 @@ fn refresh_held_items(host: &mut dyn ServerHost) {
 
 #[mod_api::horizon_mod]
 impl Hooks for WitherStormMod {
-    fn register_configs(&self,_:HostSide<'_>,event:&mut RegisterConfigsEvent<'_>){server_config::register(event);}
+    fn register_configs(&self,_:HostSide<'_>,event:&mut RegisterConfigsEvent<'_>){server_config::register(event);cave_audio::register(event);}
     fn config_loading(&self,side:HostSide<'_>,event:&mut ConfigLoadingEvent<'_>){
-        if matches!(side,HostSide::Server(_)){server_config::loading(event.config);}
+        if matches!(side,HostSide::Server(_)){server_config::loading(event.config);}else{cave_audio::config(event.config,false);}
     }
     fn config_reloading(&self,side:HostSide<'_>,event:&mut ConfigReloadingEvent<'_>){
-        if matches!(side,HostSide::Server(_)){server_config::reloading(event.config);}
+        if matches!(side,HostSide::Server(_)){server_config::reloading(event.config);}else{cave_audio::config(event.config,true);}
     }
     fn config_unloading(&self,_:&mut dyn ServerHost,event:&mut ConfigUnloadingEvent<'_>){server_config::unloading(event.config);}
     fn compute_fov_modifier(&self,host:&dyn ClientHost,event:&mut ComputeFovModifierEvent<'_>){
@@ -5890,6 +5890,7 @@ impl Hooks for WitherStormMod {
     fn client_tick_post(&self,host:&mut dyn ClientHost,_event:&mut ClientTickPostEvent){
         let now=CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
         cave_audio::tick(host,now);
+        cave_audio::rumble_tick(host,now);
         let storm_states:Vec<_>={
             let mut map=lock(&CLIENT_STORMS);
             for st in map.values_mut(){st.hurt=st.hurt.saturating_sub(1);for f in &mut st.head_flash {*f=f.saturating_sub(1);}}
@@ -5934,9 +5935,11 @@ impl Hooks for WitherStormMod {
     /// 原版 PlayerCameraShaker：duration 内按 power*(rand*2-1)*duration/initialDuration 抖动。
     fn camera_shake(&self, host: &dyn ClientHost, event: &mut CameraShakeEvent<'_>) {
         let (rem, total, power) = *lock(&SHAKE_CLIENT);
-        if rem == 0 || total == 0 { return; }
+        if (rem == 0 || total == 0) && !cave_audio::rumble_active(){return;}
         let cam = host.camera();
         let t = cam.map(|c| c.partial_tick).unwrap_or(0.0);
+        cave_audio::shake(CLIENT_TICK.load(std::sync::atomic::Ordering::Relaxed),t,event);
+        if rem == 0 || total == 0 { return; }
         let f = (rem as f32 / total as f32).clamp(0.0, 1.0) * power;
         let n1 = ((rem as f32 * 12.9898 + t * 78.233).sin() * 43758.545).fract();
         let n2 = ((rem as f32 * 39.346 + t * 11.135).sin() * 24634.634).fract();

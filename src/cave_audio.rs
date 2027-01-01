@@ -4,6 +4,7 @@
 //! Mix only this client's storm effects, never other players or music.
 use mod_api::*;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 static UNDERGROUND: AtomicBool = AtomicBool::new(false);
 const SAMPLE_INTERVAL:u64=5;
@@ -36,7 +37,92 @@ pub(crate) fn tick(host:&dyn ClientHost, now:u64){
     if now%SAMPLE_INTERVAL!=0{return}
     UNDERGROUND.store(sample(host).unwrap_or(false),Ordering::Relaxed);
 }
-pub(crate) fn reset(){UNDERGROUND.store(false,Ordering::Relaxed);}
+pub(crate) fn reset(){UNDERGROUND.store(false,Ordering::Relaxed);*lock(&RUMBLE)=Rumble::default();}
+// Camera-only cave rumble. Original description requires underground + nearby
+// live storm. Duration/radius/defaults are explicit port adaptations; no
+// falling-block mutation, redstone changes or invented audio.
+const CONFIG_FILE:&str="wither_storm-client.toml";
+const CONFIG_TEXT:&str="# Cave rumble camera effect (port defaults)\ncaveRumbles = true\ncaveRumbleIntensity = 0.35\ncaveRumbleIntervalMin = 30\ncaveRumbleIntervalMax = 90\n";
+#[derive(Clone,Copy,Debug,PartialEq)]struct RumbleRules{enabled:bool,intensity:f32,min:u16,max:u16}
+const DEFAULT_RULES:RumbleRules=RumbleRules{enabled:true,intensity:0.35,min:30,max:90};
+static RULES:Mutex<RumbleRules>=Mutex::new(DEFAULT_RULES);
+fn lock<T>(m:&Mutex<T>)->std::sync::MutexGuard<'_,T>{m.lock().unwrap_or_else(|p|p.into_inner())}
+fn parse(text:&str)->Option<RumbleRules>{
+ if text.len()>4096{return None}
+ let mut r=DEFAULT_RULES;let mut seen=0u8;
+ for raw in text.trim_start_matches('\u{feff}').lines(){
+  let line=raw.split('#').next()?.trim();if line.is_empty(){continue}
+  let(k,v)=line.split_once('=')?;let v=v.trim();
+  let bit=match k.trim(){
+   "caveRumbles"=>{r.enabled=match v{"true"=>true,"false"=>false,_=>return None};1},
+   "caveRumbleIntensity"=>{if !v.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'.'|b'+'|b'-'|b'e'|b'E')){return None}let n=v.parse::<f32>().ok()?;if !(0.0..=1.0).contains(&n){return None}r.intensity=n;2},
+   "caveRumbleIntervalMin"|"caveRumbleIntervalMax"=>{let n=v.parse::<u16>().ok()?;if !(5..=1800).contains(&n)||!v.bytes().all(|c|c.is_ascii_digit()){return None}if k.trim()=="caveRumbleIntervalMin"{r.min=n;4}else{r.max=n;8}},
+   _=>return None
+  };
+  if seen&bit!=0{return None}seen|=bit;
+ }
+ (r.min<=r.max).then_some(r)
+}
+pub(crate) fn register(event:&mut RegisterConfigsEvent<'_>){event.configs.push(Config::new("wither_storm",ConfigKind::Client,CONFIG_TEXT));}
+pub(crate) fn config(c:&ConfigFile,reload:bool){
+ if c.mod_id!="wither_storm"||c.kind!=ConfigKind::Client||c.file!=CONFIG_FILE{return}
+ let mut rules=lock(&RULES);
+ if let Some(r)=parse(&c.text){*rules=r}else if !reload{*rules=DEFAULT_RULES}else{return}
+ drop(rules);*lock(&RUMBLE)=Rumble::default();
+}
+const RUMBLE_DURATION:u64=50;
+const NEAR_DISTANCE:f64=200.;
+#[derive(Clone,Copy,Debug,Default)]struct Rumble{due:Option<u64>,start:Option<u64>,strength:f32}
+static RUMBLE:Mutex<Rumble>=Mutex::new(Rumble{due:None,start:None,strength:0.});
+fn interval(r:RumbleRules,seed:u64)->u64{let lo=u64::from(r.min)*20;let hi=u64::from(r.max)*20;lo+super::rnd64(seed)%(hi-lo+1)}
+fn proximity(from:[f64;3],storm:[f64;3])->f32{
+ let d=(0..3).map(|i|(from[i]-storm[i]).powi(2)).sum::<f64>().sqrt();
+ if !d.is_finite()||d>=NEAR_DISTANCE{return 0.}
+ (1.-(d/NEAR_DISTANCE).powi(2)) as f32
+}
+impl Rumble{
+ fn update(&mut self,now:u64,near:f32,r:RumbleRules){
+  if !r.enabled||r.intensity<=0.||near<=0.||!near.is_finite(){*self=Self::default();return}
+  self.strength=near*r.intensity;
+  if self.start.is_some_and(|start|now.saturating_sub(start)>=RUMBLE_DURATION){self.start=None}
+  match self.due{
+   None=>self.due=Some(now.saturating_add(interval(r,now))),
+   Some(due) if now>=due=>{self.start=Some(now);self.due=Some(now.saturating_add(interval(r,now)));},
+   _=>{}
+  }
+ }
+ fn amplitude(self,now:u64,partial:f32)->f32{
+  let Some(start)=self.start else{return 0.};
+  let age=now.saturating_sub(start) as f32+partial.clamp(0.,1.);
+  if age>=RUMBLE_DURATION as f32{return 0.}
+  let t=age/RUMBLE_DURATION as f32;
+  (t*std::f32::consts::PI).sin().max(0.)*self.strength
+ }
+}
+pub(crate) fn rumble_tick(host:&dyn ClientHost,now:u64){
+ if now%SAMPLE_INTERVAL!=0{return}
+ let rules=*lock(&RULES);
+ let near=if UNDERGROUND.load(Ordering::Relaxed)&&rules.enabled&&rules.intensity>0.{
+  host.local_player().and_then(|p|{
+   let dim=p.level(host)?.dimension_id().to_owned();
+   if dim!="minecraft:overworld"{return None}
+   let pos=p.entity().eye_position(host)?;
+   let root=super::ambience::amulet_root(&dim,now,pos)?;
+   Some(proximity(pos,root))
+  }).unwrap_or(0.)
+ }else{0.};
+ lock(&RUMBLE).update(now,near,rules);
+}
+pub(crate) fn rumble_active()->bool{lock(&RUMBLE).start.is_some()}
+pub(crate) fn shake(now:u64,partial:f32,event:&mut CameraShakeEvent<'_>){
+ let partial=if partial.is_finite(){partial.clamp(0.,1.)}else{0.};
+ let a=lock(&RUMBLE).amplitude(now,partial);
+ if a<=0.{return}
+ let t=(now%4096) as f32+partial;
+ event.shake.yaw+=a*0.55*(t*1.31).sin();
+ event.shake.pitch+=a*0.40*(t*1.83).sin();
+ event.shake.roll+=a*0.17*(t*0.91).sin();
+}
 fn storm_effect(id:&str)->bool{
     matches!(id,
       "wither_storm:wither_storm_roar"|"wither_storm:wither_storm_evolves"|
@@ -66,6 +152,24 @@ pub(crate) fn play(event:&mut PlaySoundEvent<'_>){
 
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn rumble_config_validates_original_ranges_and_legacy_defaults(){
+  assert_eq!(parse(CONFIG_TEXT),Some(DEFAULT_RULES));
+  let custom=parse("caveRumbles=false\ncaveRumbleIntensity=1\ncaveRumbleIntervalMin=5\ncaveRumbleIntervalMax=1800").unwrap();
+  assert_eq!(custom,RumbleRules{enabled:false,intensity:1.,min:5,max:1800});
+  for bad in ["caveRumbleIntensity=NaN","caveRumbleIntensity=1.1","caveRumbleIntervalMin=4","caveRumbleIntervalMax=1801","caveRumbleIntervalMin=100","caveRumbles=false\ncaveRumbles=true","unknown=true"]{assert!(parse(bad).is_none(),"{bad}");}
+ }
+ #[test]fn rumble_requires_near_storm_and_resets_when_leaving_cave(){
+  let r=RumbleRules{enabled:true,intensity:1.,min:5,max:5};
+  let mut q=Rumble::default();q.update(0,1.,r);assert_eq!(q.due,Some(100));
+  q.update(95,1.,r);assert!(q.start.is_none());
+  q.update(100,1.,r);assert_eq!(q.start,Some(100));assert_eq!(q.amplitude(100,0.),0.);
+  assert!((q.amplitude(125,0.)-1.).abs()<0.001);
+  assert_eq!(q.amplitude(150,0.),0.);q.update(125,0.,r);assert!(q.due.is_none()&&q.start.is_none());
+  q.update(200,1.,r);assert_eq!(q.due,Some(300));
+  q.update(300,1.,RumbleRules{enabled:false,..r});assert!(q.start.is_none()&&q.due.is_none());
+  assert_eq!(proximity([0.;3],[0.;3]),1.);assert_eq!(proximity([0.;3],[200.,0.,0.]),0.);
+  assert_eq!(proximity([0.;3],[f64::NAN,0.,0.]),0.);
+ }
  #[test]fn cave_uses_relative_cover_and_real_skylight_not_absolute_height(){
     let dim="minecraft:overworld";
     assert!(underground(dim,99,Some(0),Some(107)));

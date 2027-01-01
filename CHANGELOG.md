@@ -1,3 +1,6 @@
+## 1.64.88-preview
+- Restore the original cave rumble camera component with validated local settings and authoritative nearby storm detection; block changes and sound remain pending. See ORIGINAL_CAVE_RUMBLE_PREVIEW88.md.
+
 ## 1.64.87-preview
 - Restore original per-head flaming-skull roar interval server configuration (1 to 100 seconds); validate pair, preserve existing defaults and native attack gating. See ORIGINAL_ROAR_INTERVAL_PREVIEW87.md.
 
