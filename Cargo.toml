@@ -1,6 +1,6 @@
 [package]
 name = "wither_storm"
-version = "1.64.88-preview"
+version = "1.64.89-preview"
 edition = "2024"
 publish = false
 

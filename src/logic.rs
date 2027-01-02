@@ -794,15 +794,18 @@ pub fn storm_ignores_mob(id:&str,phase:u8)->bool{
 /// Each flying cluster has its own loaded lifetime, not the storm's age.
 /// The port's existing speed cap is preserved. Ground clusters curve around
 /// the absorption point; head clusters remain in their individual beam.
-pub fn cluster_pull_delta(p:[f64;3],target:[f64;3],elapsed:u16,dt:u8,head:bool)->[f64;3]{
+#[cfg(test)]
+pub fn cluster_pull_delta(p:[f64;3],target:[f64;3],elapsed:u16,dt:u8,head:bool)->[f64;3]{cluster_pull_delta_with(p,target,elapsed,dt,head,1.,false)}
+pub fn cluster_pull_delta_with(p:[f64;3],target:[f64;3],elapsed:u16,dt:u8,head:bool,multiplier:f64,reverse:bool)->[f64;3]{
     let d=std::array::from_fn::<_,3,_>(|i|target[i]-p[i]);
     let dist=d.iter().map(|x|x*x).sum::<f64>().sqrt();
     if !dist.is_finite()||dist<0.001{return [0.;3]}
-    let speed=(0.3125+f64::from(elapsed)*0.005).min(0.55);
+    let multiplier=if multiplier.is_finite()&&(0.1..=10.0).contains(&multiplier){multiplier}else{1.};
+    let speed=(0.3125+f64::from(elapsed)*0.005).min(0.55)*multiplier;
     let step=(speed*f64::from(dt.clamp(1,2))).min(dist);
     if head||dist<3.0{return pull_velocity(p,target,step)}
     let horizontal=(d[0]*d[0]+d[2]*d[2]).sqrt();
-    let spiral=(horizontal/12.0).clamp(0.0,1.0)*0.60;
+    let spiral=(horizontal/12.0).clamp(0.0,1.0)*0.60*if reverse{-1.}else{1.};
     // Tangent is perpendicular to the attraction vector. Normalizing the
     // result keeps the total per-tick travel bounded, with inward progress.
     let v=[d[0]+d[2]*spiral,d[1],d[2]-d[0]*spiral];
@@ -830,10 +833,12 @@ pub enum ClusterMotion{
 impl ClusterMotion{
     pub fn new()->Self{Self::Pulling{elapsed:0,last:[0.;3]}}
     pub fn pulling(self)->bool{matches!(self,Self::Pulling{..})}
-    pub fn pull(self,p:[f64;3],target:[f64;3],head:bool,dt:u8)->Option<([f64;3],Self)>{
+    #[cfg(test)]
+    pub fn pull(self,p:[f64;3],target:[f64;3],head:bool,dt:u8)->Option<([f64;3],Self)>{self.pull_with(p,target,head,dt,1.,false)}
+    pub fn pull_with(self,p:[f64;3],target:[f64;3],head:bool,dt:u8,multiplier:f64,reverse:bool)->Option<([f64;3],Self)>{
         let Self::Pulling{elapsed,..}=self else{return None};
         let dt=dt.clamp(1,2);
-        let delta=cluster_pull_delta(p,target,elapsed,dt,head);
+        let delta=cluster_pull_delta_with(p,target,elapsed,dt,head,multiplier,reverse);
         Some((delta,Self::Pulling{elapsed:elapsed.saturating_add(u16::from(dt)),last:delta.map(|x|x/f64::from(dt))}))
     }
     /// One-way release. Do not resurrect / restart a detached group just
@@ -873,6 +878,23 @@ impl ClusterMotion{
         }
         assert!(distance_sq(p,target)<0.001);
         assert_eq!(cluster_pull_delta([f64::NAN,0.,0.],target,0,1,false),[0.;3]);
+    }
+    #[test]fn source_pull_modifier_and_mirrored_tangent_are_bounded(){
+        let p=[80.,15.,0.];let t=[0.;3];
+        let a=cluster_pull_delta_with(p,t,200,2,false,10.,false);
+        let b=cluster_pull_delta_with(p,t,200,2,false,10.,true);
+        assert_eq!(a[0],b[0]);assert_eq!(a[1],b[1]);assert_eq!(a[2],-b[2]);assert!(a[2]>0.);
+        assert!((a.iter().map(|x|x*x).sum::<f64>().sqrt()-11.).abs()<1e-9);
+        for multiplier in [0.1,1.,3.14159,10.] {for reverse in [false,true] {
+            let mut pos=p;
+            for age in 0..3000 {let d=cluster_pull_delta_with(pos,t,age,2,false,multiplier,reverse);
+                let q=std::array::from_fn(|i|pos[i]+d[i]);assert!(distance_sq(q,t)<=distance_sq(pos,t)+1e-9);pos=q;}
+            assert!(distance_sq(pos,t)<0.001);
+        }}
+        assert_eq!(cluster_pull_delta_with([0.;3],[0.,0.,100.],200,1,true,2.,true),[0.,0.,1.1]);
+        assert_eq!(cluster_pull_delta_with([0.;3],[0.,0.,100.],200,1,true,f64::NAN,false),[0.,0.,0.55]);
+        let (_,m)=ClusterMotion::new().pull_with(p,t,false,1,2.,true).unwrap();
+        assert!(!m.release().pulling());assert!(m.release().pull_with(p,t,false,1,2.,true).is_none());
     }
     #[test]fn chunk_probe_keeps_flying_cosmetics_above_build_height(){
         assert_eq!(cluster_probe_cell([2.5,361.0,-4.1],Some((-64,384))),Some([2,319,-5]));

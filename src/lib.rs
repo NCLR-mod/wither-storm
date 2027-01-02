@@ -2808,6 +2808,7 @@ fn tick_clusters(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], id: 
     let anchors=if stage>=4{head_anchors(pos,body_yaw,stage)}else{Vec::new()};
     let owner_uuid=host.entity(id).and_then(|e|e.uuid(host));
     let bounds=level.height(host);
+    let rules=server_config::current();let speed=server_config::cluster_speed(rules);
     let entries:Vec<_>=lock(&CLUSTERS).iter().filter(|(_,c)|c.owner==id&&c.motion.pulling()).map(|(&cid,&c)|(cid,c)).collect();
     for (cid,mut cluster) in entries{
         if owner_uuid!=Some(cluster.owner_uuid){let _=retire_cluster(host,cid,cluster);continue}
@@ -2836,9 +2837,17 @@ fn tick_clusters(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], id: 
             }
             continue;
         }
-        let Some((delta,motion))=cluster.motion.pull(ep,target.unwrap_or(absorption),head>=0,dt)else{continue};
+        let reverse=server_config::reverse_cluster(rules,cluster.carrier_uuid,head>=0);
+        let Some((delta,motion))=cluster.motion.pull_with(ep,target.unwrap_or(absorption),head>=0,dt,speed,reverse)else{continue};
         let next=std::array::from_fn(|i|ep[i]+delta[i]);
-        if !logic::cluster_probe_cell(next,bounds).is_some_and(|p|level.is_loaded(host,p)){let _=retire_cluster(host,cid,cluster);continue}
+        // Faster cosmetic flight may cross several chunks at a diagonal.
+        // Extra probes only for non-default fast steps; never load terrain.
+        let steps=if speed>1.{(delta.iter().map(|v|v*v).sum::<f64>().sqrt()/2.).ceil().clamp(1.,6.) as u8}else{1};
+        let loaded=(1..=steps).all(|i|{
+            let q=if i==steps{next}else{std::array::from_fn(|j|ep[j]+delta[j]*f64::from(i)/f64::from(steps))};
+            logic::cluster_probe_cell(q,bounds).is_some_and(|p|level.is_loaded(host,p))
+        });
+        if !loaded{let _=retire_cluster(host,cid,cluster);continue}
         let rot=ent.rotation(host).unwrap_or([0.;2]);
         if ent.teleport_to(host,next,Some([rot[0]+7.0*f32::from(dt),rot[1]+5.0*f32::from(dt)])){
             cluster.motion=motion;lock(&CLUSTERS).insert(cid,cluster);
@@ -3946,7 +3955,11 @@ fn adopt_symbionts(host: &mut dyn ServerHost, now: u64) {
 
 /// 原版 SymbiontSummoningManager：风暴达到阶段 5 末段（consumed ≥ 351400）后，
 /// 若附近没有共生体则约每 60~180 秒检查一次，召唤后在 10~20 分钟内不再召唤。
+fn cancel_symbiont_summon_schedule(){lock(&SUM_NEXT_CHECK).clear();}
 fn tick_symbiont_summon_manager(host: &mut dyn ServerHost, now: u64) {
+    // Only optional storm summons, never the mandatory bowels recovery,
+    // manual summon command or existing entities.
+    if !server_config::current().can_summon_symbiont{return}
     let storm_ids: Vec<u32> = lock(&STORMS).keys().copied().collect();
     for sid in storm_ids {
         let Some((stage, consumed, dying)) = lock(&STORMS).get(&sid).map(|s| (s.stage, s.consumed, s.dying)) else { continue };
@@ -6078,7 +6091,7 @@ impl Hooks for WitherStormMod {
         match sub {
             "config" => {
                 let r=server_config::current();
-                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | convertFallingBlocks = {} | flamingSkullSpeedModifier = {} | minimumRoarInterval = {} | maximumRoarInterval = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,r.convert_falling_blocks,r.flaming_skull_speed_modifier,r.min_roar_seconds,r.max_roar_seconds,server_config::FILE)));
+                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | convertFallingBlocks = {} | flamingSkullSpeedModifier = {} | minimumRoarInterval = {} | maximumRoarInterval = {} | blockClusterPullSpeedModifier = {} | canClustersSpiralCounterClockwise = {} | canSummonSymbiont = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,r.convert_falling_blocks,r.flaming_skull_speed_modifier,r.min_roar_seconds,r.max_roar_seconds,r.block_cluster_pull_speed_modifier,r.can_clusters_spiral_counter_clockwise,r.can_summon_symbiont,server_config::FILE)));
             }
             "symbiont" => {
                 let mut done = false;

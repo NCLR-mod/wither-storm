@@ -1,3 +1,6 @@
+## 1.64.89-preview
+- Restore original server options for real block-cluster pull speed, counterclockwise spiral chance and optional storm Symbiont summoning. See ORIGINAL_CLUSTER_RULES_PREVIEW89.md.
+
 ## 1.64.88-preview
 - Restore the original cave rumble camera component with validated local settings and authoritative nearby storm detection; block changes and sound remain pending. See ORIGINAL_CAVE_RUMBLE_PREVIEW88.md.
 

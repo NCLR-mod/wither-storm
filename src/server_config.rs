@@ -1,22 +1,25 @@
 //! CWSM server-side gameplay toggles, loaded by NCLR's native config lifecycle.
 //! Keep current gameplay defaults; never read files or parse text in a mob tick.
 use mod_api::*;
-use std::sync::atomic::{AtomicU64,Ordering};
+use std::sync::Mutex;
 const ID:&str="wither_storm";
 pub const FILE:&str="wither_storm-server.toml";
-const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n# Carrying a storm amulet overrides ordinary movement targeting.\namuletOverride = true\n# Permit attacking the Wither Storm heads.\ncanAttackHeads = true\n# Convert ordinary falling blocks caught in a real tractor beam to clusters (off by default, as in original 3.5).\nconvertFallingBlocks = false\n# Original CWSM flaming skull initial speed multiplier (0.5 to 8.0).\nflamingSkullSpeedModifier = 1.0\n# Per-head flaming-skull roar interval in seconds (1 to 100; minimum <= maximum).\nminimumRoarInterval = 20\nmaximumRoarInterval = 50\n";
+const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n# Carrying a storm amulet overrides ordinary movement targeting.\namuletOverride = true\n# Permit attacking the Wither Storm heads.\ncanAttackHeads = true\n# Convert ordinary falling blocks caught in a real tractor beam to clusters (off by default, as in original 3.5).\nconvertFallingBlocks = false\n# Original CWSM flaming skull initial speed multiplier (0.5 to 8.0).\nflamingSkullSpeedModifier = 1.0\n# Per-head flaming-skull roar interval in seconds (1 to 100; minimum <= maximum).\nminimumRoarInterval = 20\nmaximumRoarInterval = 50\n# Block cluster motion multiplier (0.1 to 10.0).\nblockClusterPullSpeedModifier = 1.0\n# Allow individual ground clusters to spiral counterclockwise (legacy port default off).\ncanClustersSpiralCounterClockwise = false\n# Permit regular storm summoned Symbionts; does not disable required bowels boss.\ncanSummonSymbiont = true\n";
 #[derive(Clone,Copy,Debug,PartialEq)]
-pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool,pub amulet_override:bool,pub can_attack_heads:bool,pub convert_falling_blocks:bool,pub flaming_skull_speed_modifier:f32,pub min_roar_seconds:u8,pub max_roar_seconds:u8}
-const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true,amulet_override:true,can_attack_heads:true,convert_falling_blocks:false,flaming_skull_speed_modifier:1.0,min_roar_seconds:20,max_roar_seconds:50};
-static RULES:AtomicU64=AtomicU64::new(((1.0f32.to_bits() as u64)<<32)|(50<<16)|(20<<8)|31);
-impl Rules{
- fn bits(self)->u8{self.heal_from_chomp as u8 | ((self.keep_sickness_on_death as u8)<<1) | ((self.tractor_beams_remove_fluids as u8)<<2) | ((self.amulet_override as u8)<<3) | ((self.can_attack_heads as u8)<<4) | ((self.convert_falling_blocks as u8)<<5)}
- fn from_bits(v:u8)->Self{Self{heal_from_chomp:v&1!=0,keep_sickness_on_death:v&2!=0,tractor_beams_remove_fluids:v&4!=0,amulet_override:v&8!=0,can_attack_heads:v&16!=0,convert_falling_blocks:v&32!=0,flaming_skull_speed_modifier:1.0,min_roar_seconds:20,max_roar_seconds:50}}
+pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool,pub amulet_override:bool,pub can_attack_heads:bool,pub convert_falling_blocks:bool,pub flaming_skull_speed_modifier:f32,pub min_roar_seconds:u8,pub max_roar_seconds:u8,pub block_cluster_pull_speed_modifier:f64,pub can_clusters_spiral_counter_clockwise:bool,pub can_summon_symbiont:bool}
+const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true,amulet_override:true,can_attack_heads:true,convert_falling_blocks:false,flaming_skull_speed_modifier:1.0,min_roar_seconds:20,max_roar_seconds:50,block_cluster_pull_speed_modifier:1.0,can_clusters_spiral_counter_clockwise:false,can_summon_symbiont:true};
+// Read or replace the complete validated settings as one snapshot. The old
+// bit-packed atomic cannot store both full-precision multipliers.
+static RULES:Mutex<Rules>=Mutex::new(DEFAULT);
+pub fn current()->Rules{*super::lock(&RULES)}
+fn replace(r:Rules){*super::lock(&RULES)=r}
+pub fn cluster_speed(r:Rules)->f64{
+ let n=r.block_cluster_pull_speed_modifier;
+ if n.is_finite()&&(0.1..=10.0).contains(&n){n}else{1.0}
 }
-fn pack(r:Rules)->u64{((r.flaming_skull_speed_modifier.to_bits() as u64)<<32)|(u64::from(r.max_roar_seconds)<<16)|(u64::from(r.min_roar_seconds)<<8)|u64::from(r.bits())}
-fn unpack(p:u64)->Rules{Rules{flaming_skull_speed_modifier:f32::from_bits((p>>32) as u32),min_roar_seconds:(p>>8) as u8,max_roar_seconds:(p>>16) as u8,..Rules::from_bits(p as u8)}}
-pub fn current()->Rules{unpack(RULES.load(Ordering::Relaxed))}
-fn replace(r:Rules){RULES.store(pack(r),Ordering::Relaxed)}
+pub fn reverse_cluster(r:Rules,carrier_uuid:u128,head:bool)->bool{
+ !head&&r.can_clusters_spiral_counter_clockwise&&super::rnd64(carrier_uuid as u64^((carrier_uuid>>64) as u64))&1!=0
+}
 /// Preserve the legacy 400..999 tick distribution at the default pair.
 /// Explicit custom settings select all ticks in the inclusive range.
 pub fn roar_interval(r:Rules,seed:u64)->u16{
@@ -50,15 +53,15 @@ fn parse(text:&str)->Option<Rules>{
  for raw in text.trim_start_matches('\u{feff}').lines(){
   let line=raw.split('#').next()?.trim();if line.is_empty(){continue}
   let (key,value)=line.split_once('=')?;
-  if key.trim()=="flamingSkullSpeedModifier"{
-   if seen&64!=0{return None}
+  if matches!(key.trim(),"flamingSkullSpeedModifier"|"blockClusterPullSpeedModifier"){
+   let cluster=key.trim()=="blockClusterPullSpeedModifier";let bit=if cluster{512}else{64};
+   if seen&bit!=0{return None}
    let raw=value.trim();
    // Reject nonnumeric TOML values, NaN/inf, and out-of-range numbers.
    if raw.is_empty()||!raw.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'.'|b'+'|b'-'|b'e'|b'E')){return None}
    let speed=raw.parse::<f64>().ok()?;
-   if !(0.5..=8.0).contains(&speed){return None}
-   r.flaming_skull_speed_modifier=speed as f32;
-   seen|=64;continue
+   if cluster{if !(0.1..=10.0).contains(&speed){return None}r.block_cluster_pull_speed_modifier=speed;}else{if !(0.5..=8.0).contains(&speed){return None}r.flaming_skull_speed_modifier=speed as f32;}
+   seen|=bit;continue
   }
   if matches!(key.trim(),"minimumRoarInterval"|"maximumRoarInterval"){
    let min=key.trim()=="minimumRoarInterval";let bit=if min{128}else{256};
@@ -69,7 +72,7 @@ fn parse(text:&str)->Option<Rules>{
    seen|=bit;continue
   }
   let v=match value.trim(){"true"=>true,"false"=>false,_=>return None};
-  let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},"tractorBeamsRemoveFluids"=>{r.tractor_beams_remove_fluids=v;4},"amuletOverride"=>{r.amulet_override=v;8},"canAttackHeads"=>{r.can_attack_heads=v;16},"convertFallingBlocks"=>{r.convert_falling_blocks=v;32},_=>return None};
+  let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},"tractorBeamsRemoveFluids"=>{r.tractor_beams_remove_fluids=v;4},"amuletOverride"=>{r.amulet_override=v;8},"canAttackHeads"=>{r.can_attack_heads=v;16},"convertFallingBlocks"=>{r.convert_falling_blocks=v;32},"canClustersSpiralCounterClockwise"=>{r.can_clusters_spiral_counter_clockwise=v;1024},"canSummonSymbiont"=>{r.can_summon_symbiont=v;2048},_=>return None};
   if seen&bit!=0{return None}seen|=bit;
  }
  (r.min_roar_seconds<=r.max_roar_seconds).then_some(r)
@@ -84,6 +87,7 @@ fn apply(c:&ConfigFile,event:Event){
  if c.mod_id!=ID||c.kind!=ConfigKind::Server||c.file!=FILE{return}
  let rules=next(current(),&c.mod_id,c.kind,&c.file,&c.text,event);
  replace(rules);
+ if !rules.can_summon_symbiont||matches!(event,Event::Unload|Event::Load){super::cancel_symbiont_summon_schedule();}
  // Discard unfinished old rays immediately, including off/on reloads between ticks.
  if !rules.tractor_beams_remove_fluids||matches!(event,Event::Unload|Event::Load){
   super::cancel_fluid_jobs();
@@ -115,7 +119,7 @@ mod tests{
   assert_eq!(parse("\u{feff} # test\nhealFromChomp = false # comment\r\nkeepWitherSicknessOnDeath = true"),Some(Rules{heal_from_chomp:false,keep_sickness_on_death:true,..DEFAULT}));
   assert_eq!(parse("keepWitherSicknessOnDeath=false"),Some(Rules{heal_from_chomp:true,keep_sickness_on_death:false,..DEFAULT}));
   for bad in ["healFromChomp=true\nhealFromChomp=false","healFromChomp=1","healFromChomp=\"false\"","[other]\nhealFromChomp=false","other=true","healFromChomp=false trailing"]{assert!(parse(bad).is_none(),"{bad}")}
-  assert!(parse(&" ".repeat(4097)).is_none());for i in 0..64{assert_eq!(Rules::from_bits(i).bits(),i);}
+  assert!(parse(&" ".repeat(4097)).is_none());
  }
  #[test]fn scoped_config_lifecycle_preserves_last_good_reload(){
   let off=Rules{heal_from_chomp:false,keep_sickness_on_death:false,..DEFAULT};
@@ -182,12 +186,12 @@ canAttackHeads=false").unwrap();
   assert!(!mixed.can_attack_heads);assert_eq!(mixed.flaming_skull_speed_modifier,2.5);
   assert_eq!(next(max,ID,ConfigKind::Server,FILE,"",Event::Unload),DEFAULT);
  }
- #[test]fn roar_config_bounds_legacy_and_atomic_pack(){
-  assert_eq!(unpack(pack(DEFAULT)),DEFAULT);
+ #[test]fn roar_config_bounds_legacy_and_complete_snapshot(){
+  assert_eq!(parse(DEFAULT_TEXT),Some(DEFAULT));
   assert_eq!(parse("flamingSkullSpeedModifier=2").unwrap().min_roar_seconds,20);
   let custom=parse("minimumRoarInterval=1\nmaximumRoarInterval=100\nflamingSkullSpeedModifier=2.5\ncanAttackHeads=false").unwrap();
   assert_eq!((custom.min_roar_seconds,custom.max_roar_seconds),(1,100));
-  assert_eq!(unpack(pack(custom)),custom);
+  assert_eq!(next(DEFAULT,ID,ConfigKind::Server,FILE,"minimumRoarInterval=1\nmaximumRoarInterval=100\nflamingSkullSpeedModifier=2.5\ncanAttackHeads=false",Event::Reload),custom);
   for bad in ["minimumRoarInterval=0","maximumRoarInterval=101","minimumRoarInterval=60","maximumRoarInterval=19","minimumRoarInterval=5.5","minimumRoarInterval=true","minimumRoarInterval=20\nminimumRoarInterval=21","maximumRoarInterval=20\nmaximumRoarInterval=21"]{
    assert!(parse(bad).is_none(),"{bad}");assert_eq!(next(custom,ID,ConfigKind::Server,FILE,bad,Event::Reload),custom);
   }
@@ -203,6 +207,20 @@ canAttackHeads=false").unwrap();
   assert!(advance_roar(fixed,&mut head[2],true,5));assert_eq!(head,[60,30,60]);
   let r=parse("minimumRoarInterval=1\nmaximumRoarInterval=100").unwrap();
   assert_eq!(roar_interval(r,0),20);assert_eq!(roar_interval(r,1980),2000);
+ }
+ #[test]fn cluster_rules_validated_and_legacy_safe(){
+  assert_eq!(cluster_speed(DEFAULT),1.);
+  assert_eq!(parse("blockClusterPullSpeedModifier=0.1").unwrap().block_cluster_pull_speed_modifier,0.1);
+  assert_eq!(parse("blockClusterPullSpeedModifier=10").unwrap().block_cluster_pull_speed_modifier,10.);
+  let c=parse("blockClusterPullSpeedModifier=3.1415926535\ncanClustersSpiralCounterClockwise=true\ncanSummonSymbiont=false\nflamingSkullSpeedModifier=2.5").unwrap();
+  assert_eq!(cluster_speed(c),3.1415926535);assert_eq!(flaming_skull_speed(c,false),2.125);assert!(!c.can_summon_symbiont);
+  let reversals=(1..100).filter(|u|reverse_cluster(c,*u,false)).count();assert!(reversals>20&&reversals<80);
+  for u in 1..100{assert!(!reverse_cluster(DEFAULT,u,false));assert!(!reverse_cluster(c,u,true));}
+  for bad in ["blockClusterPullSpeedModifier=0.09999999999","blockClusterPullSpeedModifier=10.00000001","blockClusterPullSpeedModifier=NaN","blockClusterPullSpeedModifier=inf","blockClusterPullSpeedModifier=true","blockClusterPullSpeedModifier=1\nblockClusterPullSpeedModifier=2","canClustersSpiralCounterClockwise=1","canSummonSymbiont=false\ncanSummonSymbiont=true"]{
+   assert!(parse(bad).is_none(),"{bad}");assert_eq!(next(c,ID,ConfigKind::Server,FILE,bad,Event::Reload),c);
+  }
+  assert_eq!(next(c,ID,ConfigKind::Server,FILE,"",Event::Unload),DEFAULT);
+  assert_eq!(parse("healFromChomp=true"),Some(DEFAULT));
  }
  #[test]fn original_half_max_health_and_opt_out(){
   assert_eq!(chomp_health(DEFAULT,70.,100.,20.),Some(80.));assert_eq!(chomp_health(DEFAULT,95.,100.,20.),Some(100.));
