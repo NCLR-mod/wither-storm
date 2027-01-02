@@ -1507,6 +1507,8 @@ const RING_TEX_GRID: [[u32; 4]; 4] = [
 ];
 
 fn submit_world_debris_rings(host: &dyn ClientHost, view: &WorldRenderView, draw: &mut dyn WorldDrawContext) {
+    let visual=cave_audio::visual();
+    if !visual.rings_enabled(){return}
     // (segments, bottomRadius, topRadius, y, topY, speedModifier(rad/tick), clockwise, phaseReq)
     let rings: [(u32, f32, f32, f32, f32, f32, bool, u8); 6] = [
         (12, 100.0, 60.0, 30.0, 55.0, 0.020, true, 4),
@@ -1548,7 +1550,7 @@ fn submit_world_debris_rings(host: &dyn ClientHost, view: &WorldRenderView, draw
     for (pos, stage, opacity) in storms {
         if opacity < 0.01 { continue; }
         let phase = STAGE_PHASE[stage.min(16) as usize];
-        if phase < 4 { continue; }
+        if !visual.rings_for_phase(phase) { continue; }
         let dx = camera[0] - pos[0];
         let dy = camera[1] - pos[1];
         let dz = camera[2] - pos[2];
@@ -1813,6 +1815,7 @@ fn draw_tractor_beams(
 struct FlightClusterRenderer;
 impl EntityRenderer for FlightClusterRenderer {
     fn submit(&self,entity:&EntityRenderState,draw:&mut dyn BlockEntityDrawContext)->Result<(),String>{
+        if !cave_audio::visual().clusters{return Ok(())}
         let Some(shape)=lock(&CLIENT_CLUSTER_SHAPES).get(&entity.id).map(|(shape,_)|shape.clone())else{return Ok(());};
         // One rigid-body pose, with a shared state palette. Each block is drawn with its precise
         // original state and vanilla baked model, rather than a made-up cube or a single sample.
@@ -1963,7 +1966,7 @@ impl EntityRenderer for StormRenderer {
         let phase = STAGE_PHASE[state.stage.min(16) as usize];
         // 原版 renderDebrisClusters / renderDebrisRings 在实体世界位姿（未旋转/未缩放）下绘制，先于风暴本体。
         draw.push();
-        if state.flags & 2 == 0 { draw_debris_cloud(draw, tick, entity.id, phase); }
+        if state.flags & 2 == 0 && cave_audio::visual().cloud { draw_debris_cloud(draw, tick, entity.id, phase); }
         // 碎屑环改由 submit_custom_geometry 用半透明 WorldQuad 绘制（见 submit_world_debris_rings）。
         draw.pop();
         // 原版尺寸的牵引光束通过世界半透明几何路径提交，吸附机制不受视觉变化影响。
@@ -5947,6 +5950,7 @@ impl Hooks for WitherStormMod {
 
     /// 原版 PlayerCameraShaker：duration 内按 power*(rand*2-1)*duration/initialDuration 抖动。
     fn camera_shake(&self, host: &dyn ClientHost, event: &mut CameraShakeEvent<'_>) {
+        if !cave_audio::visual().camera_shake{return}
         let (rem, total, power) = *lock(&SHAKE_CLIENT);
         if (rem == 0 || total == 0) && !cave_audio::rumble_active(){return;}
         let cam = host.camera();

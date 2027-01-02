@@ -42,14 +42,22 @@ pub(crate) fn reset(){UNDERGROUND.store(false,Ordering::Relaxed);*lock(&RUMBLE)=
 // live storm. Duration/radius/defaults are explicit port adaptations; no
 // falling-block mutation, redstone changes or invented audio.
 const CONFIG_FILE:&str="wither_storm-client.toml";
-const CONFIG_TEXT:&str="# Cave rumble camera effect (port defaults)\ncaveRumbles = true\ncaveRumbleIntensity = 0.35\ncaveRumbleIntervalMin = 30\ncaveRumbleIntervalMax = 90\n";
-#[derive(Clone,Copy,Debug,PartialEq)]struct RumbleRules{enabled:bool,intensity:f32,min:u16,max:u16}
-const DEFAULT_RULES:RumbleRules=RumbleRules{enabled:true,intensity:0.35,min:30,max:90};
+const CONFIG_TEXT:&str="# Cave rumble camera effect (port defaults)\ncaveRumbles = true\ncaveRumbleIntensity = 0.35\ncaveRumbleIntervalMin = 30\ncaveRumbleIntervalMax = 90\n# Original visual controls; all existing effects remain enabled by default.\nrenderDebrisCloud = true\nrenderDebrisRings = true\nhideDebrisRingsUntilSplit = false\nblockClusterRendering = true\ncameraShakeEffects = true\n";
+#[derive(Clone,Copy,Debug,PartialEq)]struct RumbleRules{enabled:bool,intensity:f32,min:u16,max:u16,visual:VisualRules}
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub(crate) struct VisualRules{pub(crate) cloud:bool,rings:bool,hide_until_split:bool,pub(crate) clusters:bool,pub(crate) camera_shake:bool}
+const DEFAULT_VISUAL:VisualRules=VisualRules{cloud:true,rings:true,hide_until_split:false,clusters:true,camera_shake:true};
+impl VisualRules{
+ pub(crate) fn rings_enabled(self)->bool{self.rings}
+ pub(crate) fn rings_for_phase(self,phase:u8)->bool{self.rings&&phase>=if self.hide_until_split{6}else{4}}
+}
+pub(crate) fn visual()->VisualRules{lock(&RULES).visual}
+const DEFAULT_RULES:RumbleRules=RumbleRules{enabled:true,intensity:0.35,min:30,max:90,visual:DEFAULT_VISUAL};
 static RULES:Mutex<RumbleRules>=Mutex::new(DEFAULT_RULES);
 fn lock<T>(m:&Mutex<T>)->std::sync::MutexGuard<'_,T>{m.lock().unwrap_or_else(|p|p.into_inner())}
 fn parse(text:&str)->Option<RumbleRules>{
  if text.len()>4096{return None}
- let mut r=DEFAULT_RULES;let mut seen=0u8;
+ let mut r=DEFAULT_RULES;let mut seen=0u16;
  for raw in text.trim_start_matches('\u{feff}').lines(){
   let line=raw.split('#').next()?.trim();if line.is_empty(){continue}
   let(k,v)=line.split_once('=')?;let v=v.trim();
@@ -57,6 +65,17 @@ fn parse(text:&str)->Option<RumbleRules>{
    "caveRumbles"=>{r.enabled=match v{"true"=>true,"false"=>false,_=>return None};1},
    "caveRumbleIntensity"=>{if !v.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'.'|b'+'|b'-'|b'e'|b'E')){return None}let n=v.parse::<f32>().ok()?;if !(0.0..=1.0).contains(&n){return None}r.intensity=n;2},
    "caveRumbleIntervalMin"|"caveRumbleIntervalMax"=>{let n=v.parse::<u16>().ok()?;if !(5..=1800).contains(&n)||!v.bytes().all(|c|c.is_ascii_digit()){return None}if k.trim()=="caveRumbleIntervalMin"{r.min=n;4}else{r.max=n;8}},
+   "renderDebrisCloud"|"renderDebrisRings"|"hideDebrisRingsUntilSplit"|"blockClusterRendering"|"cameraShakeEffects"=>{
+    let v=match v{"true"=>true,"false"=>false,_=>return None};
+    match k.trim(){
+     "renderDebrisCloud"=>{r.visual.cloud=v;16},
+     "renderDebrisRings"=>{r.visual.rings=v;32},
+     "hideDebrisRingsUntilSplit"=>{r.visual.hide_until_split=v;64},
+     "blockClusterRendering"=>{r.visual.clusters=v;128},
+     "cameraShakeEffects"=>{r.visual.camera_shake=v;256},
+     _=>unreachable!(),
+    }
+   },
    _=>return None
   };
   if seen&bit!=0{return None}seen|=bit;
@@ -82,7 +101,7 @@ fn proximity(from:[f64;3],storm:[f64;3])->f32{
 }
 impl Rumble{
  fn update(&mut self,now:u64,near:f32,r:RumbleRules){
-  if !r.enabled||r.intensity<=0.||near<=0.||!near.is_finite(){*self=Self::default();return}
+  if !r.enabled||!r.visual.camera_shake||r.intensity<=0.||near<=0.||!near.is_finite(){*self=Self::default();return}
   self.strength=near*r.intensity;
   if self.start.is_some_and(|start|now.saturating_sub(start)>=RUMBLE_DURATION){self.start=None}
   match self.due{
@@ -102,7 +121,7 @@ impl Rumble{
 pub(crate) fn rumble_tick(host:&dyn ClientHost,now:u64){
  if now%SAMPLE_INTERVAL!=0{return}
  let rules=*lock(&RULES);
- let near=if UNDERGROUND.load(Ordering::Relaxed)&&rules.enabled&&rules.intensity>0.{
+ let near=if UNDERGROUND.load(Ordering::Relaxed)&&rules.enabled&&rules.visual.camera_shake&&rules.intensity>0.{
   host.local_player().and_then(|p|{
    let dim=p.level(host)?.dimension_id().to_owned();
    if dim!="minecraft:overworld"{return None}
@@ -155,11 +174,25 @@ pub(crate) fn play(event:&mut PlaySoundEvent<'_>){
  #[test]fn rumble_config_validates_original_ranges_and_legacy_defaults(){
   assert_eq!(parse(CONFIG_TEXT),Some(DEFAULT_RULES));
   let custom=parse("caveRumbles=false\ncaveRumbleIntensity=1\ncaveRumbleIntervalMin=5\ncaveRumbleIntervalMax=1800").unwrap();
-  assert_eq!(custom,RumbleRules{enabled:false,intensity:1.,min:5,max:1800});
+  assert_eq!(custom,RumbleRules{enabled:false,intensity:1.,min:5,max:1800,visual:DEFAULT_VISUAL});
   for bad in ["caveRumbleIntensity=NaN","caveRumbleIntensity=1.1","caveRumbleIntervalMin=4","caveRumbleIntervalMax=1801","caveRumbleIntervalMin=100","caveRumbles=false\ncaveRumbles=true","unknown=true"]{assert!(parse(bad).is_none(),"{bad}");}
  }
+ #[test]fn original_visual_options_are_independent_and_keep_legacy_defaults(){
+  assert_eq!(parse("caveRumbles=false").unwrap().visual,DEFAULT_VISUAL);
+  let r=parse("renderDebrisCloud=false\nrenderDebrisRings=true\nhideDebrisRingsUntilSplit=true\nblockClusterRendering=false\ncameraShakeEffects=false").unwrap();
+  assert!(!r.visual.cloud&&!r.visual.clusters&&!r.visual.camera_shake&&r.visual.rings_enabled());
+  for phase in 0..=7{
+   assert_eq!(DEFAULT_VISUAL.rings_for_phase(phase),phase>=4);
+   assert_eq!(r.visual.rings_for_phase(phase),phase>=6);
+   assert!(!VisualRules{rings:false,..r.visual}.rings_for_phase(phase));
+  }
+  for k in ["renderDebrisCloud","renderDebrisRings","hideDebrisRingsUntilSplit","blockClusterRendering","cameraShakeEffects"]{
+   assert!(parse(&format!("{k}=0")).is_none());assert!(parse(&format!("{k}=true\n{k}=false")).is_none());
+  }
+  let mut q=Rumble::default();q.update(100,1.,r);assert!(q.due.is_none()&&q.start.is_none());
+ }
  #[test]fn rumble_requires_near_storm_and_resets_when_leaving_cave(){
-  let r=RumbleRules{enabled:true,intensity:1.,min:5,max:5};
+  let r=RumbleRules{enabled:true,intensity:1.,min:5,max:5,visual:DEFAULT_VISUAL};
   let mut q=Rumble::default();q.update(0,1.,r);assert_eq!(q.due,Some(100));
   q.update(95,1.,r);assert!(q.start.is_none());
   q.update(100,1.,r);assert_eq!(q.start,Some(100));assert_eq!(q.amplitude(100,0.),0.);

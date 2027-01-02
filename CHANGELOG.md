@@ -1,3 +1,6 @@
+## 1.64.90-preview
+- Restore client controls for actual debris cloud, debris rings (including phase 6 visibility), native block cluster rendering and camera shake. Existing full effects stay default.
+
 ## 1.64.89-preview
 - Restore original server options for real block-cluster pull speed, counterclockwise spiral chance and optional storm Symbiont summoning. See ORIGINAL_CLUSTER_RULES_PREVIEW89.md.
 
