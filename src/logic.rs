@@ -1475,11 +1475,14 @@ pub fn flight_targets(
 /// Preserve the port's existing 0..4799-tick random term, not a claim of Java
 /// RNG parity. A started timer retains its selected total across reloads.
 pub const HOLE_TIMER_MAX_TICKS:u32=30*1200+4799;
-pub fn bowels_hole_step(phase:u8,forced:bool,tool_present:bool,minutes:u8,seed:u64,
+pub fn bowels_hole_step(phase:u8,forced:bool,enabled:bool,tool_present:bool,minutes:u8,seed:u64,
     open:&mut bool,elapsed:&mut u32,need:&mut u32){
     if phase!=7{return}
     if forced{*open=true;}
-    if *open{return}
+    // Do not close an already-open encounter, invalidate the saved timer,
+    // or prevent the port's required final-stage entrance. Pause only the
+    // ordinary pre-final automatic opening when the source switch is off.
+    if *open||!enabled{return}
     if *need==0&&tool_present {
         let minutes=if (1..=30).contains(&minutes){minutes}else{6};
         *need=u32::from(minutes)*1200+(seed%4800) as u32;
@@ -1513,28 +1516,28 @@ mod bowels_hole_timer_tests{
  #[test]fn phase_tool_trigger_bounds_and_persisted_timer(){
     let (mut open,mut elapsed,mut need)=(false,0,0);
     for n in [1,6,30]{
-      for phase in 0..7{bowels_hole_step(phase,false,true,n,4799,&mut open,&mut elapsed,&mut need);}
-      bowels_hole_step(7,false,false,n,4799,&mut open,&mut elapsed,&mut need);
+      for phase in 0..7{bowels_hole_step(phase,false,true,true,n,4799,&mut open,&mut elapsed,&mut need);}
+      bowels_hole_step(7,false,true,false,n,4799,&mut open,&mut elapsed,&mut need);
       assert_eq!((open,elapsed,need),(false,0,0));
     }
-    bowels_hole_step(7,false,true,30,4799,&mut open,&mut elapsed,&mut need);
+    bowels_hole_step(7,false,true,true,30,4799,&mut open,&mut elapsed,&mut need);
     assert_eq!((open,elapsed,need),(false,1,HOLE_TIMER_MAX_TICKS));
     // Existing chosen duration stays stable across a reload or target change.
-    for _ in 1..HOLE_TIMER_MAX_TICKS-1{bowels_hole_step(7,false,false,1,0,&mut open,&mut elapsed,&mut need);}
+    for _ in 1..HOLE_TIMER_MAX_TICKS-1{bowels_hole_step(7,false,true,false,1,0,&mut open,&mut elapsed,&mut need);}
     assert_eq!((open,elapsed,need),(false,HOLE_TIMER_MAX_TICKS-1,HOLE_TIMER_MAX_TICKS));
-    bowels_hole_step(7,false,false,1,0,&mut open,&mut elapsed,&mut need);
+    bowels_hole_step(7,false,true,false,1,0,&mut open,&mut elapsed,&mut need);
     assert_eq!((open,elapsed,need),(true,HOLE_TIMER_MAX_TICKS,HOLE_TIMER_MAX_TICKS));
-    bowels_hole_step(7,false,true,6,0,&mut open,&mut elapsed,&mut need);
+    bowels_hole_step(7,false,true,true,6,0,&mut open,&mut elapsed,&mut need);
     assert_eq!(elapsed,need);
  }
  #[test]fn legacy_default_and_forced_final_opening(){
     for seed in [0,1,4799,4800,u64::MAX]{
       let (mut open,mut elapsed,mut need)=(false,0,0);
-      bowels_hole_step(7,false,true,6,seed,&mut open,&mut elapsed,&mut need);
+      bowels_hole_step(7,false,true,true,6,seed,&mut open,&mut elapsed,&mut need);
       assert_eq!((open,elapsed,need),(false,1,7200+(seed%4800) as u32));
     }
     let (mut open,mut elapsed,mut need)=(false,0,0);
-    bowels_hole_step(7,true,false,6,99,&mut open,&mut elapsed,&mut need);
+    bowels_hole_step(7,true,true,false,6,99,&mut open,&mut elapsed,&mut need);
     assert_eq!((open,elapsed,need),(true,0,0));
  }
 }
@@ -2116,5 +2119,66 @@ mod sickness_acquisition_tests{
     s.cure();for _ in 0..20{s.advance(5,true,player,false);}
     assert_eq!((s.immunity,s.exposure),(0,0));
    }
+ }
+}
+
+/// Original random entrance preference, adapted to the port's conservative
+/// entrance zone. Exact Java coordinates/algorithm are not public. For a
+/// loaded completed arena only, visit a bounded deterministic permutation
+/// of the 9x8 area; every chosen cell must still pass actual host checks.
+pub fn bowels_entry_candidates(arena:[i32;2],seed:u64)->Vec<[f64;3]>{
+ if !valid_arena(arena){return Vec::new()}
+ let mut out=Vec::with_capacity(16);
+ let start=(seed%72) as usize;
+ for i in 0..72{
+  let index=(start+i*5)%72;
+  let x=4+(index%9) as i32;let z=23+(index/9) as i32;
+  if x==8&&z==26{continue}
+  out.push([f64::from(arena[0]+x)+0.5,128.,f64::from(arena[1]+z)+0.5]);
+  if out.len()==16{break}
+ }
+ out
+}
+pub fn select_bowels_entry(arena:[i32;2],enabled:bool,ready:bool,seed:u64,mut safe:impl FnMut([f64;3])->bool)->[f64;3]{
+ let fixed=[f64::from(arena[0])+8.5,128.,f64::from(arena[1])+26.5];
+ if !enabled||!ready{return fixed}
+ bowels_entry_candidates(arena,seed).into_iter().find(|&p|safe(p)).unwrap_or(fixed)
+}
+#[cfg(test)]
+mod bowels_entry_switch_tests{
+ use super::*;
+ #[test]fn disabled_ordinary_timer_pauses_and_never_closes_active_or_forced_final(){
+  let (mut open,mut elapsed,mut need)=(false,0,0);
+  bowels_hole_step(7,false,false,true,6,0,&mut open,&mut elapsed,&mut need);
+  assert_eq!((open,elapsed,need),(false,0,0));
+  bowels_hole_step(7,false,true,true,6,0,&mut open,&mut elapsed,&mut need);
+  assert_eq!((open,elapsed,need),(false,1,7200));
+  for _ in 0..100{bowels_hole_step(7,false,false,true,30,99,&mut open,&mut elapsed,&mut need);}
+  assert_eq!((open,elapsed,need),(false,1,7200));
+  bowels_hole_step(7,false,true,false,30,99,&mut open,&mut elapsed,&mut need);
+  assert_eq!((open,elapsed,need),(false,2,7200));
+  bowels_hole_step(7,true,false,false,6,0,&mut open,&mut elapsed,&mut need);
+  assert_eq!((open,elapsed,need),(true,2,7200));
+  bowels_hole_step(7,false,false,true,6,0,&mut open,&mut elapsed,&mut need);
+  assert_eq!((open,elapsed,need),(true,2,7200));
+ }
+ #[test]fn bounded_random_entry_falls_back_on_unknown_unsafe_or_disabled(){
+  let arena=[256,512];let fixed=[264.5,128.,538.5];
+  for seed in 0..72{
+   let v=bowels_entry_candidates(arena,seed);
+   assert_eq!(v.len(),16);
+   for (i,p) in v.iter().enumerate(){
+    assert_eq!(arena_at(*p),arena);assert_ne!(*p,fixed);
+    assert!(!v[..i].contains(p));assert_eq!(p[1],128.);
+   }
+   assert_eq!(select_bowels_entry(arena,true,true,seed,|p|p==v[4]),v[4]);
+  }
+  assert_ne!(bowels_entry_candidates(arena,0)[0],bowels_entry_candidates(arena,1)[0]);
+  assert_eq!(select_bowels_entry(arena,false,true,0,|_|panic!("disabled must not probe")),fixed);
+  assert_eq!(select_bowels_entry(arena,true,false,0,|_|panic!("unready must not probe")),fixed);
+  let mut checks=0;assert_eq!(select_bowels_entry(arena,true,true,0,|_|{checks+=1;false}),fixed);assert_eq!(checks,16);
+  assert!(bowels_entry_candidates([1,0],0).is_empty());
+  assert!(bowels_entry_candidates([-256,512],0).is_empty());
+  assert_eq!(bowels_entry_candidates([262144,262144],0).len(),16);
  }
 }

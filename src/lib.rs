@@ -6119,7 +6119,7 @@ impl Hooks for WitherStormMod {
         match sub {
             "config" => {
                 let r=server_config::current();
-                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | convertFallingBlocks = {} | flamingSkullSpeedModifier = {} | minimumRoarInterval = {} | maximumRoarInterval = {} | blockClusterPullSpeedModifier = {} | canClustersSpiralCounterClockwise = {} | canSummonSymbiont = {} | witherSicknessEnabled = {} | tractorBeamClusterPickUp = {} | tractorBeamClusterSpeedModifier = {} | boatingForTooLongDistractions = {} | boatingForTooLongSeconds = {} | tillShouldShowHole = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,r.convert_falling_blocks,r.flaming_skull_speed_modifier,r.min_roar_seconds,r.max_roar_seconds,r.block_cluster_pull_speed_modifier,r.can_clusters_spiral_counter_clockwise,r.can_summon_symbiont,r.wither_sickness_enabled,r.tractor_beam_cluster_pick_up,r.tractor_beam_cluster_speed_modifier,r.boating_for_too_long_distractions,r.boating_for_too_long_seconds,r.till_should_show_hole,server_config::FILE)));
+                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | convertFallingBlocks = {} | flamingSkullSpeedModifier = {} | minimumRoarInterval = {} | maximumRoarInterval = {} | blockClusterPullSpeedModifier = {} | canClustersSpiralCounterClockwise = {} | canSummonSymbiont = {} | witherSicknessEnabled = {} | tractorBeamClusterPickUp = {} | tractorBeamClusterSpeedModifier = {} | boatingForTooLongDistractions = {} | boatingForTooLongSeconds = {} | tillShouldShowHole = {} | shouldShowHole = {} | randomBowelsEntrance = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,r.convert_falling_blocks,r.flaming_skull_speed_modifier,r.min_roar_seconds,r.max_roar_seconds,r.block_cluster_pull_speed_modifier,r.can_clusters_spiral_counter_clockwise,r.can_summon_symbiont,r.wither_sickness_enabled,r.tractor_beam_cluster_pick_up,r.tractor_beam_cluster_speed_modifier,r.boating_for_too_long_distractions,r.boating_for_too_long_seconds,r.till_should_show_hole,r.should_show_hole,r.random_bowels_entrance,server_config::FILE)));
             }
             "symbiont" => {
                 let mut done = false;
@@ -7277,16 +7277,17 @@ impl Hooks for WitherStormMod {
                     let hole_ready = if stage >= 15 && !lock(&STORMS).get(&id).map(|s| s.dying).unwrap_or(true) {
                         // Inventory is read only for the exact actual chosen ultimate
                         // target, and only while the timer has not already begun.
-                        let needs_tool=age%10==0&&lock(&STORMS).get(&id).is_some_and(|s|!s.hole_open&&s.hole_need==0&&!s.final_torn&&stage<16);
+                        let hole_rules=server_config::current();
+                        let needs_tool=hole_rules.should_show_hole&&age%10==0&&lock(&STORMS).get(&id).is_some_and(|s|!s.hole_open&&s.hole_need==0&&!s.final_torn&&stage<16);
                         let tool_present=needs_tool&&logic::ultimate_tool_present(chosen,|pid|{
                             pursuit_players.iter().find(|p|p.entity().id()==pid)
                                 .is_some_and(|p|has_command_block_tool_in_inventory(host,std::slice::from_ref(p)))
                         });
-                        let hole_minutes=server_config::current().till_should_show_hole;
+                        let hole_minutes=hole_rules.till_should_show_hole;
                         let mut map = lock(&STORMS);
                         if let Some(st) = map.get_mut(&id) {
                             let seed=rnd64(st.age.wrapping_mul(13)^id as u64);
-                            logic::bowels_hole_step(phase_now,st.final_torn||stage>=16,tool_present,hole_minutes,seed,
+                            logic::bowels_hole_step(phase_now,st.final_torn||stage>=16,hole_rules.should_show_hole,tool_present,hole_minutes,seed,
                                 &mut st.hole_open,&mut st.hole_timer,&mut st.hole_need);
                             st.hole_open
                         } else { false }
@@ -8812,6 +8813,34 @@ fn bowels_opening(host:&mut dyn ServerHost,id:u32)->Option<([f64;3],u128,String)
     let anchor=head_anchors(pos,yaw,stage).into_iter().next()?;
     Some((anchor,e.uuid(host)?,e.level(host)?.dimension_id().to_string()))
 }
+// Check real, already-loaded floor and clear body volume, including fluids,
+// before choosing a randomized entrance. No changes to terrain/arena claims.
+fn bowels_entry_safe(host:&dyn ServerHost,level:LevelRef,p:[f64;3],occupied:&[[f64;3]])->bool{
+    let feet=p.map(|v|v.floor() as i32);
+    let floor=[feet[0],feet[1]-1,feet[2]];
+    let head=[feet[0],feet[1]+1,feet[2]];
+    if ![floor,feet,head].into_iter().all(|q|level.is_loaded(host,q)){return false}
+    if level.block_face_sturdy(host,floor,BlockFace::Up,SupportType::Full)!=Some(true){return false}
+    if ![feet,head].into_iter().all(|q|level.fluid_state(host,q).is_some_and(|f|f.is_empty())){return false}
+    if level.has_collisions(host,[p[0]-0.31,p[1]+0.01,p[2]-0.31,p[0]+0.31,p[1]+1.82,p[2]+0.31])!=Some(false){return false}
+    !occupied.iter().any(|q|(q[1]-p[1]).abs()<2.&&logic::in_range([p[0],q[1],p[2]],*q,1.25))
+}
+fn bowels_entry_destination(host:&mut dyn ServerHost,player:PlayerRef,source:LevelRef,point:&BowelsReturn)->[f64;3]{
+    let enabled=server_config::current().random_bowels_entrance;
+    if !enabled{return arena_pos(BOWELS_SPAWN,point.arena)}
+    let Some(bl)=host.level(BOWELS_DIM)else{return arena_pos(BOWELS_SPAWN,point.arena)};
+    // Do not scatter a first entrant into unfinished, unloaded terrain.
+    let markers=[arena_block(BOWELS_DONE_MARKER,point.arena),arena_block(PODIUM_DONE_MARKER,point.arena)];
+    let ready=markers.into_iter().all(|q|bl.is_loaded(host,q)&&bowels_marker(host,bl,q));
+    if !ready{return arena_pos(BOWELS_SPAWN,point.arena)}
+    let occupied:Vec<_>=bl.online_players(host).unwrap_or_default().iter()
+        .filter_map(|p|p.entity().position(host)).collect();
+    let u=player.uuid();
+    let owner=point.owner.unwrap_or_default();
+    let time=source.game_time(host).unwrap_or_default() as u64;
+    let seed=rnd64(time^(u as u64)^((u>>64)as u64).rotate_left(13)^(owner as u64).rotate_left(23)^((owner>>64)as u64));
+    logic::select_bowels_entry(point.arena,enabled,ready,seed,|p|bowels_entry_safe(host,bl,p,&occupied))
+}
 fn bowels_enter(host:&mut dyn ServerHost,player:PlayerRef,level:LevelRef,mut point:BowelsReturn)->bool{
     let ent=player.entity();
     if !sym_player_eligible(host,player,level)||saved_bowels_return(host,player).is_some(){return false}
@@ -8836,7 +8865,8 @@ fn bowels_enter(host:&mut dyn ServerHost,player:PlayerRef,level:LevelRef,mut poi
     }
     if !save_bowels_return(host,player,Some(&point)){return false}
     if let (Some(uuid),Some(c))=(point.owner,point.owner_chunk){bowels_hold(host,uuid,&point.dim,c);}
-    if ent.teleport_to_level(host,BOWELS_DIM,arena_pos(BOWELS_SPAWN,point.arena),None){
+    let destination=bowels_entry_destination(host,player,level,&point);
+    if ent.teleport_to_level(host,BOWELS_DIM,destination,None){
         let _=ent.set_velocity(host,[0.;3]);let _=ent.reset_fall_distance(host);
         lock(&BOWELS_RETURN).insert(ent.id(),(point.clone(),0));
         play_sound(host,level,"wither_storm:bowels_transport",point.pos,3.0,0.9);
@@ -10770,5 +10800,26 @@ mod bowels_checkpoint_tests{
     for bad in ["ws_hole_0_40800_40799","ws_hole_1_40799_40800","ws_hole_2_0_0","ws_hole_0_1_0","ws_hole_0_invalid_0"]{
         assert_eq!(read_hole(&[bad.into()]),(false,0,0));
     }
+ }
+}
+
+#[cfg(test)]
+mod bowels_entry_geometry_tests{
+ use super::*;
+ #[test]fn random_candidates_stay_on_real_plan_floor_and_avoid_future_geometry(){
+  for arena in [[0,0],[256,512],[262144,262144]]{
+   for layout in [1,2,3]{
+    let plan=build_bowels_plan(arena,layout);
+    assert_eq!(logic::bowels_entry_candidates(arena,0).len(),16);
+    let blocks:std::collections::HashSet<_>=plan.blocks.iter().map(|(p,_)|*p).collect();
+    for seed in 0..72{
+     for p in logic::bowels_entry_candidates(arena,seed){
+      let b=p.map(|v|v.floor()as i32);
+      assert!(blocks.contains(&[b[0],127,b[2]]),"{arena:?} {layout} {p:?}");
+      assert!(!blocks.contains(&b)&&!blocks.contains(&[b[0],129,b[2]]),"{arena:?} {layout} {p:?}");
+     }
+    }
+   }
+  }
  }
 }
