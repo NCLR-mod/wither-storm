@@ -4,10 +4,10 @@ use mod_api::*;
 use std::sync::Mutex;
 const ID:&str="wither_storm";
 pub const FILE:&str="wither_storm-server.toml";
-const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n# Carrying a storm amulet overrides ordinary movement targeting.\namuletOverride = true\n# Permit attacking the Wither Storm heads.\ncanAttackHeads = true\n# Convert ordinary falling blocks caught in a real tractor beam to clusters (off by default, as in original 3.5).\nconvertFallingBlocks = false\n# Original CWSM flaming skull initial speed multiplier (0.5 to 8.0).\nflamingSkullSpeedModifier = 1.0\n# Per-head flaming-skull roar interval in seconds (1 to 100; minimum <= maximum).\nminimumRoarInterval = 20\nmaximumRoarInterval = 50\n# Block cluster motion multiplier (0.1 to 10.0).\nblockClusterPullSpeedModifier = 1.0\n# Allow individual ground clusters to spiral counterclockwise (legacy port default off).\ncanClustersSpiralCounterClockwise = false\n# Permit regular storm summoned Symbionts; does not disable required bowels boss.\ncanSummonSymbiont = true\n# Permit new Wither Sickness acquisition. Existing infections are not cured.\nwitherSicknessEnabled = true\n";
+const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n# Carrying a storm amulet overrides ordinary movement targeting.\namuletOverride = true\n# Permit attacking the Wither Storm heads.\ncanAttackHeads = true\n# Convert ordinary falling blocks caught in a real tractor beam to clusters (off by default, as in original 3.5).\nconvertFallingBlocks = false\n# Original CWSM flaming skull initial speed multiplier (0.5 to 8.0).\nflamingSkullSpeedModifier = 1.0\n# Per-head flaming-skull roar interval in seconds (1 to 100; minimum <= maximum).\nminimumRoarInterval = 20\nmaximumRoarInterval = 50\n# Block cluster motion multiplier (0.1 to 10.0).\nblockClusterPullSpeedModifier = 1.0\n# Allow individual ground clusters to spiral counterclockwise (legacy port default off).\ncanClustersSpiralCounterClockwise = false\n# Permit regular storm summoned Symbionts; does not disable required bowels boss.\ncanSummonSymbiont = true\n# Permit new Wither Sickness acquisition. Existing infections are not cured.\nwitherSicknessEnabled = true\n# Enable new beam block-cluster pickup (ground cluster sources unaffected).\ntractorBeamClusterPickUp = true\n# Additional beam cluster speed multiplier (combined motion capped 0.1 to 10).\ntractorBeamClusterSpeedModifier = 1.0\n";
 #[derive(Clone,Copy,Debug,PartialEq)]
-pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool,pub amulet_override:bool,pub can_attack_heads:bool,pub convert_falling_blocks:bool,pub flaming_skull_speed_modifier:f32,pub min_roar_seconds:u8,pub max_roar_seconds:u8,pub block_cluster_pull_speed_modifier:f64,pub can_clusters_spiral_counter_clockwise:bool,pub can_summon_symbiont:bool,pub wither_sickness_enabled:bool}
-const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true,amulet_override:true,can_attack_heads:true,convert_falling_blocks:false,flaming_skull_speed_modifier:1.0,min_roar_seconds:20,max_roar_seconds:50,block_cluster_pull_speed_modifier:1.0,can_clusters_spiral_counter_clockwise:false,can_summon_symbiont:true,wither_sickness_enabled:true};
+pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool,pub amulet_override:bool,pub can_attack_heads:bool,pub convert_falling_blocks:bool,pub flaming_skull_speed_modifier:f32,pub min_roar_seconds:u8,pub max_roar_seconds:u8,pub block_cluster_pull_speed_modifier:f64,pub can_clusters_spiral_counter_clockwise:bool,pub can_summon_symbiont:bool,pub wither_sickness_enabled:bool,pub tractor_beam_cluster_pick_up:bool,pub tractor_beam_cluster_speed_modifier:f64}
+const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true,amulet_override:true,can_attack_heads:true,convert_falling_blocks:false,flaming_skull_speed_modifier:1.0,min_roar_seconds:20,max_roar_seconds:50,block_cluster_pull_speed_modifier:1.0,can_clusters_spiral_counter_clockwise:false,can_summon_symbiont:true,wither_sickness_enabled:true,tractor_beam_cluster_pick_up:true,tractor_beam_cluster_speed_modifier:1.0};
 // Read or replace the complete validated settings as one snapshot. The old
 // bit-packed atomic cannot store both full-precision multipliers.
 static RULES:Mutex<Rules>=Mutex::new(DEFAULT);
@@ -17,6 +17,13 @@ pub fn cluster_speed(r:Rules)->f64{
  let n=r.block_cluster_pull_speed_modifier;
  if n.is_finite()&&(0.1..=10.0).contains(&n){n}else{1.0}
 }
+pub fn beam_cluster_speed(r:Rules,head:bool)->f64{
+ let base=cluster_speed(r);if !head{return base}
+ let m=r.tractor_beam_cluster_speed_modifier;
+ let m=if m.is_finite()&&(0.1..=10.).contains(&m){m}else{1.};
+ (base*m).clamp(0.1,10.)
+}
+pub fn falling_cluster_enabled(r:Rules)->bool{r.tractor_beam_cluster_pick_up&&r.convert_falling_blocks}
 pub fn reverse_cluster(r:Rules,carrier_uuid:u128,head:bool)->bool{
  !head&&r.can_clusters_spiral_counter_clockwise&&super::rnd64(carrier_uuid as u64^((carrier_uuid>>64) as u64))&1!=0
 }
@@ -53,14 +60,14 @@ fn parse(text:&str)->Option<Rules>{
  for raw in text.trim_start_matches('\u{feff}').lines(){
   let line=raw.split('#').next()?.trim();if line.is_empty(){continue}
   let (key,value)=line.split_once('=')?;
-  if matches!(key.trim(),"flamingSkullSpeedModifier"|"blockClusterPullSpeedModifier"){
-   let cluster=key.trim()=="blockClusterPullSpeedModifier";let bit=if cluster{512}else{64};
+  if matches!(key.trim(),"flamingSkullSpeedModifier"|"blockClusterPullSpeedModifier"|"tractorBeamClusterSpeedModifier"){
+   let cluster=key.trim()=="blockClusterPullSpeedModifier";let beam=key.trim()=="tractorBeamClusterSpeedModifier";let bit=if beam{16384}else if cluster{512}else{64};
    if seen&bit!=0{return None}
    let raw=value.trim();
    // Reject nonnumeric TOML values, NaN/inf, and out-of-range numbers.
    if raw.is_empty()||!raw.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'.'|b'+'|b'-'|b'e'|b'E')){return None}
    let speed=raw.parse::<f64>().ok()?;
-   if cluster{if !(0.1..=10.0).contains(&speed){return None}r.block_cluster_pull_speed_modifier=speed;}else{if !(0.5..=8.0).contains(&speed){return None}r.flaming_skull_speed_modifier=speed as f32;}
+   if beam{if !(0.1..=10.0).contains(&speed){return None}r.tractor_beam_cluster_speed_modifier=speed;}else if cluster{if !(0.1..=10.0).contains(&speed){return None}r.block_cluster_pull_speed_modifier=speed;}else{if !(0.5..=8.0).contains(&speed){return None}r.flaming_skull_speed_modifier=speed as f32;}
    seen|=bit;continue
   }
   if matches!(key.trim(),"minimumRoarInterval"|"maximumRoarInterval"){
@@ -72,7 +79,7 @@ fn parse(text:&str)->Option<Rules>{
    seen|=bit;continue
   }
   let v=match value.trim(){"true"=>true,"false"=>false,_=>return None};
-  let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},"tractorBeamsRemoveFluids"=>{r.tractor_beams_remove_fluids=v;4},"amuletOverride"=>{r.amulet_override=v;8},"canAttackHeads"=>{r.can_attack_heads=v;16},"convertFallingBlocks"=>{r.convert_falling_blocks=v;32},"canClustersSpiralCounterClockwise"=>{r.can_clusters_spiral_counter_clockwise=v;1024},"canSummonSymbiont"=>{r.can_summon_symbiont=v;2048},"witherSicknessEnabled"=>{r.wither_sickness_enabled=v;4096},_=>return None};
+  let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},"tractorBeamsRemoveFluids"=>{r.tractor_beams_remove_fluids=v;4},"amuletOverride"=>{r.amulet_override=v;8},"canAttackHeads"=>{r.can_attack_heads=v;16},"convertFallingBlocks"=>{r.convert_falling_blocks=v;32},"canClustersSpiralCounterClockwise"=>{r.can_clusters_spiral_counter_clockwise=v;1024},"canSummonSymbiont"=>{r.can_summon_symbiont=v;2048},"witherSicknessEnabled"=>{r.wither_sickness_enabled=v;4096},"tractorBeamClusterPickUp"=>{r.tractor_beam_cluster_pick_up=v;8192},_=>return None};
   if seen&bit!=0{return None}seen|=bit;
  }
  (r.min_roar_seconds<=r.max_roar_seconds).then_some(r)
@@ -87,6 +94,7 @@ fn apply(c:&ConfigFile,event:Event){
  if c.mod_id!=ID||c.kind!=ConfigKind::Server||c.file!=FILE{return}
  let rules=next(current(),&c.mod_id,c.kind,&c.file,&c.text,event);
  replace(rules);
+ if !rules.tractor_beam_cluster_pick_up||matches!(event,Event::Unload|Event::Load){super::cancel_beam_cluster_jobs();}
  if !rules.wither_sickness_enabled||matches!(event,Event::Unload|Event::Load){
   super::tractor_sickness::reset();
   super::sickened::invalidate_pending_acquisition();
@@ -256,5 +264,28 @@ mod sickness_rules_tests{
   }
   assert_eq!(next(off,ID,ConfigKind::Server,FILE,"witherSicknessEnabled=true",Event::Reload),DEFAULT);
   assert_eq!(next(off,ID,ConfigKind::Server,FILE,"",Event::Unload),DEFAULT);
+ }
+}
+
+#[cfg(test)]
+mod beam_cluster_rules_tests{
+ use super::*;
+ #[test]fn beam_config_preserves_existing_defaults(){
+  assert_eq!(parse(DEFAULT_TEXT),Some(DEFAULT));
+  let old=parse("blockClusterPullSpeedModifier=3").unwrap();
+  assert_eq!(beam_cluster_speed(old,true),3.);
+  assert_eq!(beam_cluster_speed(old,false),3.);
+  let r=parse("blockClusterPullSpeedModifier=2\ntractorBeamClusterSpeedModifier=3\ntractorBeamClusterPickUp=false\nconvertFallingBlocks=true").unwrap();
+  assert_eq!(beam_cluster_speed(r,true),6.);assert_eq!(beam_cluster_speed(r,false),2.);
+  assert!(!falling_cluster_enabled(r));assert!(falling_cluster_enabled(Rules{tractor_beam_cluster_pick_up:true,..r}));
+  assert!(!next(DEFAULT,ID,ConfigKind::Server,FILE,"tractorBeamClusterPickUp=false",Event::Reload).tractor_beam_cluster_pick_up);
+ }
+ #[test]fn beam_config_strict_bounds_and_combined_cap(){
+  for bad in ["tractorBeamClusterSpeedModifier=0.09","tractorBeamClusterSpeedModifier=10.1","tractorBeamClusterSpeedModifier=NaN","tractorBeamClusterPickUp=1","tractorBeamClusterPickUp=true\ntractorBeamClusterPickUp=false","tractorBeamClusterSpeedModifier=1\ntractorBeamClusterSpeedModifier=2"]{assert!(parse(bad).is_none(),"{bad}")}
+  for (v,expected) in [(0.1,0.1),(10.,10.)]{let r=Rules{block_cluster_pull_speed_modifier:v,tractor_beam_cluster_speed_modifier:v,..DEFAULT};assert_eq!(beam_cluster_speed(r,true),expected);}
+  let r=Rules{tractor_beam_cluster_speed_modifier:f64::NAN,..DEFAULT};assert_eq!(beam_cluster_speed(r,true),1.);
+  let r=Rules{tractor_beam_cluster_speed_modifier:2.,..DEFAULT};
+  let (delta,_)=super::super::logic::ClusterMotion::new().pull_with([0.;3],[0.,0.,100.],true,1,beam_cluster_speed(r,true),false).unwrap();
+  assert_eq!(delta,[0.,0.,0.625]);
  }
 }

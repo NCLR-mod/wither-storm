@@ -2640,6 +2640,27 @@ struct BlockJob {
 
 static BLOCK_JOBS: Mutex<Vec<BlockJob>> = Mutex::new(Vec::new());
 
+fn stop_unstarted_beam_cells(job:&mut BlockJob){
+    // Already removed cells must still finish normal display/accounting.
+    if job.is_beam {job.candidates.truncate(job.idx);}
+}
+fn cancel_beam_cluster_jobs(){
+    let mut jobs=lock(&BLOCK_JOBS);
+    for job in jobs.iter_mut(){stop_unstarted_beam_cells(job);}
+    jobs.retain(|job|!job.is_beam||job.removed>0);
+}
+#[cfg(test)]
+#[test]
+fn cancelled_beam_job_preserves_removed_cells_and_leaves_ground_job(){
+    let mut job=BlockJob{id:1,center:[0.;3],sample_name:"minecraft:stone".into(),head:0,candidates:vec![[0,0,0],[1,0,0],[2,0,0]],idx:1,removed:1,first_name:Some("minecraft:stone".into()),first_state:None,first_pos:[0;3],samples:vec![],voxels:vec![],is_beam:true};
+    let mut ground=job.clone();ground.is_beam=false;ground.head=-1;
+    stop_unstarted_beam_cells(&mut job); stop_unstarted_beam_cells(&mut ground);
+    assert_eq!((job.idx,job.candidates.len(),job.removed),(1,1,1));assert_eq!(ground.candidates.len(),3);
+    assert_eq!(job.first_name.as_deref(),Some("minecraft:stone"));
+    let mut untouched=ground;untouched.is_beam=true;untouched.idx=0;untouched.removed=0;
+    stop_unstarted_beam_cells(&mut untouched);assert!(untouched.candidates.is_empty());
+}
+
 fn sphere_positions(center: [i32; 3], radius: f64, include_center: bool) -> Vec<[i32; 3]> {
     let r = radius.max(0.0);
     let rr = r.ceil() as i32;
@@ -2727,6 +2748,7 @@ fn tick_block_jobs(host: &mut dyn ServerHost, level: LevelRef, id: u32, _age: u6
             jobs.retain(|j| lock(&STORMS).contains_key(&j.id));
             let Some(job_index) = jobs.iter().position(|j| j.id == id) else { break; };
             let job = &mut jobs[job_index];
+            if !server_config::current().tractor_beam_cluster_pick_up{stop_unstarted_beam_cells(job);}
             while job.idx < job.candidates.len() && budget > 0 {
                 budget -= 1;
                 let bp = job.candidates[job.idx];
@@ -2811,7 +2833,7 @@ fn tick_clusters(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], id: 
     let anchors=if stage>=4{head_anchors(pos,body_yaw,stage)}else{Vec::new()};
     let owner_uuid=host.entity(id).and_then(|e|e.uuid(host));
     let bounds=level.height(host);
-    let rules=server_config::current();let speed=server_config::cluster_speed(rules);
+    let rules=server_config::current();
     let entries:Vec<_>=lock(&CLUSTERS).iter().filter(|(_,c)|c.owner==id&&c.motion.pulling()).map(|(&cid,&c)|(cid,c)).collect();
     for (cid,mut cluster) in entries{
         if owner_uuid!=Some(cluster.owner_uuid){let _=retire_cluster(host,cid,cluster);continue}
@@ -2821,6 +2843,7 @@ fn tick_clusters(host: &mut dyn ServerHost, level: LevelRef, pos: [f64; 3], id: 
             let _=retire_cluster(host,cid,cluster);continue
         }
         let head=cluster.head;
+        let speed=server_config::beam_cluster_speed(rules,head>=0);
         let dl_abs=logic::distance_sq(absorption,ep).sqrt();
         let target=if head>=0{anchors.get(head as usize).copied()}else{None};
         let dl_head=target.map(|p|logic::distance_sq(p,ep).sqrt()).unwrap_or(f64::MAX);
@@ -2889,6 +2912,7 @@ fn beam_pickup_original(
     injury: [u16; 3],
     dying: bool,
 ) -> u64 {
+    if !server_config::current().tractor_beam_cluster_pick_up{return 0}
     let phase = STAGE_PHASE[stage.min(16) as usize];
     let cds = {
         let mut map = lock(&STORMS);
@@ -6095,7 +6119,7 @@ impl Hooks for WitherStormMod {
         match sub {
             "config" => {
                 let r=server_config::current();
-                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | convertFallingBlocks = {} | flamingSkullSpeedModifier = {} | minimumRoarInterval = {} | maximumRoarInterval = {} | blockClusterPullSpeedModifier = {} | canClustersSpiralCounterClockwise = {} | canSummonSymbiont = {} | witherSicknessEnabled = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,r.convert_falling_blocks,r.flaming_skull_speed_modifier,r.min_roar_seconds,r.max_roar_seconds,r.block_cluster_pull_speed_modifier,r.can_clusters_spiral_counter_clockwise,r.can_summon_symbiont,r.wither_sickness_enabled,server_config::FILE)));
+                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | convertFallingBlocks = {} | flamingSkullSpeedModifier = {} | minimumRoarInterval = {} | maximumRoarInterval = {} | blockClusterPullSpeedModifier = {} | canClustersSpiralCounterClockwise = {} | canSummonSymbiont = {} | witherSicknessEnabled = {} | tractorBeamClusterPickUp = {} | tractorBeamClusterSpeedModifier = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,r.convert_falling_blocks,r.flaming_skull_speed_modifier,r.min_roar_seconds,r.max_roar_seconds,r.block_cluster_pull_speed_modifier,r.can_clusters_spiral_counter_clockwise,r.can_summon_symbiont,r.wither_sickness_enabled,r.tractor_beam_cluster_pick_up,r.tractor_beam_cluster_speed_modifier,server_config::FILE)));
             }
             "symbiont" => {
                 let mut done = false;
@@ -8113,7 +8137,7 @@ fn pull_entities_original(
         // Only a visible currently-scanned beam may absorb an existing block;
         // the broad search radius alone never deletes one.
         if kind=="minecraft:falling_block" {
-            if server_config::current().convert_falling_blocks {
+            if server_config::falling_cluster_enabled(server_config::current()) {
                 let ep=[op[0],op[1]+0.5,op[2]];
                 if let Some((slot,a,_))=inside_beam(ep) {
                     if level.clip(host,a,ep,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border)
@@ -10259,7 +10283,7 @@ fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef
         let pp = [pos[0],pos[1]+0.5,pos[2]];
         if !logic::tractor_contains_with_length(beam,pp,scale,FRAGMENT_BEAM_LEN){continue}
         if e.kind(host).is_some_and(|k|k.id(host)=="minecraft:falling_block") {
-            if server_config::current().convert_falling_blocks
+            if server_config::falling_cluster_enabled(server_config::current())
                 && level.clip(host,anchor,pp,ClipBlock::Collider,ClipFluid::None).is_some_and(|h|h.miss&&!h.world_border) {
                 let _=falling_cluster::convert(host,level,fragment,e,pos,0,now);
             }
@@ -10286,7 +10310,7 @@ fn fragment_beam(host: &mut dyn ServerHost, level: LevelRef, fragment: EntityRef
         }
     }
     // Small bounded block cluster at the ray impact, independent of the main storm's progression.
-    if now % 20 == 0 && !hit.miss && !hit.world_border && lock(&CLUSTERS).len() < MAX_CLUSTER_DISPLAYS {
+    if server_config::current().tractor_beam_cluster_pick_up && now % 20 == 0 && !hit.miss && !hit.world_border && lock(&CLUSTERS).len() < MAX_CLUSTER_DISPLAYS {
         let bp = preferred_surface_above(host,level,hit.block).unwrap_or(hit.block);
         if bp[1] > -63 && bp[1] < 319 && level.is_loaded(host,bp) && !symbiont_arena::snapshot(host,level).block(bp) {
             if let Some(key) = level.block(host,bp) {

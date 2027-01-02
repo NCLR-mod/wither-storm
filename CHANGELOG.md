@@ -1,3 +1,6 @@
+## 1.64.92-preview
+- Restore tractor beam block-cluster pickup and independent speed settings, preserving ground cluster sources and previously removed terrain.
+
 ## 1.64.91-preview
 - Restore the server witherSicknessEnabled acquisition toggle for proximity, repeated pickups and new sickened kill conversion; preserve existing infections and combat.
 

@@ -78,7 +78,7 @@ fn ordinary_falling_state(n:&Compound)->Option<String>{
 pub(super) fn convert(h:&mut dyn ServerHost,l:LevelRef,owner:EntityRef,source:EntityRef,
  pos:[f64;3],head:i8,now:u64)->bool{
  let room={lock(&CLUSTERS).len()<MAX_CLUSTER_DISPLAYS};
- if !room || !server_config::current().convert_falling_blocks || !matches!(h.transaction_lifecycle(),TransactionLifecycle::None) || !(0..=2).contains(&head)
+ if !room || !server_config::falling_cluster_enabled(server_config::current()) || !matches!(h.transaction_lifecycle(),TransactionLifecycle::None) || !(0..=2).contains(&head)
   || owner.id()==source.id()
   || l.game_rule(h,"minecraft:mob_griefing")!=Ok(Some(GameRuleValue::Bool(true)))
   || !source.kind(h).is_some_and(|k|k.id(h)=="minecraft:falling_block")
