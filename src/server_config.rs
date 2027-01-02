@@ -4,10 +4,10 @@ use mod_api::*;
 use std::sync::Mutex;
 const ID:&str="wither_storm";
 pub const FILE:&str="wither_storm-server.toml";
-const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n# Carrying a storm amulet overrides ordinary movement targeting.\namuletOverride = true\n# Permit attacking the Wither Storm heads.\ncanAttackHeads = true\n# Convert ordinary falling blocks caught in a real tractor beam to clusters (off by default, as in original 3.5).\nconvertFallingBlocks = false\n# Original CWSM flaming skull initial speed multiplier (0.5 to 8.0).\nflamingSkullSpeedModifier = 1.0\n# Per-head flaming-skull roar interval in seconds (1 to 100; minimum <= maximum).\nminimumRoarInterval = 20\nmaximumRoarInterval = 50\n# Block cluster motion multiplier (0.1 to 10.0).\nblockClusterPullSpeedModifier = 1.0\n# Allow individual ground clusters to spiral counterclockwise (legacy port default off).\ncanClustersSpiralCounterClockwise = false\n# Permit regular storm summoned Symbionts; does not disable required bowels boss.\ncanSummonSymbiont = true\n# Permit new Wither Sickness acquisition. Existing infections are not cured.\nwitherSicknessEnabled = true\n# Enable new beam block-cluster pickup (ground cluster sources unaffected).\ntractorBeamClusterPickUp = true\n# Additional beam cluster speed multiplier (combined motion capped 0.1 to 10).\ntractorBeamClusterSpeedModifier = 1.0\n";
+const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n# Carrying a storm amulet overrides ordinary movement targeting.\namuletOverride = true\n# Permit attacking the Wither Storm heads.\ncanAttackHeads = true\n# Convert ordinary falling blocks caught in a real tractor beam to clusters (off by default, as in original 3.5).\nconvertFallingBlocks = false\n# Original CWSM flaming skull initial speed multiplier (0.5 to 8.0).\nflamingSkullSpeedModifier = 1.0\n# Per-head flaming-skull roar interval in seconds (1 to 100; minimum <= maximum).\nminimumRoarInterval = 20\nmaximumRoarInterval = 50\n# Block cluster motion multiplier (0.1 to 10.0).\nblockClusterPullSpeedModifier = 1.0\n# Allow individual ground clusters to spiral counterclockwise (legacy port default off).\ncanClustersSpiralCounterClockwise = false\n# Permit regular storm summoned Symbionts; does not disable required bowels boss.\ncanSummonSymbiont = true\n# Permit new Wither Sickness acquisition. Existing infections are not cured.\nwitherSicknessEnabled = true\n# Enable new beam block-cluster pickup (ground cluster sources unaffected).\ntractorBeamClusterPickUp = true\n# Additional beam cluster speed multiplier (combined motion capped 0.1 to 10).\ntractorBeamClusterSpeedModifier = 1.0\n# Prolonged travel by boat across water can distract the storm.\nboatingForTooLongDistractions = true\n# Continuous boating seconds (30 to 300).\nboatingForTooLongSeconds = 60\n";
 #[derive(Clone,Copy,Debug,PartialEq)]
-pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool,pub amulet_override:bool,pub can_attack_heads:bool,pub convert_falling_blocks:bool,pub flaming_skull_speed_modifier:f32,pub min_roar_seconds:u8,pub max_roar_seconds:u8,pub block_cluster_pull_speed_modifier:f64,pub can_clusters_spiral_counter_clockwise:bool,pub can_summon_symbiont:bool,pub wither_sickness_enabled:bool,pub tractor_beam_cluster_pick_up:bool,pub tractor_beam_cluster_speed_modifier:f64}
-const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true,amulet_override:true,can_attack_heads:true,convert_falling_blocks:false,flaming_skull_speed_modifier:1.0,min_roar_seconds:20,max_roar_seconds:50,block_cluster_pull_speed_modifier:1.0,can_clusters_spiral_counter_clockwise:false,can_summon_symbiont:true,wither_sickness_enabled:true,tractor_beam_cluster_pick_up:true,tractor_beam_cluster_speed_modifier:1.0};
+pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool,pub amulet_override:bool,pub can_attack_heads:bool,pub convert_falling_blocks:bool,pub flaming_skull_speed_modifier:f32,pub min_roar_seconds:u8,pub max_roar_seconds:u8,pub block_cluster_pull_speed_modifier:f64,pub can_clusters_spiral_counter_clockwise:bool,pub can_summon_symbiont:bool,pub wither_sickness_enabled:bool,pub tractor_beam_cluster_pick_up:bool,pub tractor_beam_cluster_speed_modifier:f64,pub boating_for_too_long_distractions:bool,pub boating_for_too_long_seconds:u16}
+const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true,amulet_override:true,can_attack_heads:true,convert_falling_blocks:false,flaming_skull_speed_modifier:1.0,min_roar_seconds:20,max_roar_seconds:50,block_cluster_pull_speed_modifier:1.0,can_clusters_spiral_counter_clockwise:false,can_summon_symbiont:true,wither_sickness_enabled:true,tractor_beam_cluster_pick_up:true,tractor_beam_cluster_speed_modifier:1.0,boating_for_too_long_distractions:true,boating_for_too_long_seconds:60};
 // Read or replace the complete validated settings as one snapshot. The old
 // bit-packed atomic cannot store both full-precision multipliers.
 static RULES:Mutex<Rules>=Mutex::new(DEFAULT);
@@ -56,7 +56,7 @@ fn parse(text:&str)->Option<Rules>{
  // Reject duplicate, malformed and unknown entries rather than partially applying
  // a file or accidentally matching a value inside someone else's section.
  if text.len()>4096{return None}
- let mut r=DEFAULT;let mut seen=0u16;
+ let mut r=DEFAULT;let mut seen=0u32;
  for raw in text.trim_start_matches('\u{feff}').lines(){
   let line=raw.split('#').next()?.trim();if line.is_empty(){continue}
   let (key,value)=line.split_once('=')?;
@@ -78,8 +78,14 @@ fn parse(text:&str)->Option<Rules>{
    if min{r.min_roar_seconds=seconds}else{r.max_roar_seconds=seconds}
    seen|=bit;continue
   }
+  if key.trim()=="boatingForTooLongSeconds"{
+   let bit=65536;if seen&bit!=0{return None}
+   let raw=value.trim();if raw.is_empty()||!raw.bytes().all(|c|c.is_ascii_digit()){return None}
+   let seconds=raw.parse::<u16>().ok()?;if !(30..=300).contains(&seconds){return None}
+   r.boating_for_too_long_seconds=seconds;seen|=bit;continue
+  }
   let v=match value.trim(){"true"=>true,"false"=>false,_=>return None};
-  let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},"tractorBeamsRemoveFluids"=>{r.tractor_beams_remove_fluids=v;4},"amuletOverride"=>{r.amulet_override=v;8},"canAttackHeads"=>{r.can_attack_heads=v;16},"convertFallingBlocks"=>{r.convert_falling_blocks=v;32},"canClustersSpiralCounterClockwise"=>{r.can_clusters_spiral_counter_clockwise=v;1024},"canSummonSymbiont"=>{r.can_summon_symbiont=v;2048},"witherSicknessEnabled"=>{r.wither_sickness_enabled=v;4096},"tractorBeamClusterPickUp"=>{r.tractor_beam_cluster_pick_up=v;8192},_=>return None};
+  let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},"tractorBeamsRemoveFluids"=>{r.tractor_beams_remove_fluids=v;4},"amuletOverride"=>{r.amulet_override=v;8},"canAttackHeads"=>{r.can_attack_heads=v;16},"convertFallingBlocks"=>{r.convert_falling_blocks=v;32},"canClustersSpiralCounterClockwise"=>{r.can_clusters_spiral_counter_clockwise=v;1024},"canSummonSymbiont"=>{r.can_summon_symbiont=v;2048},"witherSicknessEnabled"=>{r.wither_sickness_enabled=v;4096},"tractorBeamClusterPickUp"=>{r.tractor_beam_cluster_pick_up=v;8192},"boatingForTooLongDistractions"=>{r.boating_for_too_long_distractions=v;32768},_=>return None};
   if seen&bit!=0{return None}seen|=bit;
  }
  (r.min_roar_seconds<=r.max_roar_seconds).then_some(r)
@@ -94,6 +100,8 @@ fn apply(c:&ConfigFile,event:Event){
  if c.mod_id!=ID||c.kind!=ConfigKind::Server||c.file!=FILE{return}
  let rules=next(current(),&c.mod_id,c.kind,&c.file,&c.text,event);
  replace(rules);
+ // A configuration lifecycle boundary invalidates continuous travel observations, not a saved distraction.
+ for storm in super::lock(&super::STORMS).values_mut(){storm.chase.reset_boating();}
  if !rules.tractor_beam_cluster_pick_up||matches!(event,Event::Unload|Event::Load){super::cancel_beam_cluster_jobs();}
  if !rules.wither_sickness_enabled||matches!(event,Event::Unload|Event::Load){
   super::tractor_sickness::reset();
@@ -287,5 +295,23 @@ mod beam_cluster_rules_tests{
   let r=Rules{tractor_beam_cluster_speed_modifier:2.,..DEFAULT};
   let (delta,_)=super::super::logic::ClusterMotion::new().pull_with([0.;3],[0.,0.,100.],true,1,beam_cluster_speed(r,true),false).unwrap();
   assert_eq!(delta,[0.,0.,0.625]);
+ }
+}
+
+#[cfg(test)]
+mod boating_tests{
+ use super::*;
+ #[test]fn original_boating_config_defaults_and_strict_bounds(){
+  assert_eq!(parse(DEFAULT_TEXT),Some(DEFAULT));
+  assert!(DEFAULT.boating_for_too_long_distractions);
+  assert_eq!(DEFAULT.boating_for_too_long_seconds,60);
+  assert_eq!(parse("boatingForTooLongSeconds=30").unwrap().boating_for_too_long_seconds,30);
+  assert_eq!(parse("boatingForTooLongSeconds=300").unwrap().boating_for_too_long_seconds,300);
+  let off=parse("boatingForTooLongDistractions=false\nboatingForTooLongSeconds=45").unwrap();
+  assert!(!off.boating_for_too_long_distractions);assert_eq!(off.boating_for_too_long_seconds,45);
+  for bad in ["boatingForTooLongDistractions=1","boatingForTooLongSeconds=29","boatingForTooLongSeconds=301","boatingForTooLongSeconds=30.5","boatingForTooLongSeconds=30\nboatingForTooLongSeconds=60","boatingForTooLongDistractions=true\nboatingForTooLongDistractions=false"]{
+   assert!(parse(bad).is_none(),"{bad}");assert_eq!(next(off,ID,ConfigKind::Server,FILE,bad,Event::Reload),off);
+  }
+  assert_eq!(next(off,ID,ConfigKind::Server,FILE,"",Event::Unload),DEFAULT);
  }
 }

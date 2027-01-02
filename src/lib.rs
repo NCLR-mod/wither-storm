@@ -6119,7 +6119,7 @@ impl Hooks for WitherStormMod {
         match sub {
             "config" => {
                 let r=server_config::current();
-                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | convertFallingBlocks = {} | flamingSkullSpeedModifier = {} | minimumRoarInterval = {} | maximumRoarInterval = {} | blockClusterPullSpeedModifier = {} | canClustersSpiralCounterClockwise = {} | canSummonSymbiont = {} | witherSicknessEnabled = {} | tractorBeamClusterPickUp = {} | tractorBeamClusterSpeedModifier = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,r.convert_falling_blocks,r.flaming_skull_speed_modifier,r.min_roar_seconds,r.max_roar_seconds,r.block_cluster_pull_speed_modifier,r.can_clusters_spiral_counter_clockwise,r.can_summon_symbiont,r.wither_sickness_enabled,r.tractor_beam_cluster_pick_up,r.tractor_beam_cluster_speed_modifier,server_config::FILE)));
+                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | convertFallingBlocks = {} | flamingSkullSpeedModifier = {} | minimumRoarInterval = {} | maximumRoarInterval = {} | blockClusterPullSpeedModifier = {} | canClustersSpiralCounterClockwise = {} | canSummonSymbiont = {} | witherSicknessEnabled = {} | tractorBeamClusterPickUp = {} | tractorBeamClusterSpeedModifier = {} | boatingForTooLongDistractions = {} | boatingForTooLongSeconds = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,r.convert_falling_blocks,r.flaming_skull_speed_modifier,r.min_roar_seconds,r.max_roar_seconds,r.block_cluster_pull_speed_modifier,r.can_clusters_spiral_counter_clockwise,r.can_summon_symbiont,r.wither_sickness_enabled,r.tractor_beam_cluster_pick_up,r.tractor_beam_cluster_speed_modifier,r.boating_for_too_long_distractions,r.boating_for_too_long_seconds,server_config::FILE)));
             }
             "symbiont" => {
                 let mut done = false;
@@ -7340,13 +7340,17 @@ impl Hooks for WitherStormMod {
                         let chunk=logic::chunk_for_position(p.pos)?;
                         Some((uuid,chunk,logic::hypot2(p.pos[0]-pos[0],p.pos[2]-pos[2])))
                     });
+                    let boat_rules=server_config::current();
+                    let observed_boat=if !resummon_grace&&phase_now>=4&&boat_rules.boating_for_too_long_distractions&&chase_target.is_some(){
+                        chosen.and_then(|p|host.entity(p.id)).and_then(|e|chase::observed_boat(host,e))
+                    }else{None};
                     let (chasing,checkpoint)={
                         let mut m=lock(&STORMS);
                         let Some(st)=m.get_mut(&id) else{continue};
                         let transition=if resummon_grace{false}else{st.chase.step(phase_now,chase_target,now)};
-                        let active=!resummon_grace&&chase_target.is_some()&&st.chase.active();
-                        let checkpoint=transition||(!resummon_grace&&phase_now>=4&&chase_target.is_some()&&age%100==0);
-                        (active,checkpoint.then_some(st.chase))
+                        let boat_transition=st.chase.step_boating(phase_now,chase_target,observed_boat,now,boat_rules);
+                        let checkpoint=transition||boat_transition||(!resummon_grace&&phase_now>=4&&chase_target.is_some()&&age%100==0);
+                        (!resummon_grace&&chase_target.is_some()&&st.chase.active(),checkpoint.then_some(st.chase))
                     };
                     if let Some(saved)=checkpoint{chase::save(host,ent,saved);}
                     // Preserve the true ultimate target for chase bookkeeping

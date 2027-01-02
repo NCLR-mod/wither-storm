@@ -56,6 +56,9 @@ pub struct Chase {
     waypoint: Option<[i32; 2]>,
     attempts: u8,
     decay: u32,
+    // Only continuous loaded observations count. Never resurrect a stale
+    // vehicle or partially elapsed timer from a saved entity attachment.
+    boating: Option<(u8,u128,u128,u64,u32)>,
 }
 impl Chase {
     pub const fn new(phase: u8) -> Self {
@@ -71,6 +74,7 @@ impl Chase {
             waypoint: None,
             attempts: 0,
             decay: 0,
+            boating: None,
         }
     }
     pub fn active(self) -> bool {
@@ -99,6 +103,38 @@ impl Chase {
             return false;
         }
         self.waypoint = Some(p);
+        true
+    }
+    pub fn reset_boating(&mut self) { self.boating=None; }
+    /// Observe the real ultimate target after ordinary chase processing.
+    /// Existing protection is never restarted. Only the resulting protection
+    /// transition is durable; the continuous motion observation is transient.
+    pub fn step_boating(&mut self, phase:u8, target:Option<(u128,[i32;2],f64)>,
+        vehicle:Option<u128>, now:u64, rules:server_config::Rules) -> bool {
+        let valid=target.filter(|(uuid,chunk,d)|*uuid!=0&&self.target==Some(*uuid)
+            &&logic::valid_chunk(*chunk)&&d.is_finite()&&*d>=0.&&*d<=logic::FLIGHT_TRACK_RANGE);
+        let (Some((uuid,chunk,distance)),Some(boat))=(valid,vehicle.filter(|id|*id!=0)) else{
+            self.reset_boating();return false
+        };
+        if !rules.boating_for_too_long_distractions||phase<4||self.phase!=phase
+            ||self.protection()!=Protection::None
+            ||!(30..=300).contains(&rules.boating_for_too_long_seconds){
+            self.reset_boating();return false
+        }
+        let ticks=match self.boating {
+            Some((p,u,b,last,t)) if p==phase&&u==uuid&&b==boat&&last.checked_add(1)==Some(now)=>t+1,
+            Some((p,u,b,last,t)) if p==phase&&u==uuid&&b==boat&&last==now=>t,
+            _=>1,
+        };
+        self.boating=Some((phase,uuid,boat,now,ticks));
+        if ticks<u32::from(rules.boating_for_too_long_seconds)*20{return false}
+        self.reset_boating();
+        self.remaining=0;
+        self.released=false;
+        self.clear_attempts();
+        self.stationary=0;
+        self.anchor=chunk;
+        self.try_distraction(distance);
         true
     }
     fn clear_attempts(&mut self) {
@@ -245,6 +281,38 @@ impl Chase {
             || major
             || started
     }
+}
+// Explicit vanilla identifiers, including wood-specific post-1.21 boats.
+fn boat_kind(id:&str)->bool {
+    matches!(id,"minecraft:boat"|"minecraft:chest_boat"|"minecraft:bamboo_raft"|"minecraft:bamboo_chest_raft")
+        || id.strip_prefix("minecraft:").is_some_and(|s|{
+            let wood=s.strip_suffix("_chest_boat").or_else(||s.strip_suffix("_boat"));
+            wood.is_some_and(|w|matches!(w,"oak"|"spruce"|"birch"|"jungle"|"acacia"|"dark_oak"|"mangrove"|"cherry"|"pale_oak"))
+        })
+}
+fn moving_hull(v:[f64;3])->bool{
+    v.iter().all(|v|v.is_finite())&&(0.015..=5.).contains(&logic::hypot2(v[0],v[2]))
+}
+pub fn observed_boat(h:&mut dyn ServerHost, player:EntityRef)->Option<u128>{
+    let level=player.level(h)?;
+    let boat=player.vehicle(h)?;
+    if boat.level(h)!=Some(level)||!boat_kind(&boat.kind(h)?.id(h)){return None}
+    let p=boat.position(h)?;
+    if !logic::chunk_for_position(p).is_some()||!(-63.0..320.).contains(&p[1])||!moving_hull(boat.velocity(h)?){return None}
+    let cell=p.map(|v|v.floor() as i32);
+    let water=|h:&mut dyn ServerHost,pos|{
+        level.is_loaded(h,pos)&&level.fluid_state(h,pos).is_some_and(|f|{
+            let id=f.fluid.id(h);matches!(id.as_str(),"minecraft:water"|"minecraft:flowing_water")
+        })
+    };
+    if !water(h,cell){
+        // Only a hull immediately above water in air is admitted. A boat on
+        // an ice/solid block or hovering well above the surface does not count.
+        if !level.is_loaded(h,cell)||p[1]-p[1].floor()>0.25
+            ||!level.block(h,cell).is_some_and(|b|matches!(b.id(h).as_str(),"minecraft:air"|"minecraft:cave_air"|"minecraft:void_air"))
+            ||!water(h,[cell[0],cell[1]-1,cell[2]]){return None}
+    }
+    boat.uuid(h).filter(|id|*id!=0)
 }
 fn valid_waypoint(p: [i32; 2]) -> bool {
     logic::chunk_for_position([p[0] as f64, 64., p[1] as f64]).is_some()
@@ -410,6 +478,7 @@ fn decode(t: &Compound) -> Result<Chase, AttachmentError> {
         waypoint,
         attempts,
         decay,
+        boating: None,
     })
 }
 static SAVE: AttachmentType<Chase> = AttachmentType {
@@ -825,4 +894,45 @@ mod runaway_tests {
         assert_eq!(c.attempts, 0);
         assert_eq!(c.wait, WAIT - 1);
     }
+}
+
+#[cfg(test)]
+mod boating_tests{
+ use super::*;
+ fn rules(seconds:u16)->server_config::Rules{let mut r=server_config::current();r.boating_for_too_long_distractions=true;r.boating_for_too_long_seconds=seconds;r}
+ fn tick(s:&mut Chase,p:u8,uuid:u128,boat:Option<u128>,now:u64,d:f64,r:server_config::Rules)->bool{
+  let target=Some((uuid,[0,0],d));s.step(p,target,now);s.step_boating(p,target,boat,now,r)
+ }
+ #[test]fn boating_threshold_existing_chase_and_durable_protection(){
+  for (seconds,distance) in [(30,50.),(60,200.),(300,200.)]{
+   let mut s=Chase::new(3);let r=rules(seconds);
+   for n in 1..u64::from(seconds)*20{assert!(!tick(&mut s,4,1,Some(2),n,distance,r));}
+   assert!(s.active());assert!(tick(&mut s,4,1,Some(2),u64::from(seconds)*20,distance,r));
+   assert!(!s.active());assert_eq!(s.protection(),if distance<=MIN_DISTRACTION{Protection::Waiting(1)}else{Protection::Distracted});
+   assert_eq!(decode(&encode(&s).unwrap()).unwrap(),s);
+   assert!(!tick(&mut s,4,1,Some(2),u64::from(seconds)*20+1,distance,r));
+   assert!(s.boating.is_none());
+  }
+ }
+ #[test]fn boating_continuity_vehicle_target_gap_phase_and_disabled(){
+  let mut s=Chase::new(4);let r=rules(30);
+  for n in 1..600{assert!(!tick(&mut s,4,1,Some(2),n,200.,r));}
+  assert!(!tick(&mut s,4,1,None,600,200.,r));
+  assert!(!tick(&mut s,4,1,Some(2),601,200.,r));assert_eq!(s.boating.unwrap().4,1);
+  assert!(!tick(&mut s,4,1,Some(3),602,200.,r));assert_eq!(s.boating.unwrap().4,1);
+  assert!(!tick(&mut s,4,4,Some(3),603,200.,r));assert_eq!(s.boating.unwrap().4,1);
+  assert!(!tick(&mut s,4,4,Some(3),606,200.,r));assert_eq!(s.boating.unwrap().4,1);
+  assert!(!tick(&mut s,4,4,Some(3),606,200.,r));assert_eq!(s.boating.unwrap().4,1);
+  assert!(!tick(&mut s,5,4,Some(3),607,200.,r));assert_eq!(s.boating.unwrap().4,1);
+  let restored=decode(&encode(&s).unwrap()).unwrap();assert!(restored.boating.is_none());
+  let mut off=r;off.boating_for_too_long_distractions=false;
+  assert!(!tick(&mut s,5,4,Some(3),608,200.,off));assert!(s.boating.is_none());
+  assert!(!tick(&mut s,5,4,Some(3),609,200.,r));s.reset_boating();assert!(s.boating.is_none());
+ }
+ #[test]fn boat_whitelist_and_motion(){
+  for id in ["minecraft:boat","minecraft:oak_boat","minecraft:cherry_chest_boat","minecraft:bamboo_raft","minecraft:bamboo_chest_raft"]{assert!(boat_kind(id))}
+  for id in ["other:oak_boat","minecraft:minecart","minecraft:bamboo_boat","minecraft:fake_chest_boat"]{assert!(!boat_kind(id))}
+  for v in [[0.,0.,0.],[0.,1.,0.],[f64::NAN,0.,0.],[100.,0.,0.]]{assert!(!moving_hull(v))}
+  assert!(moving_hull([0.12,0.,0.19]));
+ }
 }

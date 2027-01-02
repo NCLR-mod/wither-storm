@@ -1,3 +1,7 @@
+## 1.64.93-preview
+
+- Restore the original configurable prolonged boating distraction (default 60 seconds, 30–300 seconds). Count only continuous loaded movement on water by the actual pursuit target. Existing distraction, beam scanning, and save data remain compatible.
+
 ## 1.64.92-preview
 - Restore tractor beam block-cluster pickup and independent speed settings, preserving ground cluster sources and previously removed terrain.
 
