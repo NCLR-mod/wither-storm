@@ -1,3 +1,7 @@
+## 1.64.96-preview
+
+- Restore independent original stationary chase, runaway attempts and distraction toggles, preserving existing protection and default timing.
+
 ## 1.64.94-preview
 
 - Restore the original phase-seven bowels entrance base timer option (default six minutes, 1–30 minutes) and require the actual ultimate pursuit target to have a command-block tool before starting this timer. Preserve saved timer totals, existing final-stage opening, and the existing bounded random delay.

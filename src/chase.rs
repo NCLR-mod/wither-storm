@@ -106,6 +106,12 @@ impl Chase {
         true
     }
     pub fn reset_boating(&mut self) { self.boating=None; }
+    pub fn reset_rule_observations(&mut self,before:server_config::Rules,after:server_config::Rules){
+        if before.chase_when_stopped!=after.chase_when_stopped||before.runaway_attempts!=after.runaway_attempts{
+            self.stationary=0;self.clear_attempts();
+        }
+        // Keep already active chase/protection timers intact.
+    }
     /// Observe the real ultimate target after ordinary chase processing.
     /// Existing protection is never restarted. Only the resulting protection
     /// transition is durable; the continuous motion observation is transient.
@@ -116,7 +122,7 @@ impl Chase {
         let (Some((uuid,chunk,distance)),Some(boat))=(valid,vehicle.filter(|id|*id!=0)) else{
             self.reset_boating();return false
         };
-        if !rules.boating_for_too_long_distractions||phase<4||self.phase!=phase
+        if !rules.distractions_enabled||!rules.boating_for_too_long_distractions||phase<4||self.phase!=phase
             ||self.protection()!=Protection::None
             ||!(30..=300).contains(&rules.boating_for_too_long_seconds){
             self.reset_boating();return false
@@ -134,7 +140,7 @@ impl Chase {
         self.clear_attempts();
         self.stationary=0;
         self.anchor=chunk;
-        self.try_distraction(distance);
+        self.try_distraction(distance,rules.distractions_enabled);
         true
     }
     fn clear_attempts(&mut self) {
@@ -146,8 +152,8 @@ impl Chase {
         self.distracted = 0;
         self.waypoint = None;
     }
-    fn try_distraction(&mut self, distance: f64) {
-        if distance > logic::FLIGHT_TRACK_RANGE {
+    fn try_distraction(&mut self, distance: f64, enabled:bool) {
+        if !enabled||distance > logic::FLIGHT_TRACK_RANGE {
             return;
         }
         if distance <= MIN_DISTRACTION {
@@ -159,8 +165,14 @@ impl Chase {
     // The state is keyed by real player UUID, not an entity ID which may be
     // reused after death/reconnect. No player, no ticking or force-loading.
     // Returns whether a durable transition needs an immediate checkpoint.
-    pub fn step(&mut self, phase: u8, target: Option<(u128, [i32; 2], f64)>, now: u64) -> bool {
+    #[cfg(test)]
+    pub fn step(&mut self, phase:u8,target:Option<(u128,[i32;2],f64)>,now:u64)->bool{
+        self.step_with_rules(phase,target,now,server_config::DEFAULT)
+    }
+    pub fn step_with_rules(&mut self, phase: u8, target: Option<(u128, [i32; 2], f64)>, now: u64,rules:server_config::Rules) -> bool {
         let old = *self;
+        if !rules.runaway_attempts{self.clear_attempts();}
+        if !rules.chase_when_stopped&&!rules.runaway_attempts{self.stationary=0;}
         if phase < 4 || phase < self.phase {
             *self = Self::new(phase);
             return old != *self;
@@ -204,7 +216,7 @@ impl Chase {
             self.decay = 0;
             // A real departure after at least two loaded minutes is one
             // attempt, not every boundary crossing or every walking tick.
-            if normal && self.stationary >= RUNAWAY_STAY {
+            if rules.runaway_attempts && normal && self.stationary >= RUNAWAY_STAY {
                 self.attempts = self.attempts.saturating_add(1);
                 if self.attempts >= RUNAWAY_LIMIT {
                     self.clear_attempts();
@@ -221,7 +233,7 @@ impl Chase {
                 self.released = true;
             }
         } else {
-            self.stationary = self.stationary.saturating_add(1).min(STATIONARY);
+            if rules.chase_when_stopped||rules.runaway_attempts{self.stationary = self.stationary.saturating_add(1).min(STATIONARY);}
             if normal && self.attempts > 0 {
                 self.decay += 1;
                 if self.decay >= RUNAWAY_DECAY {
@@ -230,7 +242,7 @@ impl Chase {
                 }
             }
         }
-        let stationary_started = self.remaining == 0 && self.stationary >= STATIONARY;
+        let stationary_started = rules.chase_when_stopped && self.remaining == 0 && self.stationary >= STATIONARY;
         let started = stationary_started || runaway_started;
         if stationary_started {
             self.clear_attempts();
@@ -266,7 +278,7 @@ impl Chase {
                 self.released = false;
                 self.stationary = 0;
                 self.anchor = chunk;
-                self.try_distraction(distance);
+                self.try_distraction(distance,rules.distractions_enabled);
             }
         }
         old.phase != self.phase
@@ -934,5 +946,40 @@ mod boating_tests{
   for id in ["other:oak_boat","minecraft:minecart","minecraft:bamboo_boat","minecraft:fake_chest_boat"]{assert!(!boat_kind(id))}
   for v in [[0.,0.,0.],[0.,1.,0.],[f64::NAN,0.,0.],[100.,0.,0.]]{assert!(!moving_hull(v))}
   assert!(moving_hull([0.12,0.,0.19]));
+ }
+}
+
+#[cfg(test)]
+mod switch_tests{
+ use super::*;
+ fn t(x:i32,d:f64)->Option<(u128,[i32;2],f64)>{Some((1,[x,0],d))}
+ #[test]fn stationary_switch_does_not_disable_runaway_or_phase_chase(){
+  let mut c=Chase::new(4);
+  let r=server_config::Rules{chase_when_stopped:false,..server_config::DEFAULT};
+  for n in 0..STATIONARY+1{c.step_with_rules(4,t(0,40.),n as u64,r);}
+  assert!(!c.active());
+  for attempt in 1..=5{
+   c.step_with_rules(4,t(attempt*9,40.),100000+attempt as u64,r);
+   if attempt<5{assert!(!c.active());for n in 0..RUNAWAY_STAY{c.step_with_rules(4,t(attempt*9,40.),110000+n as u64,r);}}
+  }
+  assert!(c.active());
+  let off=server_config::Rules{runaway_attempts:false,..r};let mut phase=Chase::new(4);
+  phase.step_with_rules(5,t(0,40.),1,off);assert!(phase.active());
+ }
+ #[test]fn runaway_switch_does_not_disable_stationary(){
+  let r=server_config::Rules{runaway_attempts:false,..server_config::DEFAULT};let mut c=Chase::new(4);
+  for a in 0..6{for n in 0..RUNAWAY_STAY{c.step_with_rules(4,t(a*9,40.),n as u64,r);}assert_eq!(c.attempts,0);assert!(!c.active());}
+  for n in 0..STATIONARY{c.step_with_rules(4,t(45,40.),n as u64,r);}assert!(c.active());
+ }
+ #[test]fn distraction_master_blocks_new_chase_end_and_boat_not_existing_protection(){
+  let r=server_config::Rules{distractions_enabled:false,..server_config::DEFAULT};
+  let mut c=Chase::new(4);c.step_with_rules(4,t(0,40.),1,r);
+  c.remaining=1;c.released=true;c.step_with_rules(4,t(0,40.),2,r);assert!(!c.active());assert_eq!(c.protection(),Protection::None);
+  for n in 0..1300{assert!(!c.step_boating(4,t(0,40.),Some(2),n,r));}
+  assert!(c.boating.is_none());
+  c.try_distraction(80.,true);assert!(c.waiting());
+  c.step_with_rules(4,t(0,180.),3,r);assert!(c.waiting());
+  c.stationary=123;c.attempts=3;c.reset_rule_observations(server_config::DEFAULT,server_config::Rules{runaway_attempts:false,..r});
+  assert_eq!((c.stationary,c.attempts),(0,0));assert!(c.waiting());
  }
 }
