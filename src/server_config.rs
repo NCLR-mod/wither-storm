@@ -4,10 +4,10 @@ use mod_api::*;
 use std::sync::Mutex;
 const ID:&str="wither_storm";
 pub const FILE:&str="wither_storm-server.toml";
-const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n# Carrying a storm amulet overrides ordinary movement targeting.\namuletOverride = true\n# Permit attacking the Wither Storm heads.\ncanAttackHeads = true\n# Convert ordinary falling blocks caught in a real tractor beam to clusters (off by default, as in original 3.5).\nconvertFallingBlocks = false\n# Original CWSM flaming skull initial speed multiplier (0.5 to 8.0).\nflamingSkullSpeedModifier = 1.0\n# Per-head flaming-skull roar interval in seconds (1 to 100; minimum <= maximum).\nminimumRoarInterval = 20\nmaximumRoarInterval = 50\n# Block cluster motion multiplier (0.1 to 10.0).\nblockClusterPullSpeedModifier = 1.0\n# Allow individual ground clusters to spiral counterclockwise (legacy port default off).\ncanClustersSpiralCounterClockwise = false\n# Permit regular storm summoned Symbionts; does not disable required bowels boss.\ncanSummonSymbiont = true\n";
+const DEFAULT_TEXT:&str="# Wither Storm / NCLR server gameplay settings\n# Restore 50% of an eaten mob's maximum HP after a confirmed kill.\nhealFromChomp = true\n# Preserve wither sickness through player death (original default).\nkeepWitherSicknessOnDeath = true\n# Remove water and lava above Y 63 when the tractor beam reaches them.\ntractorBeamsRemoveFluids = true\n# Carrying a storm amulet overrides ordinary movement targeting.\namuletOverride = true\n# Permit attacking the Wither Storm heads.\ncanAttackHeads = true\n# Convert ordinary falling blocks caught in a real tractor beam to clusters (off by default, as in original 3.5).\nconvertFallingBlocks = false\n# Original CWSM flaming skull initial speed multiplier (0.5 to 8.0).\nflamingSkullSpeedModifier = 1.0\n# Per-head flaming-skull roar interval in seconds (1 to 100; minimum <= maximum).\nminimumRoarInterval = 20\nmaximumRoarInterval = 50\n# Block cluster motion multiplier (0.1 to 10.0).\nblockClusterPullSpeedModifier = 1.0\n# Allow individual ground clusters to spiral counterclockwise (legacy port default off).\ncanClustersSpiralCounterClockwise = false\n# Permit regular storm summoned Symbionts; does not disable required bowels boss.\ncanSummonSymbiont = true\n# Permit new Wither Sickness acquisition. Existing infections are not cured.\nwitherSicknessEnabled = true\n";
 #[derive(Clone,Copy,Debug,PartialEq)]
-pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool,pub amulet_override:bool,pub can_attack_heads:bool,pub convert_falling_blocks:bool,pub flaming_skull_speed_modifier:f32,pub min_roar_seconds:u8,pub max_roar_seconds:u8,pub block_cluster_pull_speed_modifier:f64,pub can_clusters_spiral_counter_clockwise:bool,pub can_summon_symbiont:bool}
-const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true,amulet_override:true,can_attack_heads:true,convert_falling_blocks:false,flaming_skull_speed_modifier:1.0,min_roar_seconds:20,max_roar_seconds:50,block_cluster_pull_speed_modifier:1.0,can_clusters_spiral_counter_clockwise:false,can_summon_symbiont:true};
+pub struct Rules{pub heal_from_chomp:bool,pub keep_sickness_on_death:bool,pub tractor_beams_remove_fluids:bool,pub amulet_override:bool,pub can_attack_heads:bool,pub convert_falling_blocks:bool,pub flaming_skull_speed_modifier:f32,pub min_roar_seconds:u8,pub max_roar_seconds:u8,pub block_cluster_pull_speed_modifier:f64,pub can_clusters_spiral_counter_clockwise:bool,pub can_summon_symbiont:bool,pub wither_sickness_enabled:bool}
+const DEFAULT:Rules=Rules{heal_from_chomp:true,keep_sickness_on_death:true,tractor_beams_remove_fluids:true,amulet_override:true,can_attack_heads:true,convert_falling_blocks:false,flaming_skull_speed_modifier:1.0,min_roar_seconds:20,max_roar_seconds:50,block_cluster_pull_speed_modifier:1.0,can_clusters_spiral_counter_clockwise:false,can_summon_symbiont:true,wither_sickness_enabled:true};
 // Read or replace the complete validated settings as one snapshot. The old
 // bit-packed atomic cannot store both full-precision multipliers.
 static RULES:Mutex<Rules>=Mutex::new(DEFAULT);
@@ -72,7 +72,7 @@ fn parse(text:&str)->Option<Rules>{
    seen|=bit;continue
   }
   let v=match value.trim(){"true"=>true,"false"=>false,_=>return None};
-  let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},"tractorBeamsRemoveFluids"=>{r.tractor_beams_remove_fluids=v;4},"amuletOverride"=>{r.amulet_override=v;8},"canAttackHeads"=>{r.can_attack_heads=v;16},"convertFallingBlocks"=>{r.convert_falling_blocks=v;32},"canClustersSpiralCounterClockwise"=>{r.can_clusters_spiral_counter_clockwise=v;1024},"canSummonSymbiont"=>{r.can_summon_symbiont=v;2048},_=>return None};
+  let bit=match key.trim(){"healFromChomp"=>{r.heal_from_chomp=v;1},"keepWitherSicknessOnDeath"=>{r.keep_sickness_on_death=v;2},"tractorBeamsRemoveFluids"=>{r.tractor_beams_remove_fluids=v;4},"amuletOverride"=>{r.amulet_override=v;8},"canAttackHeads"=>{r.can_attack_heads=v;16},"convertFallingBlocks"=>{r.convert_falling_blocks=v;32},"canClustersSpiralCounterClockwise"=>{r.can_clusters_spiral_counter_clockwise=v;1024},"canSummonSymbiont"=>{r.can_summon_symbiont=v;2048},"witherSicknessEnabled"=>{r.wither_sickness_enabled=v;4096},_=>return None};
   if seen&bit!=0{return None}seen|=bit;
  }
  (r.min_roar_seconds<=r.max_roar_seconds).then_some(r)
@@ -87,6 +87,10 @@ fn apply(c:&ConfigFile,event:Event){
  if c.mod_id!=ID||c.kind!=ConfigKind::Server||c.file!=FILE{return}
  let rules=next(current(),&c.mod_id,c.kind,&c.file,&c.text,event);
  replace(rules);
+ if !rules.wither_sickness_enabled||matches!(event,Event::Unload|Event::Load){
+  super::tractor_sickness::reset();
+  super::sickened::invalidate_pending_acquisition();
+ }
  if !rules.can_summon_symbiont||matches!(event,Event::Unload|Event::Load){super::cancel_symbiont_summon_schedule();}
  // Discard unfinished old rays immediately, including off/on reloads between ticks.
  if !rules.tractor_beams_remove_fluids||matches!(event,Event::Unload|Event::Load){
@@ -234,5 +238,23 @@ canAttackHeads=false").unwrap();
   let off=Rules{keep_sickness_on_death:false,..DEFAULT};let(b,restore)=death_sickness(off,s).unwrap();assert!(restore&&!b.pending());assert_eq!(b.immunity,0);
   s.incubation=200;s.loss=0;assert!(death_sickness(DEFAULT,s).is_none());let(b,restore)=death_sickness(off,s).unwrap();assert!(!restore&&!b.pending());
   assert!(death_sickness(off,super::super::logic::Sickness::new(20.)).is_none());
+ }
+}
+
+#[cfg(test)]
+mod sickness_rules_tests{
+ use super::*;
+ #[test]fn sickness_switch_default_and_reload(){
+  assert!(DEFAULT.wither_sickness_enabled);
+  assert_eq!(parse(DEFAULT_TEXT),Some(DEFAULT));
+  assert!(parse("canSummonSymbiont=false").unwrap().wither_sickness_enabled);
+  let off=Rules{wither_sickness_enabled:false,..DEFAULT};
+  assert_eq!(parse("witherSicknessEnabled=false"),Some(off));
+  assert_eq!(next(DEFAULT,ID,ConfigKind::Server,FILE,"witherSicknessEnabled=false",Event::Reload),off);
+  for bad in ["witherSicknessEnabled=0","witherSicknessEnabled=false\nwitherSicknessEnabled=true"]{
+   assert!(parse(bad).is_none());assert_eq!(next(off,ID,ConfigKind::Server,FILE,bad,Event::Reload),off);
+  }
+  assert_eq!(next(off,ID,ConfigKind::Server,FILE,"witherSicknessEnabled=true",Event::Reload),DEFAULT);
+  assert_eq!(next(off,ID,ConfigKind::Server,FILE,"",Event::Unload),DEFAULT);
  }
 }

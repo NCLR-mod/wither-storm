@@ -922,21 +922,21 @@ impl Sickness {
     }
     pub fn active(self) -> bool { self.incubation >= 720 }
     pub fn pending(self) -> bool { self.exposure>0 || self.incubation>0 || self.immunity>0 || self.loss>0 }
-    pub fn advance(&mut self, dt: u32, near: bool, player: bool) {
+    pub fn advance(&mut self, dt: u32, near: bool, player: bool, acquire:bool) {
         let dt=dt.min(5);
         if self.immunity>0 { self.immunity=self.immunity.saturating_sub(dt); return; }
         let required=if player {600}else{420};
         if self.exposure<required {
-            self.exposure=if near {self.exposure.saturating_add(dt).min(required)}else{self.exposure.saturating_sub(dt)};
+            self.exposure=if near && acquire {self.exposure.saturating_add(dt).min(required)}else{self.exposure.saturating_sub(dt)};
             return;
         }
         if !self.active() { self.incubation=self.incubation.saturating_add(dt).min(720); return; }
         self.pulse=self.pulse.saturating_add(dt);
         if self.pulse>=360 { self.pulse-=360; self.loss=self.loss.saturating_add(1).min(1024); }
     }
-    pub fn infect_from_pickups(&mut self, player:bool)->bool {
+    pub fn infect_from_pickups(&mut self, player:bool, acquire:bool)->bool {
         let required=if player{600}else{420};
-        if self.immunity>0||self.active()||self.exposure>=required{return false}
+        if !acquire||self.immunity>0||self.active()||self.exposure>=required{return false}
         self.exposure=required;
         true
     }
@@ -1066,12 +1066,12 @@ mod tests {
     }
     #[test] fn sickness_exposure_incubation_and_health_loss() {
         let mut s=Sickness::new(20.);
-        for _ in 0..599 { s.advance(1,true,true); }
+        for _ in 0..599 { s.advance(1,true,true,true); }
         assert_eq!(s.exposure,599); assert!(!s.active());
-        s.advance(1,true,true);
-        for _ in 0..720 {s.advance(1,false,true);}
+        s.advance(1,true,true,true);
+        for _ in 0..720 {s.advance(1,false,true,true);}
         assert!(s.active()); assert_eq!(s.target_health(),20.);
-        for _ in 0..360 {s.advance(1,false,true);}
+        for _ in 0..360 {s.advance(1,false,true,true);}
         assert_eq!(s.target_health(),19.);
     }
     #[test] fn sickness_round_trip_cure_and_immunity() {
@@ -1079,9 +1079,9 @@ mod tests {
         assert_eq!(Sickness::decode(&s.encode()),Some(s));
         assert!(Sickness::decode("0_0_0_0_0_7ff8000000000000").is_none());
         s.cure();assert_eq!(s.target_health(),40.);
-        for _ in 0..20{s.advance(5,true,false);}
-        assert_eq!(s.exposure,0);s.advance(5,true,false);assert_eq!(s.exposure,5);
-        s.advance(5,false,false);assert!(!s.pending());
+        for _ in 0..20{s.advance(5,true,false,true);}
+        assert_eq!(s.exposure,0);s.advance(5,true,false,true);assert_eq!(s.exposure,5);
+        s.advance(5,false,false,true);assert!(!s.pending());
     }
     #[test] fn sickness_range_ignores_height_and_excludes_immune_mobs() {
         assert!(sickness_near([0.;3],[10.,300.,0.],12.));
@@ -2023,4 +2023,31 @@ pub fn resummon_grace_step(ticks:u32)->u32{ticks.min(RESUMMON_GRACE_TICKS).satur
  assert!(!core_passive_spacing(s,&[[265.,128.,522.]],&[[275.,128.,523.]]));
  assert!(!core_passive_spacing(s,&[],&[]));
  assert!(!core_passive_spacing(s,&[[f64::NAN;3]],&[]));
+}
+
+#[cfg(test)]
+mod sickness_acquisition_tests{
+ use super::*;
+ #[test]fn disabled_prevents_new_exposure_and_beam_infections(){
+   for player in [true,false]{
+    let mut s=Sickness::new(20.);
+    for _ in 0..1000{s.advance(5,true,player,false);}
+    assert!(!s.pending());assert!(!s.infect_from_pickups(player,false));
+    s.advance(5,true,player,true);assert_eq!(s.exposure,5);
+    s.advance(5,true,player,false);assert!(!s.pending());
+    assert!(s.infect_from_pickups(player,true));assert!(!s.active());
+   }
+ }
+ #[test]fn incubating_and_active_remain_persisted_while_disabled(){
+   for player in [true,false]{
+    let mut s=Sickness::new(20.);assert!(s.infect_from_pickups(player,true));
+    for _ in 0..144{s.advance(5,true,player,false);}
+    assert!(s.active());assert_eq!(s.loss,0);
+    let mut s=Sickness::decode(&s.encode()).unwrap();
+    for _ in 0..72{s.advance(5,false,player,false);}
+    assert_eq!((s.target_health(),s.loss),(19.,1));assert!(!s.infect_from_pickups(player,false));
+    s.cure();for _ in 0..20{s.advance(5,true,player,false);}
+    assert_eq!((s.immunity,s.exposure),(0,0));
+   }
+ }
 }

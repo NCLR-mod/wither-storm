@@ -6095,7 +6095,7 @@ impl Hooks for WitherStormMod {
         match sub {
             "config" => {
                 let r=server_config::current();
-                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | convertFallingBlocks = {} | flamingSkullSpeedModifier = {} | minimumRoarInterval = {} | maximumRoarInterval = {} | blockClusterPullSpeedModifier = {} | canClustersSpiralCounterClockwise = {} | canSummonSymbiont = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,r.convert_falling_blocks,r.flaming_skull_speed_modifier,r.min_roar_seconds,r.max_roar_seconds,r.block_cluster_pull_speed_modifier,r.can_clusters_spiral_counter_clockwise,r.can_summon_symbiont,server_config::FILE)));
+                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | convertFallingBlocks = {} | flamingSkullSpeedModifier = {} | minimumRoarInterval = {} | maximumRoarInterval = {} | blockClusterPullSpeedModifier = {} | canClustersSpiralCounterClockwise = {} | canSummonSymbiont = {} | witherSicknessEnabled = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,r.convert_falling_blocks,r.flaming_skull_speed_modifier,r.min_roar_seconds,r.max_roar_seconds,r.block_cluster_pull_speed_modifier,r.can_clusters_spiral_counter_clockwise,r.can_summon_symbiont,r.wither_sickness_enabled,server_config::FILE)));
             }
             "symbiont" => {
                 let mut done = false;
@@ -8335,12 +8335,13 @@ fn cure_loaded_sickness(host:&mut dyn ServerHost){
     }
 }
 fn tick_sickness(host:&mut dyn ServerHost,now:u64){
+    let acquire=server_config::current().wither_sickness_enabled;
     let main_ids:Vec<_>=lock(&STORMS).iter().filter(|(_,s)|s.stage>=3&&!s.dying&&!s.lethal_pending&&s.recovery_ticks==0).map(|(&id,s)|(id,s.stage,s.resummon_grace>0)).collect();
     let mut sources=Vec::new();
     for (id,stage,grace) in main_ids{
         if let Some(e)=host.entity(id){if let (Some(level),Some(pos))=(e.level(host),e.position(host)){sources.push((level.dimension_id().to_string(),pos,(20.+stage as f64*2.).min(56.),grace));}}
     }
-    let near=|dim:&str,pos:[f64;3],player:bool|sources.iter().any(|(d,p,r,grace)|d==dim&&(!player||!*grace)&&logic::sickness_near(*p,pos,*r));
+    let near=|dim:&str,pos:[f64;3],player:bool|acquire&&sources.iter().any(|(d,p,r,grace)|d==dim&&(!player||!*grace)&&logic::sickness_near(*p,pos,*r));
     let players=host.players().server_players().to_vec();
     let player_ids:Vec<_>=players.iter().map(|p|p.entity().id()).collect();
     let token=lock(&SICKNESS_TOKEN).clone();
@@ -8352,7 +8353,7 @@ fn tick_sickness(host:&mut dyn ServerHost,now:u64){
         let prev=read_player_sickness(host,*p);
         let inside=near(level.dimension_id(),pos,true);
         let mut state=prev.unwrap_or_else(||logic::Sickness::new(sickness_base(host,l)));
-        state.advance(1,inside,true);
+        state.advance(1,inside,true,acquire);
         if (prev.is_some()||state.pending()) && prev!=Some(state) && !save_player_sickness(host,*p,state){continue}
         apply_sickness(host,e,l,state);
         if state.active()&&!prev.map(|s|s.active()).unwrap_or(false){play_sound(host,level,"wither_storm:mob_infected",pos,1.2,0.9);}
@@ -8404,7 +8405,7 @@ fn tick_sickness(host:&mut dyn ServerHost,now:u64){
                 if legacy{s.exposure=420;s.incubation=720;s.loss=(base-sickness_base(host,l)).round().max(0.) as u32;}
                 s
             });
-            state.advance(5,inside,false);
+            state.advance(5,inside,false,acquire);
             if previous!=Some(state)&&!save_mob_sickness(host,e,&tags,state){continue}
             if state.active(){
                 if !legacy{let _=e.add_tag(host,"ws_infected");play_sound(host,level,"wither_storm:mob_infected",pos,1.0,0.9);}

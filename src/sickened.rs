@@ -63,6 +63,7 @@ struct DeathCandidate {
     tick: u64,
     damage_type: String,
     legacy: bool,
+    allow_new_sickness: bool,
     villager_trade: Option<Compound>,
 }
 #[derive(Clone)]
@@ -71,6 +72,12 @@ static TARGETS:LazyLock<Mutex<HashMap<u32,AttackTarget>>>=LazyLock::new(||Mutex:
 static HITS:LazyLock<Mutex<Vec<(u32,AttackTarget,bool)>>>=LazyLock::new(||Mutex::new(Vec::new()));
 static PENDING: LazyLock<Mutex<HashMap<u32, DeathCandidate>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+pub(crate) fn invalidate_pending_acquisition(){
+    for c in lock(&PENDING).values_mut(){c.allow_new_sickness=false;}
+}
+fn conversion_enabled(c:&DeathCandidate,acquire:bool)->bool{
+    c.legacy||(c.allow_new_sickness&&acquire)
+}
 
 fn special(tags: &[String]) -> bool {
     tags.iter().any(|t| matches!(t.as_str(),
@@ -518,7 +525,7 @@ pub(crate) fn capture(host: &mut dyn ServerHost, e: EntityRef, tags: &[String],
     let tick=*lock(&TICK_COUNTER);
     let villager_trade=if villager_kind(&kind){e.nbt(host).and_then(|n|trade_snapshot(&n))}else{None};
     let entry=DeathCandidate{victim_uuid,kind,name:e.name(host).unwrap_or_default(),
-        dim:level.dimension_id().to_string(),pos,attacker,tick,damage_type:event.source.damage_type.to_string(),legacy,villager_trade};
+        dim:level.dimension_id().to_string(),pos,attacker,tick,damage_type:event.source.damage_type.to_string(),legacy,allow_new_sickness:server_config::current().wither_sickness_enabled,villager_trade};
     let mut queue=lock(&PENDING);
     if queue.len()<128 || queue.contains_key(&e.id()) { queue.insert(e.id(),entry); }
 }
@@ -546,7 +553,7 @@ pub(crate) fn finish(host: &mut dyn ServerHost, event: &LivingDeathPostEvent<'_>
     // Heal only the verified killer. A real ordinary kill need not have a
     // matching sickened template for this part (for example an iron golem).
     if let Some(l)=killer.and_then(|k|host.living(k)) { let _=l.heal(host,KILL_HEAL); }
-    if !can_convert(&c.kind) { return }
+    if !conversion_enabled(&c,server_config::current().wither_sickness_enabled)||!can_convert(&c.kind) { return }
     let Some(level)=host.level(&c.dim) else { return };
     if !level.is_loaded(host,c.pos.map(|v|v.floor() as i32)) { return }
     // A failed or absent native trade snapshot must not silently replace
@@ -677,14 +684,19 @@ mod tests {
     }
     #[test] fn death_confirmation_is_bounded_and_requires_source() {
         let mut c=DeathCandidate{victim_uuid:4,kind:"minecraft:pig".into(),name:"pig".into(),dim:"minecraft:overworld".into(),
-            pos:[0.,64.,0.],attacker:Some((23,9)),tick:100,damage_type:"minecraft:mob_attack".into(),legacy:false,villager_trade:None};
+            pos:[0.,64.,0.],attacker:Some((23,9)),tick:100,damage_type:"minecraft:mob_attack".into(),legacy:false,allow_new_sickness:true,villager_trade:None};
         assert!(matches_death(&c,101,"minecraft:mob_attack",23));
+        assert!(conversion_enabled(&c,true));
+        assert!(!conversion_enabled(&c,false));
+        c.allow_new_sickness=false;
+        assert!(!conversion_enabled(&c,true));
         assert!(!matches_death(&c,103,"minecraft:mob_attack",23));
         assert!(!matches_death(&c,101,"minecraft:mob_attack",24));
         assert!(!matches_death(&c,101,"minecraft:fall",23));
         assert!(!matches_death(&c,99,"minecraft:mob_attack",23));
         // Existing exposure-based deaths retain their original cause.
         c.legacy=true;c.attacker=None;c.damage_type="minecraft:wither".into();
+        assert!(conversion_enabled(&c,false));
         assert!(matches_death(&c,100,"minecraft:wither",0));
     }
     #[test] fn ordinary_mob_and_conversion_rules_differ() {

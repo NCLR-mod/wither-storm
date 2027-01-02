@@ -1,3 +1,6 @@
+## 1.64.91-preview
+- Restore the server witherSicknessEnabled acquisition toggle for proximity, repeated pickups and new sickened kill conversion; preserve existing infections and combat.
+
 ## 1.64.90-preview
 - Restore client controls for actual debris cloud, debris rings (including phase 6 visibility), native block cluster rendering and camera shake. Existing full effects stay default.
 
