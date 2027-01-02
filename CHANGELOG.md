@@ -1,3 +1,7 @@
+## 1.64.94-preview
+
+- Restore the original phase-seven bowels entrance base timer option (default six minutes, 1–30 minutes) and require the actual ultimate pursuit target to have a command-block tool before starting this timer. Preserve saved timer totals, existing final-stage opening, and the existing bounded random delay.
+
 ## 1.64.93-preview
 
 - Restore the original configurable prolonged boating distraction (default 60 seconds, 30–300 seconds). Count only continuous loaded movement on water by the actual pursuit target. Existing distraction, beam scanning, and save data remain compatible.

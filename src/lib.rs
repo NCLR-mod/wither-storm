@@ -4899,7 +4899,7 @@ fn read_hole(tags:&[String])->(bool,u32,u32){
         if f.len()!=3{return None}
         let open=match f[0]{"0"=>false,"1"=>true,_=>return None};
         let elapsed:u32=f[1].parse().ok()?;let need:u32=f[2].parse().ok()?;
-        if elapsed>need||need>36000{return None}
+        if elapsed>need||need>logic::HOLE_TIMER_MAX_TICKS{return None}
         Some((open,elapsed,need))
     }).unwrap_or((false,0,0))
 }
@@ -6119,7 +6119,7 @@ impl Hooks for WitherStormMod {
         match sub {
             "config" => {
                 let r=server_config::current();
-                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | convertFallingBlocks = {} | flamingSkullSpeedModifier = {} | minimumRoarInterval = {} | maximumRoarInterval = {} | blockClusterPullSpeedModifier = {} | canClustersSpiralCounterClockwise = {} | canSummonSymbiont = {} | witherSicknessEnabled = {} | tractorBeamClusterPickUp = {} | tractorBeamClusterSpeedModifier = {} | boatingForTooLongDistractions = {} | boatingForTooLongSeconds = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,r.convert_falling_blocks,r.flaming_skull_speed_modifier,r.min_roar_seconds,r.max_roar_seconds,r.block_cluster_pull_speed_modifier,r.can_clusters_spiral_counter_clockwise,r.can_summon_symbiont,r.wither_sickness_enabled,r.tractor_beam_cluster_pick_up,r.tractor_beam_cluster_speed_modifier,r.boating_for_too_long_distractions,r.boating_for_too_long_seconds,server_config::FILE)));
+                let _=host.commands().feedback(Text::literal(format!("healFromChomp = {} | keepWitherSicknessOnDeath = {} | tractorBeamsRemoveFluids = {} | amuletOverride = {} | canAttackHeads = {} | convertFallingBlocks = {} | flamingSkullSpeedModifier = {} | minimumRoarInterval = {} | maximumRoarInterval = {} | blockClusterPullSpeedModifier = {} | canClustersSpiralCounterClockwise = {} | canSummonSymbiont = {} | witherSicknessEnabled = {} | tractorBeamClusterPickUp = {} | tractorBeamClusterSpeedModifier = {} | boatingForTooLongDistractions = {} | boatingForTooLongSeconds = {} | tillShouldShowHole = {} | {}",r.heal_from_chomp,r.keep_sickness_on_death,r.tractor_beams_remove_fluids,r.amulet_override,r.can_attack_heads,r.convert_falling_blocks,r.flaming_skull_speed_modifier,r.min_roar_seconds,r.max_roar_seconds,r.block_cluster_pull_speed_modifier,r.can_clusters_spiral_counter_clockwise,r.can_summon_symbiont,r.wither_sickness_enabled,r.tractor_beam_cluster_pick_up,r.tractor_beam_cluster_speed_modifier,r.boating_for_too_long_distractions,r.boating_for_too_long_seconds,r.till_should_show_hole,server_config::FILE)));
             }
             "symbiont" => {
                 let mut done = false;
@@ -7255,23 +7255,39 @@ impl Hooks for WitherStormMod {
                     // 原版 phase7：consumed 达到 2,125,000 自动撕裂暴露腹腔；
                     // 或玩家背包持有命令方块工具，倒计时 tillShouldShowHole(默认6分钟)+0~4分钟随机后开洞。
                     // 只有在腹部洞口打开后才生成命令方块核心；本体在核心存活时完全无敌。
+                    // Normal pursuit is always available. A distinct source-like
+                    // chase temporarily accelerates it after major evolution or
+                    // thirty minutes inside the eight-chunk stationary circle.
+                    let phase_now = STAGE_PHASE[stage.min(16) as usize];
+                    let big = phase_now > 3;
+                    let body_yaw_deg = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
+                    // Priority is for the main body's ultimate movement target only.
+                    // Keep the ordinary nearest candidate for unrelated impact logic.
+                    let carriers=lock(&AMULET_PLAYERS).clone();
+                    let pursuit_players=level.online_players(host).unwrap_or_default();
+                    let candidates=pursuit_players.iter().copied()
+                        .filter(|p| !resummon_grace && !p.is_spectator(host).unwrap_or(true))
+                        .filter_map(|p|{
+                            let e=p.entity();
+                            if e.level(host)!=Some(level)||e.is_alive(host)!=Some(true){return None}
+                            Some(logic::FlightCandidate{id:e.id(),pos:e.position(host)?,amulet:carriers.contains(&p.uuid())})
+                        });
+                    let (chosen,ordinary)=logic::flight_targets(phase_now,resummon_grace,server_config::current().amulet_override,pos,candidates);
                     if stage>=15&&lock(&STORMS).get(&id).is_some_and(|s|!s.hole_open){ensure_storm_arena(host,ent);}
                     let hole_ready = if stage >= 15 && !lock(&STORMS).get(&id).map(|s| s.dying).unwrap_or(true) {
-                        let tool_present = if age % 10 == 0 {
-                            let ps = level.online_players(host).unwrap_or_default();
-                            has_command_block_tool_in_inventory(host, &ps)
-                        } else { false };
+                        // Inventory is read only for the exact actual chosen ultimate
+                        // target, and only while the timer has not already begun.
+                        let needs_tool=age%10==0&&lock(&STORMS).get(&id).is_some_and(|s|!s.hole_open&&s.hole_need==0&&!s.final_torn&&stage<16);
+                        let tool_present=needs_tool&&logic::ultimate_tool_present(chosen,|pid|{
+                            pursuit_players.iter().find(|p|p.entity().id()==pid)
+                                .is_some_and(|p|has_command_block_tool_in_inventory(host,std::slice::from_ref(p)))
+                        });
+                        let hole_minutes=server_config::current().till_should_show_hole;
                         let mut map = lock(&STORMS);
                         if let Some(st) = map.get_mut(&id) {
-                            if st.final_torn || stage >= 16 { st.hole_open = true; }
-                            if !st.hole_open && st.hole_need == 0 && tool_present {
-                                let r = rnd64(st.age.wrapping_mul(13) ^ id as u64);
-                                st.hole_need = (6u32 * 1200) + (r % 4800) as u32;
-                            }
-                            if !st.hole_open && st.hole_need > 0 {
-                                st.hole_timer = st.hole_timer.saturating_add(1);
-                                if st.hole_timer >= st.hole_need { st.hole_open = true; }
-                            }
+                            let seed=rnd64(st.age.wrapping_mul(13)^id as u64);
+                            logic::bowels_hole_step(phase_now,st.final_torn||stage>=16,tool_present,hole_minutes,seed,
+                                &mut st.hole_open,&mut st.hole_timer,&mut st.hole_need);
                             st.hole_open
                         } else { false }
                     } else { false };
@@ -7315,23 +7331,6 @@ impl Hooks for WitherStormMod {
                 if let Some(cid) = core_id {
                         tick_core_fight(host, id, cid);
                     }
-                    // Normal pursuit is always available. A distinct source-like
-                    // chase temporarily accelerates it after major evolution or
-                    // thirty minutes inside the eight-chunk stationary circle.
-                    let phase_now = STAGE_PHASE[stage.min(16) as usize];
-                    let big = phase_now > 3;
-                    let body_yaw_deg = ent.rotation(host).map(|r| r[0] as f64).unwrap_or(0.0);
-                    // Priority is for the main body's ultimate movement target only.
-                    // Keep the ordinary nearest candidate for unrelated impact logic.
-                    let carriers=lock(&AMULET_PLAYERS).clone();
-                    let candidates=level.online_players(host).unwrap_or_default().into_iter()
-                        .filter(|p| !resummon_grace && !p.is_spectator(host).unwrap_or(true))
-                        .filter_map(|p|{
-                            let e=p.entity();
-                            if e.level(host)!=Some(level)||e.is_alive(host)!=Some(true){return None}
-                            Some(logic::FlightCandidate{id:e.id(),pos:e.position(host)?,amulet:carriers.contains(&p.uuid())})
-                        });
-                    let (chosen,ordinary)=logic::flight_targets(phase_now,resummon_grace,server_config::current().amulet_override,pos,candidates);
                     let target_id_now=chosen.map(|p|p.id);
                     let mut motion_target=chosen.map(|p|p.pos);
                     let shot_target=ordinary.map(|p|p.pos);
@@ -10757,5 +10756,19 @@ mod flaming_skull_speed_tests {
   let n=storm_skull_nbt(None,[0.,0.,0.],[0.,0.,1.],1.05,false,false);
   assert_eq!(n.get(&"Motion".into()),Some(&Tag::List(vec![Tag::Double(0),Tag::Double(0),Tag::Double(1.05f64.to_bits())])));
   assert!(!n.contains_key(&"Tags".into()));
+ }
+}
+
+#[cfg(test)]
+mod bowels_checkpoint_tests{
+ use super::*;
+ #[test]fn legacy_and_full_config_range_hole_checkpoints_recover(){
+    for (open,elapsed,need) in [(false,0,0),(false,600,7200),(true,11999,11999),(false,40000,40799),(true,40799,40799),(true,0,0)]{
+        let tag=format!("ws_hole_{}_{}_{}",open as u8,elapsed,need);
+        assert_eq!(read_hole(&[tag]),(open,elapsed,need));
+    }
+    for bad in ["ws_hole_0_40800_40799","ws_hole_1_40799_40800","ws_hole_2_0_0","ws_hole_0_1_0","ws_hole_0_invalid_0"]{
+        assert_eq!(read_hole(&[bad.into()]),(false,0,0));
+    }
  }
 }

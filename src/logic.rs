@@ -1471,6 +1471,73 @@ pub fn flight_targets(
     (carrier.or(nearest).map(|(p,_)|p),nearest.map(|(p,_)|p))
 }
 
+/// The original config specifies 1..30 base minutes plus a random delay.
+/// Preserve the port's existing 0..4799-tick random term, not a claim of Java
+/// RNG parity. A started timer retains its selected total across reloads.
+pub const HOLE_TIMER_MAX_TICKS:u32=30*1200+4799;
+pub fn bowels_hole_step(phase:u8,forced:bool,tool_present:bool,minutes:u8,seed:u64,
+    open:&mut bool,elapsed:&mut u32,need:&mut u32){
+    if phase!=7{return}
+    if forced{*open=true;}
+    if *open{return}
+    if *need==0&&tool_present {
+        let minutes=if (1..=30).contains(&minutes){minutes}else{6};
+        *need=u32::from(minutes)*1200+(seed%4800) as u32;
+    }
+    if *need>0{
+        *elapsed=elapsed.saturating_add(1).min(*need);
+        if *elapsed>=*need{*open=true;}
+    }
+}
+/// Only the actual selected pursuit target is inspected, not ordinary attack
+/// targets or a different player carrying a tool in the same dimension.
+pub fn ultimate_tool_present(target:Option<FlightCandidate>,mut has_tool:impl FnMut(u32)->bool)->bool{
+    target.is_some_and(|p|has_tool(p.id))
+}
+#[cfg(test)]
+mod bowels_hole_timer_tests{
+ use super::*;
+ #[test]fn only_actual_ultimate_target_qualifies(){
+    let near=FlightCandidate{id:1,pos:[1.,64.,0.],amulet:false};
+    let carrier=FlightCandidate{id:2,pos:[30.,64.,0.],amulet:true};
+    let (chosen,ordinary)=flight_targets(7,false,true,[0.,64.,0.],[near,carrier]);
+    assert_eq!(chosen,Some(carrier));assert_eq!(ordinary,Some(near));
+    let mut calls=Vec::new();
+    assert!(!ultimate_tool_present(chosen,|id|{calls.push(id);id==1}));
+    assert_eq!(calls,[2]);
+    assert!(ultimate_tool_present(chosen,|id|id==2));
+    assert!(!ultimate_tool_present(None,|_|panic!("no target must not inspect inventory")));
+    let (chosen,_)=flight_targets(7,false,false,[0.,64.,0.],[near,carrier]);
+    assert!(ultimate_tool_present(chosen,|id|id==1));
+ }
+ #[test]fn phase_tool_trigger_bounds_and_persisted_timer(){
+    let (mut open,mut elapsed,mut need)=(false,0,0);
+    for n in [1,6,30]{
+      for phase in 0..7{bowels_hole_step(phase,false,true,n,4799,&mut open,&mut elapsed,&mut need);}
+      bowels_hole_step(7,false,false,n,4799,&mut open,&mut elapsed,&mut need);
+      assert_eq!((open,elapsed,need),(false,0,0));
+    }
+    bowels_hole_step(7,false,true,30,4799,&mut open,&mut elapsed,&mut need);
+    assert_eq!((open,elapsed,need),(false,1,HOLE_TIMER_MAX_TICKS));
+    // Existing chosen duration stays stable across a reload or target change.
+    for _ in 1..HOLE_TIMER_MAX_TICKS-1{bowels_hole_step(7,false,false,1,0,&mut open,&mut elapsed,&mut need);}
+    assert_eq!((open,elapsed,need),(false,HOLE_TIMER_MAX_TICKS-1,HOLE_TIMER_MAX_TICKS));
+    bowels_hole_step(7,false,false,1,0,&mut open,&mut elapsed,&mut need);
+    assert_eq!((open,elapsed,need),(true,HOLE_TIMER_MAX_TICKS,HOLE_TIMER_MAX_TICKS));
+    bowels_hole_step(7,false,true,6,0,&mut open,&mut elapsed,&mut need);
+    assert_eq!(elapsed,need);
+ }
+ #[test]fn legacy_default_and_forced_final_opening(){
+    for seed in [0,1,4799,4800,u64::MAX]{
+      let (mut open,mut elapsed,mut need)=(false,0,0);
+      bowels_hole_step(7,false,true,6,seed,&mut open,&mut elapsed,&mut need);
+      assert_eq!((open,elapsed,need),(false,1,7200+(seed%4800) as u32));
+    }
+    let (mut open,mut elapsed,mut need)=(false,0,0);
+    bowels_hole_step(7,true,false,6,99,&mut open,&mut elapsed,&mut need);
+    assert_eq!((open,elapsed,need),(true,0,0));
+ }
+}
 #[cfg(test)]
 mod ultimate_target_tests{
     use super::*;
